@@ -38,3 +38,6 @@ notes/
 # Docs sync tooling
 !.github/scripts/*.py
 !.github/scripts/site-extras/*.md
+
+# Cloudflare Worker sources (folder itself is excluded from the Jekyll build)
+!cloudflare/*.py

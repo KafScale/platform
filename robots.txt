@@ -1,0 +1,40 @@
+# KafScale (https://kafscale.io) is Apache 2.0. Search and AI use is welcome.
+# Agent map: https://kafscale.io/llms.txt
+# Full text: https://kafscale.io/llms-full.txt
+#
+# Content-Signal is set to search=yes, ai-input=yes, ai-train=yes so assistants
+# can cite the docs and so models may train on this Apache 2.0 project. Flip
+# ai-train to no in this file if that should change.
+
+User-agent: *
+Content-Signal: search=yes, ai-input=yes, ai-train=yes
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+
+User-agent: CCBot
+Allow: /
+
+Sitemap: https://kafscale.io/sitemap.xml
