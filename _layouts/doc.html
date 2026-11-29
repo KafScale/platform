@@ -26,6 +26,12 @@
   <meta name="twitter:image" content="{{ site.url }}{{ og_image }}" />
   {% endif %}
   <link rel="canonical" href="{{ site.url }}{{ page.url }}" />
+  {% if page.url == '/' %}
+  <link rel="alternate" type="text/markdown" href="{{ site.url }}/index.md" />
+  {% else %}
+  <link rel="alternate" type="text/markdown" href="{{ site.url }}{{ page.url | replace: 'index.html', '' }}index.md" />
+  {% endif %}
+  <link rel="alternate" type="text/plain" title="LLM content index" href="{{ site.url }}/llms.txt" />
   <link rel="stylesheet" href="/assets/css/site.css" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />

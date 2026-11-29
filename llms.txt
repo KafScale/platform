@@ -5,6 +5,8 @@
 KafScale is an open source streaming platform. Brokers are stateless, S3 is the source of truth, and the license is Apache 2.0. It gives you up to 90% lower storage cost than Kafka on replicated broker disks. Metadata lives in etcd inside your own Kubernetes cluster, and data is stored in the open, documented .kfs segment format.
 
 Full text for LLMs: https://kafscale.io/llms-full.txt
+Markdown copy of each page: add index.md to the page path (https://kafscale.io/index.md, https://kafscale.io/docs/index.md).
+Or request the HTML URL with Accept: text/markdown once the Cloudflare Worker route is attached.
 
 ## Docs
 

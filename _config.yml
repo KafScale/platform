@@ -18,3 +18,5 @@ collections:
 plugins:
   - jekyll-sitemap
   - jekyll-redirect-from
+exclude:
+  - cloudflare/
