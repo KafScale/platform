@@ -15,6 +15,9 @@
   {% if og_image %}
   <meta property="og:image" content="{{ site.url }}{{ og_image }}" />
   <meta property="og:image:alt" content="{{ page.og_image_alt | default: site.og_image_alt }}" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:type" content="image/png" />
   {% endif %}
   <link rel="icon" type="image/png" href="/assets/img/kafscale-logo.png" />
   <link rel="shortcut icon" type="image/png" href="/assets/img/kafscale-logo.png" />
@@ -24,6 +27,7 @@
   <meta name="twitter:description" content="{{ page.description | default: site.description }}" />
   {% if og_image %}
   <meta name="twitter:image" content="{{ site.url }}{{ og_image }}" />
+  <meta name="twitter:image:alt" content="{{ page.og_image_alt | default: site.og_image_alt }}" />
   {% endif %}
   <link rel="canonical" href="{{ site.url }}{{ page.url }}" />
   {% if page.url == '/' %}
