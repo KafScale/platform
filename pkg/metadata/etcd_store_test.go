@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -540,5 +541,38 @@ func TestEtcdCreateTopicWithConfigAtomic(t *testing.T) {
 	got, _ := base.FetchTopicConfig(ctx, spec.Name)
 	if got.RetentionMs != 60000 {
 		t.Fatal("duplicate create overwrote config")
+	}
+}
+
+func TestEtcdCreateTopicSucceedsWhenCacheUpdateFails(t *testing.T) {
+	ctx := context.Background()
+	endpoints := testutil.StartEmbeddedEtcd(t)
+	store := newTestEtcdStore(t, ctx, snapshotFixture(), endpoints)
+	writeSnapshotFixture(t, store.client, snapshotFixture())
+	refreshed := make(chan *metadatapb.TopicConfig, 1)
+	var calls atomic.Int32
+	store.cacheConfig = func(ctx context.Context, cfg *metadatapb.TopicConfig) error {
+		if calls.Add(1) == 1 {
+			return errors.New("cache unavailable")
+		}
+		err := store.metadata.UpdateTopicConfig(ctx, cfg)
+		refreshed <- cfg
+		return err
+	}
+	spec := TopicSpec{Name: "cached", NumPartitions: 2, ReplicationFactor: 1}
+	if _, err := store.CreateTopicWithConfig(ctx, spec, &metadatapb.TopicConfig{RetentionMs: 60000, RetentionBytes: -1}); err != nil {
+		t.Fatalf("committed create returned %v", err)
+	}
+	select {
+	case cfg := <-refreshed:
+		if cfg.RetentionMs != 60000 {
+			t.Fatalf("refreshed config: %+v", cfg)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cache was not refreshed")
+	}
+	cached, err := store.metadata.FetchTopicConfig(ctx, spec.Name)
+	if err != nil || cached.RetentionMs != 60000 {
+		t.Fatalf("cached config: %+v %v", cached, err)
 	}
 }

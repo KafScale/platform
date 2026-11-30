@@ -55,6 +55,7 @@ type EtcdStore struct {
 	persistMu    sync.Mutex   // serializes local cache installs and snapshot mutations
 	groupWriteMu sync.Mutex
 	groupWrites  map[string]*consumerGroupWrite
+	cacheConfig  func(context.Context, *metadatapb.TopicConfig) error
 
 	storageNamespace string
 }
@@ -565,12 +566,30 @@ func (s *EtcdStore) createTopic(ctx context.Context, spec TopicSpec, config *met
 	if err != nil {
 		return nil, err
 	}
-	if committed != nil {
-		if err := s.metadata.UpdateTopicConfig(context.WithoutCancel(ctx), committed); err != nil {
-			return nil, err
-		}
+	if committed != nil && s.cacheTopicConfig(context.WithoutCancel(ctx), committed) != nil {
+		go s.refreshCachedTopicConfig(spec.Name)
 	}
 	return topic, nil
+}
+
+func (s *EtcdStore) cacheTopicConfig(ctx context.Context, cfg *metadatapb.TopicConfig) error {
+	if s.cacheConfig != nil {
+		return s.cacheConfig(ctx, cfg)
+	}
+	return s.metadata.UpdateTopicConfig(ctx, cfg)
+}
+
+func (s *EtcdStore) refreshCachedTopicConfig(topic string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.refreshSnapshot(ctx); err != nil {
+		return
+	}
+	cfg, err := s.FetchTopicConfig(ctx, topic)
+	if err != nil {
+		return
+	}
+	_ = s.cacheTopicConfig(ctx, cfg)
 }
 
 func (s *EtcdStore) partitionExists(ctx context.Context, topic string, partition int32) (bool, error) {

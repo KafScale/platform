@@ -1375,8 +1375,11 @@ func (h *handler) handleCreateTopics(ctx context.Context, header *protocol.Reque
 	if header.APIVersion < 0 || header.APIVersion > protocol.CreateTopicsMaxVersion {
 		return nil, fmt.Errorf("create topics version %d not supported", header.APIVersion)
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(max(req.TimeoutMillis, 0))*time.Millisecond)
-	defer cancel()
+	if req.TimeoutMillis > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutMillis)*time.Millisecond)
+		defer cancel()
+	}
 	resp := kmsg.NewPtrCreateTopicsResponse()
 	available := h.allowAdminAPIs && h.etcdAvailable()
 	counts := make(map[string]int, len(req.Topics))
@@ -1461,9 +1464,6 @@ func (h *handler) validateCreateTopic(ctx context.Context, topic kmsg.CreateTopi
 		if *existing.Topic == topic.Topic {
 			return metadata.ErrTopicExists
 		}
-	}
-	if len(meta.Brokers) == 0 {
-		return &kerr.Error{Code: kerr.InvalidReplicationFactor.Code, Message: "cannot create a topic without a broker"}
 	}
 	return nil
 }

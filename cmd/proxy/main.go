@@ -71,9 +71,10 @@ type proxy struct {
 	backendBackoff       time.Duration
 	// readyzFetchProbe gates /readyz on an actual Fetch round-trip to a
 	// backend, not merely on "a backend exists". See fetchProbe.
-	readyzFetchProbe bool
-	security         *proxySecurity
-	lfs              *lfsModule // nil when LFS disabled
+	readyzFetchProbe  bool
+	security          *proxySecurity
+	lfs               *lfsModule // nil when LFS disabled
+	createTopicsCache createTopicsVersionCache
 }
 
 func main() {
@@ -760,7 +761,7 @@ func (p *proxy) handleConnection(ctx context.Context, conn net.Conn) {
 		}
 
 		if header.APIKey == protocol.APIKeyApiVersion {
-			resp, err := p.handleApiVersions(ctx, header, pool)
+			resp, err := p.handleApiVersions(header)
 			if err != nil {
 				p.logger.Warn("api versions handling failed", "error", err)
 				return
@@ -1412,7 +1413,7 @@ func waitBackendRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func (p *proxy) handleApiVersions(ctx context.Context, header *protocol.RequestHeader, pool *connPool) ([]byte, error) {
+func (p *proxy) handleApiVersions(header *protocol.RequestHeader) ([]byte, error) {
 	resp := kmsg.NewPtrApiVersionsResponse()
 	resp.ErrorCode = protocol.NONE
 	responseVersion := header.APIVersion
@@ -1422,7 +1423,7 @@ func (p *proxy) handleApiVersions(ctx context.Context, header *protocol.RequestH
 	}
 	resp.ApiKeys = append([]kmsg.ApiVersionsResponseApiKey(nil), p.apiVersions...)
 	if resp.ErrorCode == protocol.NONE {
-		maximum := p.backendCreateTopicsVersion(ctx, header, pool)
+		maximum := p.createTopicsVersion()
 		for i, api := range resp.ApiKeys {
 			if api.ApiKey != protocol.APIKeyCreateTopics {
 				continue

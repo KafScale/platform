@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/KafScale/platform/v2/pkg/acl"
 	metadatapb "github.com/KafScale/platform/v2/pkg/gen/metadata"
@@ -46,31 +47,36 @@ func (h *handler) normalizeCreateTopic(topic kmsg.CreateTopicsRequestTopic, vers
 	if topic.NumPartitions <= 0 {
 		return topic, kerr.InvalidPartitions
 	}
-	if topic.ReplicationFactor != 1 {
-		return topic, &kerr.Error{Code: kerr.InvalidReplicationFactor.Code, Message: fmt.Sprintf("KafScale supports replication factor 1; requested %d", topic.ReplicationFactor)}
+	if topic.ReplicationFactor < 1 {
+		return topic, &kerr.Error{Code: kerr.InvalidReplicationFactor.Code, Message: fmt.Sprintf("replication factor must be at least 1, or -1 for the default; requested %d", topic.ReplicationFactor)}
 	}
 	return topic, nil
 }
 
-func (h *handler) createTopicResponseConfigs(ctx context.Context, header *protocol.RequestHeader, validateOnly bool, cfg *metadatapb.TopicConfig, result *kmsg.CreateTopicsResponseTopic) {
+func (h *handler) checkCreateBrokers(ctx context.Context, replicationFactor int16) error {
+	meta, err := h.store.Metadata(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if int(replicationFactor) > len(meta.Brokers) {
+		return &kerr.Error{Code: kerr.InvalidReplicationFactor.Code, Message: fmt.Sprintf("replication factor %d is larger than the %d available brokers", replicationFactor, len(meta.Brokers))}
+	}
+	return nil
+}
+
+func (h *handler) createTopicResponseConfigs(ctx context.Context, header *protocol.RequestHeader, cfg *metadatapb.TopicConfig, result *kmsg.CreateTopicsResponseTopic) {
 	principal := principalFromContext(ctx, header)
 	if !h.allowTopic(principal, result.Topic, acl.ActionFetch) {
 		h.recordAuthzDeniedWithPrincipal(principal, acl.ActionFetch, acl.ResourceTopic, result.Topic)
 		result.ConfigErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
 		return
 	}
-	if !validateOnly {
-		stored, err := h.store.FetchTopicConfig(ctx, result.Topic)
-		if err != nil {
-			result.ConfigErrorCode = protocol.UNKNOWN_SERVER_ERROR
-			return
-		}
-		cfg = stored
-	}
 	for _, config := range h.topicConfigEntries(cfg, nil) {
 		result.Configs = append(result.Configs, kmsg.CreateTopicsResponseTopicConfig{Name: config.Name, Value: config.Value, ReadOnly: config.ReadOnly, Source: int8(config.Source), IsSensitive: config.IsSensitive})
 	}
 }
+
+const minSegmentBytes = 14
 
 type topicConfigCreator interface {
 	CreateTopicWithConfig(context.Context, metadata.TopicSpec, *metadatapb.TopicConfig) (*protocol.MetadataTopic, error)
@@ -108,7 +114,7 @@ func applyTopicConfig(cfg *metadatapb.TopicConfig, name string, input *string) b
 		}
 		cfg.RetentionBytes = value
 	case configSegmentBytes:
-		if value <= 0 {
+		if value < minSegmentBytes || value > math.MaxInt32 {
 			return false
 		}
 		cfg.SegmentBytes = value
@@ -131,8 +137,10 @@ func (h *handler) createTopicResult(ctx context.Context, header *protocol.Reques
 	}
 	var created *protocol.MetadataTopic
 	var err error
-	spec := metadata.TopicSpec{Name: topic.Topic, NumPartitions: topic.NumPartitions, ReplicationFactor: topic.ReplicationFactor}
+	spec := metadata.TopicSpec{Name: topic.Topic, NumPartitions: topic.NumPartitions, ReplicationFactor: 1}
+	err = h.checkCreateBrokers(ctx, topic.ReplicationFactor)
 	switch {
+	case err != nil:
 	case dry:
 		err = h.validateCreateTopic(ctx, topic)
 	case len(topic.Configs) == 0:
@@ -166,6 +174,6 @@ func (h *handler) createTopicResult(ctx context.Context, header *protocol.Reques
 	}
 	if header.APIVersion >= 5 {
 		result.NumPartitions, result.ReplicationFactor = topic.NumPartitions, 1
-		h.createTopicResponseConfigs(ctx, header, dry, cfg, result)
+		h.createTopicResponseConfigs(ctx, header, cfg, result)
 	}
 }

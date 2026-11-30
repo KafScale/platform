@@ -82,21 +82,35 @@ kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --create --topic orders \
   --partitions 3 --replication-factor 1
 ```
 
-Responses include resolved partition counts, replication factor, and stored
-configs from v5, plus the created topic ID in v7. `validateOnly` resolves and
-validates defaults without creating a topic or allocating an ID. Config-read
-failures or denied config-read permissions use the separate topic config error
-field; a successful creation remains successful. Creation accepts `retention.ms`,
-`retention.bytes`, and `segment.bytes` with the same validation as `AlterConfigs`; topic metadata and overrides commit together.
+Responses include resolved partition counts, replication factor, and the
+configs just written from v5, plus the created topic ID in v7. `validateOnly`
+resolves and validates defaults without creating a topic or allocating an ID.
+A denied config read permission uses the separate topic config error field; a
+successful creation remains successful. Creation accepts `retention.ms`,
+`retention.bytes`, and `segment.bytes` with the same validation as
+`AlterConfigs`. `segment.bytes` must be between 14 and 2147483647, as in Kafka.
+Topic metadata and overrides commit together.
 Unknown configs, invalid values and manual assignments return validation errors.
-Replication factors other than 1 are rejected explicitly. Every occurrence of
+
+The replication factor may be from 1 up to the number of live brokers, or -1
+for the default from v4. KafScale keeps one copy of each partition in S3, so it
+stores and reports a replication factor of 1. A larger replication factor, or
+any create when no broker is registered, returns `INVALID_REPLICATION_FACTOR`
+with the same message for real and `validateOnly` requests. Every occurrence of
 a duplicated topic name returns `INVALID_REQUEST` without creating that topic.
-The request timeout bounds metadata operations; zero expires immediately.
+
+A positive request timeout bounds metadata operations and returns
+`REQUEST_TIMED_OUT` when it expires. As in Kafka, zero or a negative value
+creates the topic without a request deadline.
 
 Proxies intersect CreateTopics support with every available broker during
 ApiVersions negotiation. Mixed v2/v7 broker deployments therefore advertise v2
-until all backends support newer versions. A failed capability probe omits
-CreateTopics from that response.
+until all backends support newer versions. The proxy caches the result for
+`KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC` (default 60 seconds) and refreshes it in
+the background, so client ApiVersions requests do not wait for the probes. If a
+refresh fails, the proxy keeps the last known version and retries after
+`KAFSCALE_PROXY_BACKEND_BACKOFF_MS`. If no probe has succeeded yet, CreateTopics
+is omitted from the response.
 
 A broker with a fresh metadata store starts with no topics. Application topics,
 including `orders`, must be explicitly created or auto-created through a permitted

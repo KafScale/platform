@@ -207,7 +207,7 @@ func (s *createConfigReadFailureStore) FetchTopicConfig(context.Context, string)
 	return nil, errors.New("config unavailable")
 }
 
-func TestCreateTopicsConfigReadFailure(t *testing.T) {
+func TestCreateTopicsReportsWrittenConfigs(t *testing.T) {
 	for _, dry := range []bool{false, true} {
 		t.Run(fmt.Sprint(dry), func(t *testing.T) {
 			store := &createConfigReadFailureStore{Store: metadata.NewInMemoryStore(defaultMetadata())}
@@ -217,15 +217,8 @@ func TestCreateTopicsConfigReadFailure(t *testing.T) {
 			req.ValidateOnly = dry
 			req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "created", NumPartitions: -1, ReplicationFactor: -1}}
 			result := createTopicsWireResponse(t, h, 7, req).Topics[0]
-			expected := int16(protocol.UNKNOWN_SERVER_ERROR)
-			if dry {
-				expected = 0
-			}
-			if result.ErrorCode != 0 || result.ConfigErrorCode != expected || result.NumPartitions != 1 || result.ReplicationFactor != 1 {
-				t.Fatal(result)
-			}
-			if dry && store.reads != 0 {
-				t.Fatal("validateOnly read a nonexistent config")
+			if result.ErrorCode != 0 || result.ConfigErrorCode != 0 || result.NumPartitions != 1 || result.ReplicationFactor != 1 || len(result.Configs) != 3 || store.reads != 0 {
+				t.Fatal(result, store.reads)
 			}
 		})
 	}
@@ -367,6 +360,8 @@ func TestCreateTopicsInvalidConfigsDoNotCreate(t *testing.T) {
 		{{Name: "retention.ms", Value: kmsg.StringPtr("-2")}},
 		{{Name: "retention.bytes", Value: kmsg.StringPtr("oops")}},
 		{{Name: "segment.bytes", Value: kmsg.StringPtr("0")}},
+		{{Name: "segment.bytes", Value: kmsg.StringPtr("13")}},
+		{{Name: "segment.bytes", Value: kmsg.StringPtr("2147483648")}},
 		{{Name: "retention.ms"}},
 		{{Name: "retention.ms", Value: kmsg.StringPtr("1")}, {Name: "retention.ms", Value: kmsg.StringPtr("2")}},
 	} {
@@ -408,29 +403,87 @@ func (s deadlineCreateStore) CreateTopic(ctx context.Context, _ metadata.TopicSp
 }
 
 func TestCreateTopicsRequestTimeout(t *testing.T) {
-	for _, timeout := range []int32{0, 1} {
+	for _, timeout := range []int32{-1, 0} {
 		store := metadata.NewInMemoryStore(defaultMetadata())
-		h := newTestHandler(deadlineCreateStore{store})
+		h := newTestHandler(store)
 		t.Cleanup(h.coordinator.Stop)
 		req := kmsg.NewPtrCreateTopicsRequest()
 		req.TimeoutMillis = timeout
-		req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "timeout", NumPartitions: 1, ReplicationFactor: 1}}
+		req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "immediate", NumPartitions: 1, ReplicationFactor: 1}}
 		result := createTopicsWireResponse(t, h, 7, req).Topics[0]
-		if result.ErrorCode != protocol.REQUEST_TIMED_OUT || topicExists(t, context.Background(), store, "timeout") {
-			t.Fatal(result)
+		if result.ErrorCode != 0 || !topicExists(t, context.Background(), store, "immediate") {
+			t.Fatalf("timeout %d: %+v", timeout, result)
+		}
+	}
+	store := metadata.NewInMemoryStore(defaultMetadata())
+	h := newTestHandler(deadlineCreateStore{store})
+	t.Cleanup(h.coordinator.Stop)
+	req := kmsg.NewPtrCreateTopicsRequest()
+	req.TimeoutMillis = 1
+	req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "timeout", NumPartitions: 1, ReplicationFactor: 1}}
+	result := createTopicsWireResponse(t, h, 7, req).Topics[0]
+	if result.ErrorCode != protocol.REQUEST_TIMED_OUT || topicExists(t, context.Background(), store, "timeout") {
+		t.Fatal(result)
+	}
+}
+
+func TestCreateTopicsReplicationFactorUpToBrokers(t *testing.T) {
+	state := defaultMetadata()
+	state.Brokers = append(state.Brokers, protocol.MetadataBroker{NodeID: 2}, protocol.MetadataBroker{NodeID: 3})
+	brokers := len(state.Brokers)
+	for _, dry := range []bool{false, true} {
+		store := metadata.NewInMemoryStore(state)
+		h := newTestHandler(store)
+		t.Cleanup(h.coordinator.Stop)
+		req := kmsg.NewPtrCreateTopicsRequest()
+		req.ValidateOnly = dry
+		req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "replicated", NumPartitions: 1, ReplicationFactor: int16(brokers)}, {Topic: "too-many", NumPartitions: 1, ReplicationFactor: int16(brokers + 1)}}
+		resp := createTopicsWireResponse(t, h, 7, req)
+		accepted, rejected := resp.Topics[0], resp.Topics[1]
+		if accepted.ErrorCode != 0 || accepted.ReplicationFactor != 1 || topicExists(t, context.Background(), store, "replicated") == dry {
+			t.Fatal(accepted)
+		}
+		if rejected.ErrorCode != kerr.InvalidReplicationFactor.Code || rejected.ErrorMessage == nil || !strings.Contains(*rejected.ErrorMessage, fmt.Sprintf("%d available brokers", brokers)) || topicExists(t, context.Background(), store, "too-many") {
+			t.Fatal(rejected)
+		}
+		if !dry {
+			cfg, err := store.FetchTopicConfig(context.Background(), "replicated")
+			if err != nil || cfg.ReplicationFactor != 1 {
+				t.Fatal(cfg, err)
+			}
 		}
 	}
 }
 
-func TestCreateTopicsRejectsReplicationAboveOne(t *testing.T) {
-	state := defaultMetadata()
-	state.Brokers = append(state.Brokers, protocol.MetadataBroker{NodeID: 2}, protocol.MetadataBroker{NodeID: 3})
-	h := newTestHandler(metadata.NewInMemoryStore(state))
-	t.Cleanup(h.coordinator.Stop)
-	req := kmsg.NewPtrCreateTopicsRequest()
-	req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "replicated", NumPartitions: 1, ReplicationFactor: 3}}
-	result := createTopicsWireResponse(t, h, 7, req).Topics[0]
-	if result.ErrorCode != kerr.InvalidReplicationFactor.Code || result.ErrorMessage == nil || !strings.Contains(*result.ErrorMessage, "requested 3") {
-		t.Fatal(result)
+func TestCreateTopicsWithoutBrokersMatchesValidateOnly(t *testing.T) {
+	var results []kmsg.CreateTopicsResponseTopic
+	for _, dry := range []bool{false, true} {
+		state := defaultMetadata()
+		state.Brokers = nil
+		h := newTestHandler(metadata.NewInMemoryStore(state))
+		t.Cleanup(h.coordinator.Stop)
+		req := kmsg.NewPtrCreateTopicsRequest()
+		req.ValidateOnly = dry
+		req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "orphan", NumPartitions: 1, ReplicationFactor: 1}}
+		results = append(results, createTopicsWireResponse(t, h, 7, req).Topics[0])
+	}
+	create, validate := results[0], results[1]
+	if create.ErrorCode != kerr.InvalidReplicationFactor.Code || create.ErrorCode != validate.ErrorCode || create.ErrorMessage == nil || validate.ErrorMessage == nil || *create.ErrorMessage != *validate.ErrorMessage {
+		t.Fatal(create, validate)
+	}
+}
+
+func TestCreateTopicsSegmentBytesBounds(t *testing.T) {
+	for _, value := range []string{"14", "2147483647"} {
+		store := metadata.NewInMemoryStore(defaultMetadata())
+		h := newTestHandler(store)
+		t.Cleanup(h.coordinator.Stop)
+		req := kmsg.NewPtrCreateTopicsRequest()
+		req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "segments", NumPartitions: 1, ReplicationFactor: 1, Configs: []kmsg.CreateTopicsRequestTopicConfig{{Name: "segment.bytes", Value: kmsg.StringPtr(value)}}}}
+		result := createTopicsWireResponse(t, h, 7, req).Topics[0]
+		cfg, err := store.FetchTopicConfig(context.Background(), "segments")
+		if result.ErrorCode != 0 || err != nil || strconv.FormatInt(cfg.SegmentBytes, 10) != value {
+			t.Fatal(value, result, cfg, err)
+		}
 	}
 }

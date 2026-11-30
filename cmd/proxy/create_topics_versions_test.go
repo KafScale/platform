@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +28,84 @@ import (
 	"github.com/KafScale/platform/v2/pkg/protocol"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
+
+type fakeCreateTopicsBackends struct {
+	mu       sync.Mutex
+	versions map[string]int16
+	dials    atomic.Int32
+}
+
+func (f *fakeCreateTopicsBackends) set(addr string, version int16) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.versions[addr] = version
+}
+
+func (f *fakeCreateTopicsBackends) get(addr string) int16 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.versions[addr]
+}
+
+func (f *fakeCreateTopicsBackends) dial(_ context.Context, addr string) (net.Conn, error) {
+	f.dials.Add(1)
+	if f.get(addr) == -2 {
+		return nil, errors.New("offline")
+	}
+	server, client := net.Pipe()
+	go func() {
+		defer func() { _ = server.Close() }()
+		for {
+			frame, err := protocol.ReadFrame(server)
+			if err != nil {
+				return
+			}
+			header, request, err := protocol.ParseRequest(frame.Payload)
+			if err != nil || request.Key() != protocol.APIKeyApiVersion || header.APIVersion != 0 {
+				return
+			}
+			response := kmsg.NewPtrApiVersionsResponse()
+			if version := f.get(addr); version >= 0 {
+				response.ApiKeys = []kmsg.ApiVersionsResponseApiKey{{ApiKey: protocol.APIKeyCreateTopics, MinVersion: 0, MaxVersion: version}}
+			}
+			if err := protocol.WriteFrame(server, protocol.EncodeResponse(header.CorrelationID, 0, response)); err != nil {
+				return
+			}
+		}
+	}()
+	return client, nil
+}
+
+func newCreateTopicsVersionProxy(versions ...int16) (*proxy, *fakeCreateTopicsBackends) {
+	backends := &fakeCreateTopicsBackends{versions: make(map[string]int16)}
+	p := &proxy{apiVersions: generateProxyApiVersions(), dialTimeout: time.Second, cacheTTL: time.Minute, backendBackoff: time.Second}
+	for i, version := range versions {
+		addr := fmt.Sprint(i)
+		p.backends = append(p.backends, addr)
+		backends.versions[addr] = version
+	}
+	p.createTopicsCache.dial = backends.dial
+	return p, backends
+}
+
+func advertisedCreateTopicsVersion(t *testing.T, p *proxy) int16 {
+	t.Helper()
+	wire, err := p.handleApiVersions(&protocol.RequestHeader{APIVersion: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := kmsg.NewPtrApiVersionsResponse()
+	response.Version = 3
+	if err := response.ReadFrom(wire[4:]); err != nil {
+		t.Fatal(err)
+	}
+	for _, api := range response.ApiKeys {
+		if api.ApiKey == protocol.APIKeyCreateTopics {
+			return api.MaxVersion
+		}
+	}
+	return -1
+}
 
 func TestProxyCreateTopicsVersionTracksBackends(t *testing.T) {
 	for _, tc := range []struct {
@@ -36,69 +115,86 @@ func TestProxyCreateTopicsVersionTracksBackends(t *testing.T) {
 		{[]int16{2, 7}, 2}, {[]int16{7, 7}, 7}, {[]int16{3, 5}, 3}, {[]int16{7, -1}, -1}, {[]int16{7, -2}, -1},
 	} {
 		t.Run(fmt.Sprint(tc.versions), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			p := &proxy{apiVersions: generateProxyApiVersions(), dialTimeout: time.Second}
-			versions := make(map[string]int16)
-			for i, version := range tc.versions {
-				addr := fmt.Sprint(i)
-				p.backends = append(p.backends, addr)
-				versions[addr] = version
-			}
-			pool := newConnPool(time.Second)
-			defer pool.Close()
-			var dials atomic.Int32
-			pool.dial = func(_ context.Context, addr string) (net.Conn, error) {
-				dials.Add(1)
-				if versions[addr] == -2 {
-					return nil, errors.New("offline")
-				}
-				server, client := net.Pipe()
-				go func() {
-					defer func() { _ = server.Close() }()
-					for {
-						frame, err := protocol.ReadFrame(server)
-						if err != nil {
-							return
-						}
-						header, request, err := protocol.ParseRequest(frame.Payload)
-						if err != nil || request.Key() != protocol.APIKeyApiVersion || header.APIVersion != 0 {
-							return
-						}
-						response := kmsg.NewPtrApiVersionsResponse()
-						if versions[addr] >= 0 {
-							response.ApiKeys = []kmsg.ApiVersionsResponseApiKey{{ApiKey: protocol.APIKeyCreateTopics, MinVersion: 0, MaxVersion: versions[addr]}}
-						}
-						if err := protocol.WriteFrame(server, protocol.EncodeResponse(header.CorrelationID, 0, response)); err != nil {
-							return
-						}
-					}
-				}()
-				return client, nil
-			}
-			for i := 0; i < 2; i++ {
-				wire, err := p.handleApiVersions(ctx, &protocol.RequestHeader{APIVersion: 3, CorrelationID: int32(i)}, pool)
-				if err != nil {
-					t.Fatal(err)
-				}
-				response := kmsg.NewPtrApiVersionsResponse()
-				response.Version = 3
-				if err := response.ReadFrom(wire[4:]); err != nil {
-					t.Fatal(err)
-				}
-				got := int16(-1)
-				for _, api := range response.ApiKeys {
-					if api.ApiKey == protocol.APIKeyCreateTopics {
-						got = api.MaxVersion
-					}
-				}
-				if got != tc.want {
+			p, backends := newCreateTopicsVersionProxy(tc.versions...)
+			fixed := time.Unix(1000, 0)
+			p.createTopicsCache.now = func() time.Time { return fixed }
+			for i := 0; i < 3; i++ {
+				if got := advertisedCreateTopicsVersion(t, p); got != tc.want {
 					t.Fatalf("advertised=%d want=%d", got, tc.want)
 				}
 			}
-			if tc.want >= 0 && dials.Load() != int32(len(tc.versions)) {
-				t.Fatalf("connections not reused: %d", dials.Load())
+			if backends.dials.Load() != int32(len(tc.versions)) {
+				t.Fatalf("probed %d times, want one probe per backend", backends.dials.Load())
 			}
 		})
+	}
+}
+
+func TestProxyCreateTopicsVersionRefreshesInBackground(t *testing.T) {
+	p, backends := newCreateTopicsVersionProxy(7)
+	var clockMu sync.Mutex
+	now := time.Unix(1000, 0)
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		now = now.Add(d)
+	}
+	p.createTopicsCache.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	spawned := make(chan func(), 4)
+	p.createTopicsCache.spawn = func(fn func()) { spawned <- fn }
+	runRefresh := func() {
+		t.Helper()
+		select {
+		case fn := <-spawned:
+			fn()
+		default:
+			t.Fatal("no background refresh was started")
+		}
+	}
+	noRefresh := func() {
+		t.Helper()
+		if len(spawned) != 0 {
+			t.Fatal("unexpected background refresh")
+		}
+	}
+	expect := func(want int16) {
+		t.Helper()
+		if got := advertisedCreateTopicsVersion(t, p); got != want {
+			t.Fatalf("advertised=%d want=%d", got, want)
+		}
+	}
+
+	expect(7)
+	noRefresh()
+	backends.set("0", 3)
+	advance(time.Minute - time.Nanosecond)
+	expect(7)
+	noRefresh()
+
+	advance(time.Nanosecond)
+	expect(7)
+	expect(7)
+	runRefresh()
+	noRefresh()
+	expect(3)
+
+	backends.set("0", -2)
+	advance(time.Minute)
+	expect(3)
+	runRefresh()
+	expect(3)
+	noRefresh()
+
+	backends.set("0", 5)
+	advance(time.Second)
+	expect(3)
+	runRefresh()
+	expect(5)
+	if backends.dials.Load() != 4 {
+		t.Fatalf("probed %d times, want 4", backends.dials.Load())
 	}
 }
