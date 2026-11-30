@@ -527,9 +527,9 @@ func TestCreateTopicsRejectsUnsupportedCompatibilityConfigs(t *testing.T) {
 	for _, tc := range []struct {
 		name, value, message string
 	}{
-		{"cleanup.policy", "compact", "cleanup.policy=compact is not supported"},
-		{"cleanup.policy", "compact,delete", "cleanup.policy=compact is not supported"},
-		{"cleanup.policy", "delete, compact", "cleanup.policy=compact is not supported"},
+		{"cleanup.policy", "compact", "cleanup.policy=compact is not supported; KafScale has no log compaction"},
+		{"cleanup.policy", "compact,delete", "cleanup.policy=compact is not supported; KafScale has no log compaction"},
+		{"cleanup.policy", "delete, compact", "cleanup.policy=compact is not supported; KafScale has no log compaction"},
 		{"cleanup.policy", "remove", "only delete is accepted"},
 		{"message.timestamp.type", "LogAppendTime", "KafScale stores CreateTime"},
 		{"min.insync.replicas", "0", "at least 1"},

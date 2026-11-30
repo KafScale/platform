@@ -92,14 +92,14 @@ Topic configs at creation:
 
 - Stored: `retention.ms`, `retention.bytes` and `segment.bytes`, with the same
   validation as `AlterConfigs`. CreateTopics and `AlterConfigs` both require
-  `segment.bytes` to be between 14 and 2147483647, as in Kafka. Topic metadata and overrides commit
-  together.
+  `segment.bytes` to be between 14 and 2147483647, as in Kafka. Topic metadata
+  and overrides commit together.
 - Accepted and ignored: `cleanup.policy=delete`,
   `message.timestamp.type=CreateTime` and `min.insync.replicas` set to an
   integer of at least 1. They match what KafScale already does, so they are
   not stored and not listed in the response. `AlterConfigs` still rejects them.
 - Rejected with `INVALID_CONFIG`: `cleanup.policy` with `compact`, including
-  `compact,delete`, because KafScale removes data only by retention;
+  `compact,delete`, because KafScale has no log compaction;
   `message.timestamp.type=LogAppendTime`; any other config; invalid values;
   a config set twice. Manual replica assignments return
   `INVALID_REPLICA_ASSIGNMENT`.
@@ -107,20 +107,21 @@ Topic configs at creation:
 Kafka Streams repartition topics are created with `cleanup.policy=delete`,
 `segment.bytes=52428800`, `retention.ms=-1` and
 `message.timestamp.type=CreateTime`, so Streams can create them. Streams then
-purges them with `DeleteRecords`, which KafScale does not support, so their data
-stays until the topic is deleted. Streams changelog topics, the Kafka Connect
-config, offset and status topics and the Schema Registry `_schemas` topic are
-created with `cleanup.policy=compact`. Those creates still fail, so stateful
-Streams applications, Kafka Connect and Schema Registry cannot create their
-internal topics on KafScale.
+purges them with `DeleteRecords`, which KafScale does not support. Streams logs
+the failed purge and keeps running. Repartition data stays until the topic is
+deleted or an S3 lifecycle rule expires it. Streams changelog topics, the Kafka
+Connect config, offset and status topics and the Schema Registry `_schemas`
+topic are created with `cleanup.policy=compact`. Those creates still fail, so
+stateful Streams applications, Kafka Connect and Schema Registry cannot create
+their internal topics on KafScale.
 
 The replication factor may be from 1 up to the number of registered brokers,
 or -1 for the default from v4. KafScale keeps one copy of each partition in S3,
 so it stores and reports a replication factor of 1. A larger replication
 factor, or any create when no broker is registered, returns
 `INVALID_REPLICATION_FACTOR` with the same message for real and `validateOnly`
-requests. Every occurrence of
-a duplicated topic name returns `INVALID_REQUEST` without creating that topic.
+requests. Every occurrence of a duplicated topic name returns `INVALID_REQUEST`
+without creating that topic.
 
 A positive request timeout bounds metadata operations and returns
 `REQUEST_TIMED_OUT` when it expires. As in Kafka, zero or a negative value

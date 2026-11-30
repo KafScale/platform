@@ -133,7 +133,7 @@ func checkIgnoredCreateConfig(name string, input *string) (bool, *kerr.Error) {
 			policies[i] = strings.TrimSpace(policies[i])
 		}
 		if slices.Contains(policies, "compact") {
-			return true, invalidTopicConfig("cleanup.policy=compact is not supported; KafScale removes data only by retention")
+			return true, invalidTopicConfig("cleanup.policy=compact is not supported; KafScale has no log compaction")
 		}
 		for _, policy := range policies {
 			if policy != "delete" {
