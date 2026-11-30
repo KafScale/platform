@@ -23,6 +23,28 @@ schema:
 
 Run Kafka yourself and keep the data on Cloudflare R2. R2's free tier gives you **10 GB-month of storage every month**, and R2 charges **nothing for egress** for any storage class (source: [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/)). KafScale brokers are stateless and keep every record in object storage, so R2 is the whole storage bill. Consumers in another cloud, region or office read segments from R2 without transfer fees.
 
+## Stream your backend data straight to the apps you run on Cloudflare
+
+KafScale can feed the apps you already run on Cloudflare. The records live in R2, and a small consumer you run is the link: it reads a topic and writes an index, the latest state or embeddings to [R2](https://developers.cloudflare.com/r2/), [Workers KV](https://developers.cloudflare.com/kv/) or [Vectorize](https://developers.cloudflare.com/vectorize/). A [Worker](https://developers.cloudflare.com/workers/) or a [Pages](https://developers.cloudflare.com/pages/) app then serves that data at the edge. Workers cannot speak the Kafka protocol directly, so they cannot consume from the KafScale proxy themselves.
+
+### Web3 indexing
+
+Chain events, for example XRPL transactions or EVM logs, are produced into a KafScale topic. A small consumer builds an index or the latest state and writes it to R2 or Workers KV. A dApp front end on Workers or Pages reads that index at the edge. If you change the index shape, replay the topic from R2 and rebuild it. Those reads have no egress cost (source: [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/)).
+
+1. Your chain indexer, or another process you run, produces events into a KafScale topic. The records stay in R2.
+2. A consumer you run reads the topic and writes an index or the latest state to R2 or Workers KV.
+3. A dApp on Workers or Pages serves that index at the edge.
+4. To rebuild, replay the topic from R2. There is no egress fee for those reads.
+
+### AI and RAG
+
+Documents, tickets or events stream through KafScale. A consumer you run chunks the records, embeds them with [Workers AI](https://developers.cloudflare.com/workers-ai/) and stores the vectors in [Vectorize](https://developers.cloudflare.com/vectorize/get-started/embeddings/). A Worker then serves search or chat over that data (see Cloudflare's [RAG tutorial](https://developers.cloudflare.com/workers-ai/guides/tutorials/build-a-retrieval-augmented-generation-ai/)). The full history stays in R2, so when you change embedding models you can re-embed from the topic without paying egress (source: [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/)).
+
+1. Documents, tickets or events are produced into a KafScale topic and stored in R2.
+2. A consumer you run chunks each record, embeds it with Workers AI and writes the vectors to Vectorize.
+3. A Worker serves search or chat over the index.
+4. When you change models, replay the topic from R2 and re-embed.
+
 ## Cloudflare R2
 
 [Cloudflare R2](https://developers.cloudflare.com/r2/) is S3-compatible object storage. KafScale talks to it with the same AWS SDK it uses for Amazon S3, so you don't need a plugin or a separate driver. You set the R2 endpoint, region `auto` and an API token.
