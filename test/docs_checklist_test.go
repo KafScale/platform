@@ -36,7 +36,7 @@ func TestConsoleLinksUseUIPath(t *testing.T) {
 	}
 }
 
-func TestTopicCreateDocsPassReplicationFactor(t *testing.T) {
+func TestTopicCreateDocsShowSupportedCounts(t *testing.T) {
 	create := regexp.MustCompile(`kafka-topics(\.sh)?\s[^\n]*--create(?:[^\n]*\\\n)*[^\n]*`)
 	for _, rel := range []string{"examples/E50_JS-kafscale-demo/KAFSCALE-COMPATIBILITY.md", "docs/protocol.md"} {
 		commands := create.FindAllString(readRepoDoc(t, rel), -1)
@@ -44,13 +44,26 @@ func TestTopicCreateDocsPassReplicationFactor(t *testing.T) {
 			t.Errorf("%s has no kafka-topics --create example", rel)
 		}
 		for _, command := range commands {
-			if !strings.Contains(command, "--replication-factor") {
+			if rel != "docs/protocol.md" && !strings.Contains(command, "--replication-factor") {
 				t.Errorf("%s: kafka-topics --create without --replication-factor: %s", rel, command)
 			}
 		}
 	}
-	if !strings.Contains(readRepoDoc(t, "docs/protocol.md"), "CreateTopicRequest version 4+") {
-		t.Error("docs/protocol.md does not explain the CreateTopics version requirement")
+	doc := readRepoDoc(t, "docs/protocol.md")
+	var defaults, explicit bool
+	for _, command := range create.FindAllString(doc, -1) {
+		partitions := strings.Contains(command, "--partitions")
+		replicas := strings.Contains(command, "--replication-factor")
+		defaults = defaults || (!partitions && !replicas)
+		explicit = explicit || (partitions && replicas)
+	}
+	if !defaults || !explicit {
+		t.Error("docs/protocol.md must show both default and explicit topic creation")
+	}
+	for _, want := range []string{"v4+", "KAFSCALE_AUTO_CREATE_PARTITIONS", "v0–v3"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("docs/protocol.md does not explain %s", want)
+		}
 	}
 }
 

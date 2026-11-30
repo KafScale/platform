@@ -2047,3 +2047,15 @@ func TestAdvertisedPortBoundaries(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestCreateTopicsAdvertisedVersions(t *testing.T) {
+	for _, entry := range generateProxyApiVersions() {
+		if entry.ApiKey == protocol.APIKeyCreateTopics {
+			if entry.MinVersion != 0 || entry.MaxVersion != 7 {
+				t.Fatal(entry)
+			}
+			return
+		}
+	}
+	t.Fatal("CreateTopics is not advertised")
+}

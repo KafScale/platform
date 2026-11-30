@@ -54,7 +54,7 @@ restart persistence requires etcd.
 | 16 | ListGroups | 0-5 | Ops visibility (wide range for older admin clients) |
 | 23 | OffsetForLeaderEpoch | 3 | Safe consumer recovery |
 | 18 | ApiVersions | 0-4 | Client capability negotiation |
-| 19 | CreateTopics | 0-2 | Topic management |
+| 19 | CreateTopics | 0-7 | Topic management; default counts v4+, resolved settings v5+, topic IDs v7 |
 | 20 | DeleteTopics | 0-2 | Topic management |
 | 22 | InitProducerId | 0-4 | Nontransactional idempotent producers; fresh ID, epoch 0 |
 | 32 | DescribeConfigs | 4 | Read topic/broker config |
@@ -64,17 +64,31 @@ restart persistence requires etcd.
 
 ### Creating topics with the Apache Kafka CLI
 
-KafScale supports CreateTopics v0 to v2. These versions require an explicit
-partition count and replication factor, so always pass both to `kafka-topics.sh
---create`. Without `--replication-factor`, Apache Kafka 3.x clients fail with
-`UnsupportedVersionException: Creating topics with default partitions/replication
-factor are only supported in CreateTopicRequest version 4+`. KafScale stores data
-in S3, so use a replication factor of 1:
+KafScale supports CreateTopics v0 through v7 on brokers and proxies. With v4+
+clients, omitted counts (`-1`) resolve to `KAFSCALE_AUTO_CREATE_PARTITIONS`
+(default 1; nonpositive values fall back to 1) and replication factor 1.
+Explicit creation uses these defaults even when automatic topic creation is
+disabled. S3 provides durability; metadata reports one broker replica per
+partition.
+
+```bash
+kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --create --topic orders
+```
+
+Explicit counts continue to work, including with legacy v0–v3 clients:
 
 ```bash
 kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --create --topic orders \
   --partitions 3 --replication-factor 1
 ```
+
+Responses include resolved partition counts, replication factor, and stored
+configs from v5, plus the created topic ID in v7. `validateOnly` resolves and
+validates defaults without creating a topic or allocating an ID. Config-read
+failures or denied config-read permissions use the separate topic config error
+field; a successful creation remains successful. Manual replica assignments and
+creation-time config overrides return validation errors. Runtime config changes
+use the existing `AlterConfigs` allowlist.
 
 A broker with a fresh metadata store starts with no topics. Application topics,
 including `orders`, must be explicitly created or auto-created through a permitted

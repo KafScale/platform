@@ -243,7 +243,7 @@ decoding the unsupported body and keep the connection open for a client retry.
 | 16 | ListGroups | 5 | ✅ Full | Ops debugging - enumerate all consumer groups |
 | 23 | OffsetForLeaderEpoch | 3 | ✅ Full | Safe consumer recovery after broker failover |
 | 18 | ApiVersions | 0-4 | ✅ Full | Client capability negotiation |
-| 19 | CreateTopics | 0-2 | ✅ Full | Topic management |
+| 19 | CreateTopics | 0-7 | ✅ Full | Defaults v4+, resolved settings v5+, IDs v7; see [protocol semantics](docs/protocol.md) |
 | 20 | DeleteTopics | 0-2 | ✅ Full | Topic management |
 | 22 | InitProducerId | 0-4 | ✅ Nontransactional | Idempotent producers; transactions unsupported |
 | 32 | DescribeConfigs | 4 | ✅ Full | Read topic/broker config with broker-ID validation and proxy routing; see [protocol semantics](docs/protocol.md) |

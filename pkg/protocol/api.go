@@ -43,3 +43,5 @@ const (
 
 // ApiVersionsMaxVersion is the highest ApiVersions schema supported by KafScale.
 const ApiVersionsMaxVersion int16 = 4
+
+const CreateTopicsMaxVersion int16 = 7

@@ -1795,7 +1795,7 @@ func generateProxyApiVersions() []kmsg.ApiVersionsResponseApiKey {
 		{key: protocol.APIKeyDescribeConfigs, min: 4, max: 4},
 		{key: protocol.APIKeyAlterConfigs, min: 1, max: 1},
 		{key: protocol.APIKeyCreatePartitions, min: 0, max: 3},
-		{key: protocol.APIKeyCreateTopics, min: 0, max: 2},
+		{key: protocol.APIKeyCreateTopics, min: 0, max: protocol.CreateTopicsMaxVersion},
 		{key: protocol.APIKeyDeleteTopics, min: 0, max: 2},
 		{key: protocol.APIKeyDeleteGroups, min: 0, max: 2},
 	}

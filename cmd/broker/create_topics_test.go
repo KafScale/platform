@@ -1,0 +1,318 @@
+// Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+// This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"testing"
+
+	metadatapb "github.com/KafScale/platform/v2/pkg/gen/metadata"
+	"github.com/KafScale/platform/v2/pkg/metadata"
+	"github.com/KafScale/platform/v2/pkg/protocol"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kmsg"
+)
+
+func createTopicsWireResponse(t *testing.T, h *handler, version int16, req *kmsg.CreateTopicsRequest) *kmsg.CreateTopicsResponse {
+	t.Helper()
+	req.SetVersion(version)
+	payload := kmsg.NewRequestFormatter(kmsg.FormatterClientID("creator")).AppendRequest(nil, req, 123)[4:]
+	header, parsed, err := protocol.ParseRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := h.Handle(context.Background(), header, parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decodeKmsgResponse(t, version, wire, kmsg.NewPtrCreateTopicsResponse)
+}
+
+func TestCreateTopicsVersionedDefaults(t *testing.T) {
+	t.Setenv("KAFSCALE_SEGMENT_BYTES", "8388608")
+	for version := int16(0); version <= 7; version++ {
+		for _, validateOnly := range []bool{false, true} {
+			if version == 0 && validateOnly {
+				continue
+			}
+			for _, tc := range []struct {
+				name       string
+				partitions int32
+				replicas   int16
+				want       int32
+			}{
+				{"explicit", 4, 1, 4}, {"defaults", -1, -1, 3}, {"default_partitions", -1, 1, 3}, {"default_replicas", 2, -1, 2},
+			} {
+				t.Run(fmt.Sprintf("v%d/%s/validate%t", version, tc.name, validateOnly), func(t *testing.T) {
+					store := metadata.NewInMemoryStore(defaultMetadata())
+					h := newTestHandler(store)
+					t.Cleanup(h.coordinator.Stop)
+					h.autoCreateTopics = false
+					h.autoCreatePartitions = 3
+					req := kmsg.NewPtrCreateTopicsRequest()
+					req.ValidateOnly = validateOnly
+					req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "created", NumPartitions: tc.partitions, ReplicationFactor: tc.replicas}}
+					resp := createTopicsWireResponse(t, h, version, req)
+					if len(resp.Topics) != 1 {
+						t.Fatal(resp)
+					}
+					result := resp.Topics[0]
+					expected := int16(0)
+					if version < 4 {
+						if tc.partitions == -1 {
+							expected = kerr.InvalidPartitions.Code
+						} else if tc.replicas == -1 {
+							expected = kerr.InvalidReplicationFactor.Code
+						}
+					}
+					if result.ErrorCode != expected {
+						t.Fatalf("response: %+v, want %d", result, expected)
+					}
+					exists := topicExists(t, context.Background(), store, "created")
+					if exists != (expected == 0 && !validateOnly) {
+						t.Fatalf("created=%t validate=%t error=%d", exists, validateOnly, result.ErrorCode)
+					}
+					if expected != 0 {
+						if result.NumPartitions != -1 || result.ReplicationFactor != -1 || len(result.Configs) != 0 || result.TopicID != [16]byte{} {
+							t.Fatal(result)
+						}
+						return
+					}
+					if version >= 5 {
+						if result.NumPartitions != tc.want || result.ReplicationFactor != 1 || result.ConfigErrorCode != 0 {
+							t.Fatal(result)
+						}
+						expectedConfigs := map[string]string{"retention.ms": "-1", "retention.bytes": "-1", "segment.bytes": strconv.FormatInt(int64(h.segmentBytes), 10)}
+						if len(result.Configs) != len(expectedConfigs) {
+							t.Fatal(result.Configs)
+						}
+						for _, cfg := range result.Configs {
+							if cfg.Value == nil || *cfg.Value != expectedConfigs[cfg.Name] || cfg.Source != int8(kmsg.ConfigSourceDefaultConfig) || cfg.ReadOnly || cfg.IsSensitive {
+								t.Fatal(cfg)
+							}
+						}
+					} else if result.NumPartitions != -1 || result.ReplicationFactor != -1 || len(result.Configs) != 0 {
+						t.Fatal(result)
+					}
+					if version == 7 && !validateOnly {
+						meta, err := store.Metadata(context.Background(), []string{"created"})
+						if err != nil || len(meta.Topics) != 1 || result.TopicID == [16]byte{} || result.TopicID != meta.Topics[0].TopicID {
+							t.Fatalf("topic ID: %+v %v", result, err)
+						}
+					} else if result.TopicID != [16]byte{} {
+						t.Fatal(result)
+					}
+					if exists {
+						meta, err := store.Metadata(context.Background(), []string{"created"})
+						if err != nil || len(meta.Topics[0].Partitions) != int(tc.want) {
+							t.Fatalf("resolved topology: %+v %v", meta, err)
+						}
+					}
+					if req.Topics[0].NumPartitions != tc.partitions || req.Topics[0].ReplicationFactor != tc.replicas {
+						t.Fatal("request was mutated")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCreateTopicsInvalidParameters(t *testing.T) {
+	for _, version := range []int16{0, 4, 5, 7} {
+		for _, validateOnly := range []bool{false, true} {
+			if version == 0 && validateOnly {
+				continue
+			}
+			for _, tc := range []struct {
+				name       string
+				partitions int32
+				replicas   int16
+				assignment bool
+				config     bool
+				code       int16
+			}{
+				{name: "zero_partitions", partitions: 0, replicas: 1, code: kerr.InvalidPartitions.Code},
+				{name: "negative_partitions", partitions: -2, replicas: 1, code: kerr.InvalidPartitions.Code},
+				{name: "zero_replicas", partitions: 1, replicas: 0, code: kerr.InvalidReplicationFactor.Code},
+				{name: "excessive_replicas", partitions: 1, replicas: 2, code: kerr.InvalidReplicationFactor.Code},
+				{name: "negative_replicas", partitions: 1, replicas: -2, code: kerr.InvalidReplicationFactor.Code},
+				{name: "manual_assignment", partitions: -1, replicas: -1, assignment: true, code: kerr.InvalidReplicaAssignment.Code},
+				{name: "config_override", partitions: 1, replicas: 1, config: true, code: kerr.InvalidConfig.Code},
+			} {
+				t.Run(fmt.Sprintf("v%d/%s/validate%t", version, tc.name, validateOnly), func(t *testing.T) {
+					store := metadata.NewInMemoryStore(defaultMetadata())
+					h := newTestHandler(store)
+					t.Cleanup(h.coordinator.Stop)
+					req := kmsg.NewPtrCreateTopicsRequest()
+					req.ValidateOnly = validateOnly
+					topic := kmsg.CreateTopicsRequestTopic{Topic: "rejected", NumPartitions: tc.partitions, ReplicationFactor: tc.replicas}
+					if tc.assignment {
+						topic.ReplicaAssignment = []kmsg.CreateTopicsRequestTopicReplicaAssignment{{Partition: 0, Replicas: []int32{0}}}
+					}
+					if tc.config {
+						topic.Configs = []kmsg.CreateTopicsRequestTopicConfig{{Name: "retention.ms", Value: kmsg.StringPtr("1000")}}
+					}
+					req.Topics = []kmsg.CreateTopicsRequestTopic{topic}
+					result := createTopicsWireResponse(t, h, version, req).Topics[0]
+					if result.ErrorCode != tc.code || topicExists(t, context.Background(), store, "rejected") {
+						t.Fatal(result)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCreateTopicsFallbackAndMixedResources(t *testing.T) {
+	for _, partitions := range []int32{0, -3, 6} {
+		t.Run(fmt.Sprint(partitions), func(t *testing.T) {
+			store := metadata.NewInMemoryStore(defaultMetadata())
+			h := newTestHandler(store)
+			t.Cleanup(h.coordinator.Stop)
+			h.autoCreatePartitions = partitions
+			req := kmsg.NewPtrCreateTopicsRequest()
+			req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "defaulted", NumPartitions: -1, ReplicationFactor: -1}, {Topic: "explicit", NumPartitions: 2, ReplicationFactor: 1}, {Topic: "invalid", NumPartitions: 0, ReplicationFactor: 1}}
+			resp := createTopicsWireResponse(t, h, 7, req)
+			if len(resp.Topics) != 3 || resp.Topics[0].ErrorCode != 0 || resp.Topics[0].NumPartitions != max(partitions, 1) || resp.Topics[1].ErrorCode != 0 || resp.Topics[1].NumPartitions != 2 || resp.Topics[2].ErrorCode != kerr.InvalidPartitions.Code {
+				t.Fatal(resp)
+			}
+		})
+	}
+}
+
+type createConfigReadFailureStore struct {
+	metadata.Store
+	reads int
+}
+
+func (s *createConfigReadFailureStore) FetchTopicConfig(context.Context, string) (*metadatapb.TopicConfig, error) {
+	s.reads++
+	return nil, errors.New("config unavailable")
+}
+
+func TestCreateTopicsConfigReadFailure(t *testing.T) {
+	for _, dry := range []bool{false, true} {
+		t.Run(fmt.Sprint(dry), func(t *testing.T) {
+			store := &createConfigReadFailureStore{Store: metadata.NewInMemoryStore(defaultMetadata())}
+			h := newTestHandler(store)
+			t.Cleanup(h.coordinator.Stop)
+			req := kmsg.NewPtrCreateTopicsRequest()
+			req.ValidateOnly = dry
+			req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "created", NumPartitions: -1, ReplicationFactor: -1}}
+			result := createTopicsWireResponse(t, h, 7, req).Topics[0]
+			expected := int16(protocol.UNKNOWN_SERVER_ERROR)
+			if dry {
+				expected = 0
+			}
+			if result.ErrorCode != 0 || result.ConfigErrorCode != expected || result.NumPartitions != 1 || result.ReplicationFactor != 1 {
+				t.Fatal(result)
+			}
+			if dry && store.reads != 0 {
+				t.Fatal("validateOnly read a nonexistent config")
+			}
+		})
+	}
+}
+
+func TestCreateTopicsConfigAuthorization(t *testing.T) {
+	t.Setenv("KAFSCALE_ACL_ENABLED", "true")
+	t.Setenv("KAFSCALE_ACL_JSON", `{"default_policy":"deny","principals":[{"name":"creator","allow":[{"action":"admin","resource":"cluster","name":"*"}]}]}`)
+	store := metadata.NewInMemoryStore(defaultMetadata())
+	h := newTestHandler(store)
+	t.Cleanup(h.coordinator.Stop)
+	req := kmsg.NewPtrCreateTopicsRequest()
+	req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "created", NumPartitions: -1, ReplicationFactor: -1}}
+	result := createTopicsWireResponse(t, h, 7, req).Topics[0]
+	if result.ErrorCode != 0 || result.ConfigErrorCode != protocol.TOPIC_AUTHORIZATION_FAILED || len(result.Configs) != 0 || !topicExists(t, context.Background(), store, "created") {
+		t.Fatal(result)
+	}
+}
+
+func TestCreateTopicsMaxVersion(t *testing.T) {
+	found := false
+	for _, entry := range generateApiVersions() {
+		if entry.ApiKey == protocol.APIKeyCreateTopics {
+			found = true
+			if entry.MinVersion != 0 || entry.MaxVersion != 7 {
+				t.Fatal(entry)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("CreateTopics is not advertised")
+	}
+	h := newTestHandler(metadata.NewInMemoryStore(defaultMetadata()))
+	t.Cleanup(h.coordinator.Stop)
+	for _, version := range []int16{-1, 8} {
+		if _, err := h.handleCreateTopics(context.Background(), &protocol.RequestHeader{APIVersion: version}, kmsg.NewPtrCreateTopicsRequest()); err == nil {
+			t.Fatalf("accepted version %d", version)
+		}
+	}
+}
+
+type createTopicWriteFailureStore struct {
+	metadata.Store
+	err error
+}
+
+func (s *createTopicWriteFailureStore) CreateTopic(context.Context, metadata.TopicSpec) (*protocol.MetadataTopic, error) {
+	return nil, s.err
+}
+
+func TestCreateTopicsDeadlineErrors(t *testing.T) {
+	for _, failure := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			base := metadata.NewInMemoryStore(defaultMetadata())
+			store := &createTopicWriteFailureStore{Store: base, err: fmt.Errorf("create: %w", failure)}
+			h := newTestHandler(store)
+			t.Cleanup(h.coordinator.Stop)
+			req := kmsg.NewPtrCreateTopicsRequest()
+			req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "failed", NumPartitions: -1, ReplicationFactor: -1}}
+			result := createTopicsWireResponse(t, h, 7, req).Topics[0]
+			if result.ErrorCode != protocol.REQUEST_TIMED_OUT || result.NumPartitions != -1 || result.ReplicationFactor != -1 || result.TopicID != [16]byte{} || topicExists(t, context.Background(), base, "failed") {
+				t.Fatal(result)
+			}
+		})
+	}
+}
+
+func TestCreateTopicsPolicyErrorsV7(t *testing.T) {
+	for _, unavailable := range []bool{false, true} {
+		t.Run(fmt.Sprint(unavailable), func(t *testing.T) {
+			base := metadata.NewInMemoryStore(defaultMetadata())
+			var store metadata.Store = base
+			if unavailable {
+				store = unavailableMetadataStore{Store: base}
+			}
+			h := newTestHandler(store)
+			t.Cleanup(h.coordinator.Stop)
+			h.allowAdminAPIs = unavailable
+			req := kmsg.NewPtrCreateTopicsRequest()
+			req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "denied", NumPartitions: -1, ReplicationFactor: -1}}
+			result := createTopicsWireResponse(t, h, 7, req).Topics[0]
+			code := int16(protocol.TOPIC_AUTHORIZATION_FAILED)
+			if unavailable {
+				code = protocol.REQUEST_TIMED_OUT
+			}
+			if result.ErrorCode != code || result.NumPartitions != -1 || result.ReplicationFactor != -1 || len(result.Configs) != 0 || topicExists(t, context.Background(), base, "denied") {
+				t.Fatal(result)
+			}
+		})
+	}
+}
