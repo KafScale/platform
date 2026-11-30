@@ -1372,75 +1372,38 @@ func validateProduceRecordSet(records []byte) ([]storage.RecordBatch, int16) {
 }
 
 func (h *handler) handleCreateTopics(ctx context.Context, header *protocol.RequestHeader, req *kmsg.CreateTopicsRequest) ([]byte, error) {
-	if header.APIVersion < 0 || header.APIVersion > 2 {
+	if header.APIVersion < 0 || header.APIVersion > protocol.CreateTopicsMaxVersion {
 		return nil, fmt.Errorf("create topics version %d not supported", header.APIVersion)
 	}
-	results := make([]kmsg.CreateTopicsResponseTopic, 0, len(req.Topics))
-	if !h.allowAdminAPIs {
-		for _, topic := range req.Topics {
-			t := kmsg.NewCreateTopicsResponseTopic()
-			t.Topic = topic.Topic
-			t.ErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
-			t.ErrorMessage = kmsg.StringPtr("admin APIs disabled")
-			results = append(results, t)
-		}
-		resp := kmsg.NewPtrCreateTopicsResponse()
-		resp.Topics = results
-		return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
-	}
-	if !h.etcdAvailable() {
-		for _, topic := range req.Topics {
-			t := kmsg.NewCreateTopicsResponseTopic()
-			t.Topic = topic.Topic
-			t.ErrorCode = protocol.REQUEST_TIMED_OUT
-			t.ErrorMessage = kmsg.StringPtr("etcd unavailable")
-			results = append(results, t)
-		}
-		resp := kmsg.NewPtrCreateTopicsResponse()
-		resp.Topics = results
-		return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
-	}
-	for _, topic := range req.Topics {
-		if req.ValidateOnly {
-			err := h.validateCreateTopic(ctx, topic)
-			t := kmsg.NewCreateTopicsResponseTopic()
-			t.Topic = topic.Topic
-			if err != nil {
-				switch {
-				case errors.Is(err, metadata.ErrTopicExists):
-					t.ErrorCode = protocol.TOPIC_ALREADY_EXISTS
-				case errors.Is(err, metadata.ErrInvalidTopic):
-					t.ErrorCode = protocol.INVALID_TOPIC_EXCEPTION
-				default:
-					t.ErrorCode = protocol.UNKNOWN_SERVER_ERROR
-				}
-				t.ErrorMessage = kmsg.StringPtr(err.Error())
-			}
-			results = append(results, t)
-			continue
-		}
-		_, err := h.store.CreateTopic(ctx, metadata.TopicSpec{
-			Name:              topic.Topic,
-			NumPartitions:     topic.NumPartitions,
-			ReplicationFactor: topic.ReplicationFactor,
-		})
-		t := kmsg.NewCreateTopicsResponseTopic()
-		t.Topic = topic.Topic
-		if err != nil {
-			switch {
-			case errors.Is(err, metadata.ErrTopicExists):
-				t.ErrorCode = protocol.TOPIC_ALREADY_EXISTS
-			case errors.Is(err, metadata.ErrInvalidTopic):
-				t.ErrorCode = protocol.INVALID_TOPIC_EXCEPTION
-			default:
-				t.ErrorCode = protocol.UNKNOWN_SERVER_ERROR
-			}
-			t.ErrorMessage = kmsg.StringPtr(err.Error())
-		}
-		results = append(results, t)
+	if req.TimeoutMillis > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeoutMillis)*time.Millisecond)
+		defer cancel()
 	}
 	resp := kmsg.NewPtrCreateTopicsResponse()
-	resp.Topics = results
+	available := h.allowAdminAPIs && h.etcdAvailable()
+	counts := make(map[string]int, len(req.Topics))
+	for _, topic := range req.Topics {
+		counts[topic.Topic]++
+	}
+	for _, requested := range req.Topics {
+		result := kmsg.NewCreateTopicsResponseTopic()
+		result.Topic = requested.Topic
+		switch {
+		case !h.allowAdminAPIs:
+			result.ErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
+			result.ErrorMessage = kmsg.StringPtr("admin APIs disabled")
+		case !available:
+			result.ErrorCode = protocol.REQUEST_TIMED_OUT
+			result.ErrorMessage = kmsg.StringPtr("etcd unavailable")
+		case counts[requested.Topic] > 1:
+			result.ErrorCode = protocol.INVALID_REQUEST
+			result.ErrorMessage = kmsg.StringPtr("duplicate topic in request")
+		default:
+			h.createTopicResult(ctx, header, req.ValidateOnly, requested, &result)
+		}
+		resp.Topics = append(resp.Topics, result)
+	}
 	return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
 }
 
@@ -1493,16 +1456,6 @@ func (h *handler) handleDeleteTopics(ctx context.Context, header *protocol.Reque
 }
 
 func (h *handler) validateCreateTopic(ctx context.Context, topic kmsg.CreateTopicsRequestTopic) error {
-	if err := metadata.ValidateTopicName(topic.Topic); err != nil {
-		return err
-	}
-	if topic.NumPartitions <= 0 {
-		return metadata.ErrInvalidTopic
-	}
-	replicationFactor := topic.ReplicationFactor
-	if replicationFactor <= 0 {
-		replicationFactor = 1
-	}
 	meta, err := h.store.Metadata(ctx, nil)
 	if err != nil {
 		return err
@@ -1511,9 +1464,6 @@ func (h *handler) validateCreateTopic(ctx context.Context, topic kmsg.CreateTopi
 		if *existing.Topic == topic.Topic {
 			return metadata.ErrTopicExists
 		}
-	}
-	if int(replicationFactor) > len(meta.Brokers) {
-		return metadata.ErrInvalidTopic
 	}
 	return nil
 }
@@ -1731,36 +1681,8 @@ func (h *handler) handleAlterConfigs(ctx context.Context, header *protocol.Reque
 		}
 		errorCode := int16(protocol.NONE)
 		for _, entry := range resource.Configs {
-			if entry.Value == nil {
+			if !applyTopicConfig(updated, entry.Name, entry.Value) {
 				errorCode = protocol.INVALID_CONFIG
-				break
-			}
-			switch entry.Name {
-			case configRetentionMs:
-				value, err := parseConfigInt64(*entry.Value)
-				if err != nil || (value < 0 && value != -1) {
-					errorCode = protocol.INVALID_CONFIG
-					break
-				}
-				updated.RetentionMs = value
-			case configRetentionBytes:
-				value, err := parseConfigInt64(*entry.Value)
-				if err != nil || (value < 0 && value != -1) {
-					errorCode = protocol.INVALID_CONFIG
-					break
-				}
-				updated.RetentionBytes = value
-			case configSegmentBytes:
-				value, err := parseConfigInt64(*entry.Value)
-				if err != nil || value <= 0 {
-					errorCode = protocol.INVALID_CONFIG
-					break
-				}
-				updated.SegmentBytes = value
-			default:
-				errorCode = protocol.INVALID_CONFIG
-			}
-			if errorCode != protocol.NONE {
 				break
 			}
 		}
@@ -3205,7 +3127,7 @@ func generateApiVersions() []kmsg.ApiVersionsResponseApiKey {
 		{key: protocol.APIKeyDescribeConfigs, minVersion: 4, maxVersion: 4},
 		{key: protocol.APIKeyAlterConfigs, minVersion: 1, maxVersion: 1},
 		{key: protocol.APIKeyCreatePartitions, minVersion: 0, maxVersion: 3},
-		{key: protocol.APIKeyCreateTopics, minVersion: 0, maxVersion: 2},
+		{key: protocol.APIKeyCreateTopics, minVersion: 0, maxVersion: protocol.CreateTopicsMaxVersion},
 		{key: protocol.APIKeyDeleteTopics, minVersion: 0, maxVersion: 2},
 		{key: protocol.APIKeyDeleteGroups, minVersion: 0, maxVersion: 2},
 	}

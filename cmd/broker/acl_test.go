@@ -370,7 +370,7 @@ func TestACLCreateTopicsDenied(t *testing.T) {
 	handler := newTestHandler(store)
 
 	clientID := "client-a"
-	req := &kmsg.CreateTopicsRequest{
+	req := &kmsg.CreateTopicsRequest{TimeoutMillis: 15000,
 		Topics: []kmsg.CreateTopicsRequestTopic{{Topic: "orders", NumPartitions: 1, ReplicationFactor: 1}},
 	}
 	payload, err := handler.Handle(context.Background(), &protocol.RequestHeader{CorrelationID: 13, APIVersion: 0, ClientID: &clientID}, req)

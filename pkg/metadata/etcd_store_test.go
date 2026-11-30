@@ -18,7 +18,9 @@ package metadata
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -501,5 +503,76 @@ func TestEtcdStoreConsumerOffsets(t *testing.T) {
 	}
 	if len(offsets) != 2 {
 		t.Fatalf("expected 2 offsets, got %d", len(offsets))
+	}
+}
+
+func TestEtcdCreateTopicWithConfigAtomic(t *testing.T) {
+	ctx := context.Background()
+	endpoints := testutil.StartEmbeddedEtcd(t)
+	base := newTestEtcdStore(t, ctx, snapshotFixture(), endpoints)
+	writeSnapshotFixture(t, base.client, snapshotFixture())
+	failed := snapshotMutationStore(t, base, snapshotFailKV{KV: base.client.KV, failWrite: true})
+	spec := TopicSpec{Name: "configured", NumPartitions: 2, ReplicationFactor: 1}
+	cfg := &metadatapb.TopicConfig{RetentionMs: 60000, RetentionBytes: 10000, SegmentBytes: 1024}
+	if _, err := failed.CreateTopicWithConfig(ctx, spec, cfg); err == nil {
+		t.Fatal("failed transaction succeeded")
+	}
+	meta, _ := base.Metadata(ctx, nil)
+	stored, err := base.client.Get(ctx, TopicConfigKey(spec.Name))
+	if topicExists(meta, spec.Name) || err != nil || len(stored.Kvs) != 0 {
+		t.Fatal("failed transaction exposed topic or config")
+	}
+	if _, err := base.CreateTopicWithConfig(ctx, spec, cfg); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newTestEtcdStore(t, ctx, snapshotFixture(), endpoints)
+	if err := restarted.RefreshSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, store := range []*EtcdStore{base, restarted} {
+		got, err := store.FetchTopicConfig(ctx, spec.Name)
+		if err != nil || got.RetentionMs != 60000 || got.RetentionBytes != 10000 || got.SegmentBytes != 1024 || got.Partitions != 2 || got.ReplicationFactor != 1 {
+			t.Fatalf("config: %+v %v", got, err)
+		}
+	}
+	if _, err := base.CreateTopicWithConfig(ctx, spec, &metadatapb.TopicConfig{RetentionMs: 1}); !errors.Is(err, ErrTopicExists) {
+		t.Fatal(err)
+	}
+	got, _ := base.FetchTopicConfig(ctx, spec.Name)
+	if got.RetentionMs != 60000 {
+		t.Fatal("duplicate create overwrote config")
+	}
+}
+
+func TestEtcdCreateTopicSucceedsWhenCacheUpdateFails(t *testing.T) {
+	ctx := context.Background()
+	endpoints := testutil.StartEmbeddedEtcd(t)
+	store := newTestEtcdStore(t, ctx, snapshotFixture(), endpoints)
+	writeSnapshotFixture(t, store.client, snapshotFixture())
+	refreshed := make(chan *metadatapb.TopicConfig, 1)
+	var calls atomic.Int32
+	store.cacheConfig = func(ctx context.Context, cfg *metadatapb.TopicConfig) error {
+		if calls.Add(1) == 1 {
+			return errors.New("cache unavailable")
+		}
+		err := store.metadata.UpdateTopicConfig(ctx, cfg)
+		refreshed <- cfg
+		return err
+	}
+	spec := TopicSpec{Name: "cached", NumPartitions: 2, ReplicationFactor: 1}
+	if _, err := store.CreateTopicWithConfig(ctx, spec, &metadatapb.TopicConfig{RetentionMs: 60000, RetentionBytes: -1}); err != nil {
+		t.Fatalf("committed create returned %v", err)
+	}
+	select {
+	case cfg := <-refreshed:
+		if cfg.RetentionMs != 60000 {
+			t.Fatalf("refreshed config: %+v", cfg)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cache was not refreshed")
+	}
+	cached, err := store.metadata.FetchTopicConfig(ctx, spec.Name)
+	if err != nil || cached.RetentionMs != 60000 {
+		t.Fatalf("cached config: %+v %v", cached, err)
 	}
 }

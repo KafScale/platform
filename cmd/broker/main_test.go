@@ -435,7 +435,7 @@ func TestAutoCreateTopicOnProduce(t *testing.T) {
 func TestHandleCreateDeleteTopics(t *testing.T) {
 	store := metadata.NewInMemoryStore(defaultMetadata())
 	handler := newTestHandler(store)
-	createReq := &kmsg.CreateTopicsRequest{
+	createReq := &kmsg.CreateTopicsRequest{TimeoutMillis: 15000,
 		Topics: []kmsg.CreateTopicsRequestTopic{
 			{Topic: "payments", NumPartitions: 1, ReplicationFactor: 1},
 		},
@@ -470,7 +470,7 @@ func TestHandleCreateDeleteTopics(t *testing.T) {
 func TestHandleCreateTopicsEtcdUnavailable(t *testing.T) {
 	store := metadata.NewInMemoryStore(defaultMetadata())
 	handler := newTestHandler(unavailableMetadataStore{Store: store})
-	createReq := &kmsg.CreateTopicsRequest{
+	createReq := &kmsg.CreateTopicsRequest{TimeoutMillis: 15000,
 		Topics: []kmsg.CreateTopicsRequestTopic{
 			{Topic: "payments", NumPartitions: 1, ReplicationFactor: 1},
 		},

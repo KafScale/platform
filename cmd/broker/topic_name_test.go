@@ -30,7 +30,7 @@ var invalidTopicNames = []string{"col@1", "a/b", ".", "..", "bad name", strings.
 
 func createTopicCode(t *testing.T, ctx context.Context, h *handler, name string, validateOnly bool) int16 {
 	t.Helper()
-	req := &kmsg.CreateTopicsRequest{ValidateOnly: validateOnly, Topics: []kmsg.CreateTopicsRequestTopic{{Topic: name, NumPartitions: 1, ReplicationFactor: 1}}}
+	req := &kmsg.CreateTopicsRequest{TimeoutMillis: 15000, ValidateOnly: validateOnly, Topics: []kmsg.CreateTopicsRequestTopic{{Topic: name, NumPartitions: 1, ReplicationFactor: 1}}}
 	payload, err := h.handleCreateTopics(ctx, &protocol.RequestHeader{CorrelationID: 1}, req)
 	if err != nil {
 		t.Fatal(err)

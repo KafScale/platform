@@ -31,6 +31,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 func TestProxyListTopicsAfterCreateE2E(t *testing.T) {
@@ -72,7 +73,7 @@ func TestProxyListTopicsAfterCreateE2E(t *testing.T) {
 			}
 		})
 	}
-	start("broker", []string{"KAFSCALE_AUTO_CREATE_TOPICS=false", "KAFSCALE_USE_MEMORY_S3=1", "KAFSCALE_BROKER_ADDR=" + brokerAddr, "KAFSCALE_BROKER_HOST=127.0.0.1", "KAFSCALE_BROKER_PORT=" + brokerPort, "KAFSCALE_METRICS_ADDR=" + freeAddr(t), "KAFSCALE_CONTROL_ADDR=" + freeAddr(t), "KAFSCALE_ETCD_ENDPOINTS=" + strings.Join(endpoints, ",")})
+	start("broker", []string{"KAFSCALE_AUTO_CREATE_TOPICS=false", "KAFSCALE_AUTO_CREATE_PARTITIONS=3", "KAFSCALE_USE_MEMORY_S3=1", "KAFSCALE_BROKER_ADDR=" + brokerAddr, "KAFSCALE_BROKER_HOST=127.0.0.1", "KAFSCALE_BROKER_PORT=" + brokerPort, "KAFSCALE_METRICS_ADDR=" + freeAddr(t), "KAFSCALE_CONTROL_ADDR=" + freeAddr(t), "KAFSCALE_ETCD_ENDPOINTS=" + strings.Join(endpoints, ",")})
 	waitForPortWithin(t, brokerAddr, time.Minute)
 	start("proxy", []string{"KAFSCALE_PROXY_ADDR=" + proxyAddr, "KAFSCALE_PROXY_BACKENDS=" + brokerAddr, "KAFSCALE_PROXY_ADVERTISED_HOST=127.0.0.1", "KAFSCALE_PROXY_ADVERTISED_PORT=" + proxyPort, "KAFSCALE_PROXY_ETCD_ENDPOINTS=" + strings.Join(endpoints, ","), "KAFSCALE_PROXY_HEALTH_ADDR="})
 	waitForPortWithin(t, proxyAddr, time.Minute)
@@ -115,4 +116,37 @@ func TestProxyListTopicsAfterCreateE2E(t *testing.T) {
 			t.Fatalf("%s listed with %d partitions", topic, got)
 		}
 	}
+	for _, tc := range []struct {
+		name       string
+		partitions int32
+		replicas   int16
+		want       int32
+	}{
+		{"default-counts", -1, -1, 3}, {"default-partitions", -1, 1, 3}, {"default-replicas", 2, -1, 2},
+	} {
+		result, err := admin.CreateTopic(ctx, tc.partitions, tc.replicas, map[string]*string{"retention.ms": kmsg.StringPtr("60000"), "retention.bytes": kmsg.StringPtr("10000"), "segment.bytes": kmsg.StringPtr("1048576")}, tc.name)
+		if err != nil || result.NumPartitions != tc.want || result.ReplicationFactor != 1 || result.ID == (kadm.TopicID{}) || len(result.Configs) != 3 {
+			t.Fatalf("default creation: %+v %v", result, err)
+		}
+		listed, err := admin.ListTopics(ctx, tc.name)
+		if err != nil || listed[tc.name].Err != nil || len(listed[tc.name].Partitions) != int(tc.want) || listed[tc.name].ID != result.ID {
+			t.Fatalf("created topic metadata: %+v %v", listed, err)
+		}
+	}
+	dry := kmsg.NewPtrCreateTopicsRequest()
+	dry.Version, dry.ValidateOnly = 7, true
+	dry.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "validated-defaults", NumPartitions: -1, ReplicationFactor: -1}}
+	validated, err := dry.RequestWith(ctx, client)
+	if err != nil || len(validated.Topics) != 1 {
+		t.Fatalf("validateOnly: %+v %v", validated, err)
+	}
+	result := validated.Topics[0]
+	if result.ErrorCode != 0 || result.NumPartitions != 3 || result.ReplicationFactor != 1 || result.TopicID != [16]byte{} || len(result.Configs) != 3 {
+		t.Fatal(result)
+	}
+	missing, err := admin.ListTopics(ctx, "validated-defaults")
+	if err != nil || !errors.Is(missing["validated-defaults"].Err, kerr.UnknownTopicOrPartition) {
+		t.Fatalf("validateOnly created a topic: %+v %v", missing, err)
+	}
+
 }

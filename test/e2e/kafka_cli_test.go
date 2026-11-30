@@ -234,7 +234,7 @@ func TestKafkaCliAdminTopics(t *testing.T) {
 	controlAddr := "127.0.0.1:" + pickFreePort(t)
 	advertisedHost := dockerAdvertisedHost(brokerAddr)
 
-	_, _, actual := startBrokerProcess(t, ctx, brokerAddresses{brokerAddr, metricsAddr, controlAddr}, []string{"KAFSCALE_AUTO_CREATE_TOPICS=false", "KAFSCALE_AUTO_CREATE_PARTITIONS=1", "KAFSCALE_ALLOW_ADMIN_APIS=true", "KAFSCALE_BROKER_HOST=" + advertisedHost}, nil, "broker.log")
+	_, _, actual := startBrokerProcess(t, ctx, brokerAddresses{brokerAddr, metricsAddr, controlAddr}, []string{"KAFSCALE_AUTO_CREATE_TOPICS=false", "KAFSCALE_AUTO_CREATE_PARTITIONS=3", "KAFSCALE_ALLOW_ADMIN_APIS=true", "KAFSCALE_BROKER_HOST=" + advertisedHost}, nil, "broker.log")
 	brokerAddr = actual.kafka
 	_, brokerPort, _ = net.SplitHostPort(brokerAddr)
 	t.Logf("broker ready on %s", brokerAddr)
@@ -257,9 +257,28 @@ func TestKafkaCliAdminTopics(t *testing.T) {
 		runArgs = append(runArgs, "--network=host")
 	}
 
-	createScript := fmt.Sprintf("%s --bootstrap-server %s --create --topic %s --partitions 1 --replication-factor 1", topicsCmd, bootstrap, topic)
+	createScript := fmt.Sprintf("%s --bootstrap-server %s --create --topic %s", topicsCmd, bootstrap, topic)
 	t.Log("kafka cli: creating topic")
 	runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", createScript)...)
+
+	describeScript := fmt.Sprintf("%s --bootstrap-server %s --describe --topic %s", topicsCmd, bootstrap, topic)
+	described := runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", describeScript)...)
+	if !strings.Contains(string(described), "PartitionCount: 3") || !strings.Contains(string(described), "ReplicationFactor: 1") {
+		t.Fatalf("resolved defaults missing from CLI describe:\n%s", described)
+	}
+
+	configured := topic + "-configured"
+	configuredCreate := fmt.Sprintf("%s --bootstrap-server %s --create --topic %s --config retention.ms=60000 --config retention.bytes=10000 --config segment.bytes=1048576", topicsCmd, bootstrap, configured)
+	runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", configuredCreate)...)
+	configuredDescribe := fmt.Sprintf("%s --bootstrap-server %s --describe --topic %s", topicsCmd, bootstrap, configured)
+	configuredOutput := string(runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", configuredDescribe)...))
+	for _, setting := range []string{"retention.ms=60000", "retention.bytes=10000", "segment.bytes=1048576"} {
+		if !strings.Contains(configuredOutput, setting) {
+			t.Fatalf("missing %s in CLI describe: %s", setting, configuredOutput)
+		}
+	}
+	configuredDelete := fmt.Sprintf("%s --bootstrap-server %s --delete --topic %s", topicsCmd, bootstrap, configured)
+	runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", configuredDelete)...)
 
 	listScript := fmt.Sprintf("%s --bootstrap-server %s --list", topicsCmd, bootstrap)
 	listOutput := runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", listScript)...)
