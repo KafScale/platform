@@ -34,6 +34,7 @@ import (
 
 type fakeS3 struct {
 	putInputs    []*s3.PutObjectInput
+	putBodies    [][]byte
 	getInput     *s3.GetObjectInput
 	getData      []byte
 	getETag      *string
@@ -49,6 +50,11 @@ type fakeS3 struct {
 
 func (f *fakeS3) PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	f.putInputs = append(f.putInputs, params)
+	body, err := io.ReadAll(params.Body)
+	if err != nil {
+		return nil, err
+	}
+	f.putBodies = append(f.putBodies, body)
 	return &s3.PutObjectOutput{}, f.putErr
 }
 
@@ -570,5 +576,67 @@ func TestMemoryUploadIndexIfMatch(t *testing.T) {
 	}
 	if _, err := m.DownloadIndexObject(ctx, "k"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted key gave %v", err)
+	}
+}
+
+func TestAWSS3ClientPutSendsFullBody(t *testing.T) {
+	api := &fakeS3{}
+	client := newAWSClientWithAPI("test-bucket", "us-east-1", "", api)
+	payload := bytes.Repeat([]byte("k"), 4096)
+	if err := client.UploadSegment(context.Background(), "topic/0/segment-0.kfs", payload); err != nil {
+		t.Fatalf("UploadSegment: %v", err)
+	}
+	if len(api.putBodies) != 1 || !bytes.Equal(api.putBodies[0], payload) {
+		t.Fatalf("expected one put with %d bytes, got %d puts", len(payload), len(api.putBodies))
+	}
+}
+
+func TestAWSS3ClientPutMissingBucketDoesNotCreateOrRetry(t *testing.T) {
+	for _, code := range []string{"NoSuchBucket", "NotFound"} {
+		t.Run(code, func(t *testing.T) {
+			api := &fakeS3{putErr: &fakeAPIError{code: code}}
+			client := newAWSClientWithAPI("missing-bucket", "us-east-1", "", api)
+			uploads := map[string]func() error{
+				"segment": func() error { return client.UploadSegment(context.Background(), "t/0/s.kfs", []byte("payload")) },
+				"index":   func() error { return client.UploadIndex(context.Background(), "t/0/s.index", []byte("payload")) },
+			}
+			for name, upload := range uploads {
+				api.putInputs, api.putBodies = nil, nil
+				err := upload()
+				if err == nil || !strings.Contains(err.Error(), "bucket missing-bucket does not exist") {
+					t.Fatalf("%s: expected missing bucket error, got %v", name, err)
+				}
+				if len(api.putInputs) != 1 {
+					t.Fatalf("%s: expected exactly one put, got %d", name, len(api.putInputs))
+				}
+				if api.createCalled {
+					t.Fatalf("%s: upload must not create the bucket", name)
+				}
+			}
+		})
+	}
+}
+
+func TestAWSS3ClientConditionalPutMissingBucket(t *testing.T) {
+	api := &fakeS3{putErr: &fakeAPIError{code: "NoSuchBucket"}}
+	client := newAWSClientWithAPI("missing-bucket", "us-east-1", "", api)
+	err := client.UploadSegment(context.Background(), "t/0/s.kfs", []byte("payload"))
+	if errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrConditionUnsupported) {
+		t.Fatalf("missing bucket must not look like a conditional write failure: %v", err)
+	}
+}
+
+func TestAWSS3ClientListSegmentsMissingBucketDoesNotCreate(t *testing.T) {
+	api := &fakeS3{listErr: &fakeAPIError{code: "NoSuchBucket"}}
+	client := newAWSClientWithAPI("missing-bucket", "us-east-1", "", api)
+	objects, err := client.ListSegments(context.Background(), "default/orders/")
+	if err == nil || !strings.Contains(err.Error(), "bucket missing-bucket does not exist") {
+		t.Fatalf("expected missing bucket error, got %v", err)
+	}
+	if objects != nil {
+		t.Fatalf("expected no objects, got %v", objects)
+	}
+	if api.createCalled {
+		t.Fatal("listing must not create the bucket")
 	}
 }
