@@ -185,6 +185,28 @@ restore. Legacy offset-index readers ignore the optional time-index trailer.
 See the
 [storage format](../kafscale-spec.md#index-file-format).
 
+`DescribeConfigs` for a topic returns these keys. With `IncludeSynonyms`, each
+key lists a topic override first, when there is one, then its default. With
+`IncludeDocumentation`, each key carries the note shown here.
+
+| Key | Value | Read-only | Notes |
+|-----|-------|-----------|-------|
+| `cleanup.policy` | `delete` | Yes | No log compaction. Brokers do not expire segments; S3 lifecycle rules do. |
+| `compression.type` | `producer` | Yes | Batches are stored as the producer compressed them. |
+| `message.timestamp.type` | `CreateTime` | Yes | Producer timestamps are kept. |
+| `min.insync.replicas` | `1` | Yes | One copy of each partition in S3. |
+| `retention.bytes` | stored value, default `-1` | No | Stored only. Brokers do not delete records by size. |
+| `retention.ms` | stored value, default `-1` | No | Stored only. Brokers do not delete records by age. |
+| `segment.bytes` | stored value, default `kafscale.segment.bytes` | No | Stored only. Brokers cut segments at `kafscale.segment.bytes` or `kafscale.flush.interval.ms`. |
+
+Read-only keys report `DEFAULT_CONFIG`. The stored keys report
+`DYNAMIC_TOPIC_CONFIG` when the topic has an override and `DEFAULT_CONFIG`
+otherwise. `AlterConfigs` accepts only the three stored keys. Keys that KafScale
+does not have, such as `max.message.bytes`, are not returned, so
+`kafka-configs.sh --describe --entity-type topics --entity-name <topic> --all`
+lists exactly these seven. Expire data with S3 lifecycle rules on the topic
+prefix; setting `retention.ms` or `retention.bytes` does not delete anything.
+
 `DescribeConfigs` broker resources require a valid ID matching the receiving
 broker; mismatched or malformed IDs return `INVALID_REQUEST` without configs.
 An empty broker name returns the dynamic cluster defaults, currently an empty

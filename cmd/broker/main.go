@@ -1578,7 +1578,7 @@ func (h *handler) handleDescribeConfigs(ctx context.Context, header *protocol.Re
 				resources = append(resources, r)
 				continue
 			}
-			configs := h.topicConfigEntries(cfg, resource.ConfigNames)
+			configs := describeConfigEntries(h.topicConfigValues(cfg), resource.ConfigNames, req.IncludeSynonyms, req.IncludeDocumentation)
 			r := kmsg.NewDescribeConfigsResponseResource()
 			r.ErrorCode = protocol.NONE
 			r.ResourceType = resource.ResourceType
@@ -1614,7 +1614,7 @@ func (h *handler) handleDescribeConfigs(ctx context.Context, header *protocol.Re
 				resources = append(resources, r)
 				continue
 			}
-			configs := h.brokerConfigEntries(resource.ConfigNames)
+			configs := describeConfigEntries(h.brokerConfigValues(), resource.ConfigNames, req.IncludeSynonyms, req.IncludeDocumentation)
 			r := kmsg.NewDescribeConfigsResponseResource()
 			r.ErrorCode = protocol.NONE
 			r.ResourceType = resource.ResourceType
@@ -1784,32 +1784,99 @@ func (h *handler) validateCreatePartitions(ctx context.Context, topic string, co
 	return nil
 }
 
-func (h *handler) topicConfigEntries(cfg *metadatapb.TopicConfig, requested []string) []kmsg.DescribeConfigsResponseResourceConfig {
-	allow := configNameSet(requested)
-	entries := make([]kmsg.DescribeConfigsResponseResourceConfig, 0, 3)
+type configValue struct {
+	name          string
+	value         string
+	defaultValue  string
+	overridden    bool
+	readOnly      bool
+	configType    kmsg.ConfigType
+	documentation string
+}
+
+const (
+	docCleanupPolicy   = "KafScale has no log compaction, so delete is the only policy. Brokers do not expire segments; S3 lifecycle rules do."
+	docCompressionType = "Brokers store record batches as the producer compressed them."
+	docTimestampType   = "Brokers keep the producer timestamps and store batches as CreateTime."
+	docMinInsync       = "KafScale keeps one copy of each partition in S3."
+	docRetentionMs     = "Stored and returned to clients. Brokers do not delete records by age; S3 lifecycle rules expire segments."
+	docRetentionBytes  = "Stored and returned to clients. Brokers do not delete records by size; S3 lifecycle rules expire segments."
+	docSegmentBytes    = "Stored and returned to clients. Brokers cut segments at kafscale.segment.bytes or kafscale.flush.interval.ms, not at this value."
+)
+
+func (h *handler) topicConfigValues(cfg *metadatapb.TopicConfig) []configValue {
 	retentionMs, retentionMsDefault := normalizeRetention(cfg.RetentionMs)
 	retentionBytes, retentionBytesDefault := normalizeRetention(cfg.RetentionBytes)
 	segmentBytes, segmentDefault := normalizeSegmentBytes(cfg.SegmentBytes, int64(h.segmentBytes))
+	return []configValue{
+		{name: configCleanupPolicy, value: "delete", defaultValue: "delete", readOnly: true, configType: kmsg.ConfigTypeList, documentation: docCleanupPolicy},
+		{name: configCompressionType, value: "producer", defaultValue: "producer", readOnly: true, configType: kmsg.ConfigTypeString, documentation: docCompressionType},
+		{name: configTimestampType, value: "CreateTime", defaultValue: "CreateTime", readOnly: true, configType: kmsg.ConfigTypeString, documentation: docTimestampType},
+		{name: configMinInsyncReplicas, value: "1", defaultValue: "1", readOnly: true, configType: kmsg.ConfigTypeInt, documentation: docMinInsync},
+		{name: configRetentionBytes, value: retentionBytes, defaultValue: "-1", overridden: !retentionBytesDefault, configType: kmsg.ConfigTypeLong, documentation: docRetentionBytes},
+		{name: configRetentionMs, value: retentionMs, defaultValue: "-1", overridden: !retentionMsDefault, configType: kmsg.ConfigTypeLong, documentation: docRetentionMs},
+		{name: configSegmentBytes, value: segmentBytes, defaultValue: strconv.Itoa(h.segmentBytes), overridden: !segmentDefault, configType: kmsg.ConfigTypeInt, documentation: docSegmentBytes},
+	}
+}
 
-	entries = appendConfigEntry(entries, allow, configRetentionMs, retentionMs, retentionMsDefault, kmsg.ConfigTypeLong, false)
-	entries = appendConfigEntry(entries, allow, configRetentionBytes, retentionBytes, retentionBytesDefault, kmsg.ConfigTypeLong, false)
-	entries = appendConfigEntry(entries, allow, configSegmentBytes, segmentBytes, segmentDefault, kmsg.ConfigTypeInt, false)
+func (h *handler) brokerConfigValues() []configValue {
+	values := []configValue{
+		{name: configBrokerID, value: fmt.Sprintf("%d", h.brokerInfo.NodeID), configType: kmsg.ConfigTypeInt},
+		{name: configAdvertised, value: "PLAINTEXT://" + net.JoinHostPort(h.brokerInfo.Host, strconv.Itoa(int(h.brokerInfo.Port))), configType: kmsg.ConfigTypeString},
+		{name: configS3Bucket, value: os.Getenv("KAFSCALE_S3_BUCKET"), configType: kmsg.ConfigTypeString},
+		{name: configS3Region, value: os.Getenv("KAFSCALE_S3_REGION"), configType: kmsg.ConfigTypeString},
+		{name: configS3Endpoint, value: os.Getenv("KAFSCALE_S3_ENDPOINT"), configType: kmsg.ConfigTypeString},
+		{name: configCacheBytes, value: fmt.Sprintf("%d", h.cacheSize), configType: kmsg.ConfigTypeLong},
+		{name: configReadAhead, value: fmt.Sprintf("%d", h.readAhead), configType: kmsg.ConfigTypeInt},
+		{name: configSegmentBytesB, value: fmt.Sprintf("%d", h.segmentBytes), configType: kmsg.ConfigTypeInt},
+		{name: configFlushInterval, value: fmt.Sprintf("%d", int64(h.flushInterval/time.Millisecond)), configType: kmsg.ConfigTypeLong},
+	}
+	for i := range values {
+		values[i].defaultValue = values[i].value
+		values[i].readOnly = true
+	}
+	return values
+}
+
+func describeConfigEntries(values []configValue, requested []string, synonyms bool, documentation bool) []kmsg.DescribeConfigsResponseResourceConfig {
+	allow := configNameSet(requested)
+	entries := make([]kmsg.DescribeConfigsResponseResourceConfig, 0, len(values))
+	for _, v := range values {
+		if allow != nil {
+			if _, ok := allow[v.name]; !ok {
+				continue
+			}
+		}
+		c := kmsg.NewDescribeConfigsResponseResourceConfig()
+		c.Name = v.name
+		c.Value = kmsg.StringPtr(v.value)
+		c.ReadOnly = v.readOnly
+		c.IsDefault = !v.overridden
+		c.Source = kmsg.ConfigSourceDefaultConfig
+		if v.overridden {
+			c.Source = kmsg.ConfigSourceDynamicTopicConfig
+		}
+		c.ConfigType = v.configType
+		if synonyms {
+			if v.overridden {
+				c.ConfigSynonyms = append(c.ConfigSynonyms, configSynonym(v.name, v.value, kmsg.ConfigSourceDynamicTopicConfig))
+			}
+			c.ConfigSynonyms = append(c.ConfigSynonyms, configSynonym(v.name, v.defaultValue, kmsg.ConfigSourceDefaultConfig))
+		}
+		if documentation && v.documentation != "" {
+			c.Documentation = kmsg.StringPtr(v.documentation)
+		}
+		entries = append(entries, c)
+	}
 	return entries
 }
 
-func (h *handler) brokerConfigEntries(requested []string) []kmsg.DescribeConfigsResponseResourceConfig {
-	allow := configNameSet(requested)
-	entries := make([]kmsg.DescribeConfigsResponseResourceConfig, 0, 8)
-	entries = appendConfigEntry(entries, allow, configBrokerID, fmt.Sprintf("%d", h.brokerInfo.NodeID), true, kmsg.ConfigTypeInt, true)
-	entries = appendConfigEntry(entries, allow, configAdvertised, "PLAINTEXT://"+net.JoinHostPort(h.brokerInfo.Host, strconv.Itoa(int(h.brokerInfo.Port))), true, kmsg.ConfigTypeString, true)
-	entries = appendConfigEntry(entries, allow, configS3Bucket, os.Getenv("KAFSCALE_S3_BUCKET"), true, kmsg.ConfigTypeString, true)
-	entries = appendConfigEntry(entries, allow, configS3Region, os.Getenv("KAFSCALE_S3_REGION"), true, kmsg.ConfigTypeString, true)
-	entries = appendConfigEntry(entries, allow, configS3Endpoint, os.Getenv("KAFSCALE_S3_ENDPOINT"), true, kmsg.ConfigTypeString, true)
-	entries = appendConfigEntry(entries, allow, configCacheBytes, fmt.Sprintf("%d", h.cacheSize), true, kmsg.ConfigTypeLong, true)
-	entries = appendConfigEntry(entries, allow, configReadAhead, fmt.Sprintf("%d", h.readAhead), true, kmsg.ConfigTypeInt, true)
-	entries = appendConfigEntry(entries, allow, configSegmentBytesB, fmt.Sprintf("%d", h.segmentBytes), true, kmsg.ConfigTypeInt, true)
-	entries = appendConfigEntry(entries, allow, configFlushInterval, fmt.Sprintf("%d", int64(h.flushInterval/time.Millisecond)), true, kmsg.ConfigTypeLong, true)
-	return entries
+func configSynonym(name string, value string, source kmsg.ConfigSource) kmsg.DescribeConfigsResponseResourceConfigConfigSynonym {
+	synonym := kmsg.NewDescribeConfigsResponseResourceConfigConfigSynonym()
+	synonym.Name = name
+	synonym.Value = kmsg.StringPtr(value)
+	synonym.Source = source
+	return synonym
 }
 
 func configNameSet(names []string) map[string]struct{} {
@@ -1821,34 +1888,6 @@ func configNameSet(names []string) map[string]struct{} {
 		set[name] = struct{}{}
 	}
 	return set
-}
-
-func appendConfigEntry(entries []kmsg.DescribeConfigsResponseResourceConfig, allow map[string]struct{}, name string, value string, isDefault bool, configType kmsg.ConfigType, readOnly bool) []kmsg.DescribeConfigsResponseResourceConfig {
-	if allow != nil {
-		if _, ok := allow[name]; !ok {
-			return entries
-		}
-	}
-	c := kmsg.NewDescribeConfigsResponseResourceConfig()
-	c.Name = name
-	c.Value = kmsg.StringPtr(value)
-	c.ReadOnly = readOnly
-	c.IsDefault = isDefault
-	c.Source = chooseConfigSource(isDefault, readOnly)
-	c.IsSensitive = false
-	c.ConfigType = configType
-	entries = append(entries, c)
-	return entries
-}
-
-func chooseConfigSource(isDefault bool, readOnly bool) kmsg.ConfigSource {
-	if isDefault {
-		return kmsg.ConfigSourceDefaultConfig
-	}
-	if readOnly {
-		return kmsg.ConfigSourceStaticBrokerConfig
-	}
-	return kmsg.ConfigSourceDynamicTopicConfig
 }
 
 func normalizeRetention(value int64) (string, bool) {

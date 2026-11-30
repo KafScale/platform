@@ -74,7 +74,7 @@ func (h *handler) createTopicResponseConfigs(ctx context.Context, header *protoc
 		result.ConfigErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
 		return
 	}
-	for _, config := range h.topicConfigEntries(cfg, nil) {
+	for _, config := range describeConfigEntries(h.topicConfigValues(cfg), storedTopicConfigs, false, false) {
 		result.Configs = append(result.Configs, kmsg.CreateTopicsResponseTopicConfig{Name: config.Name, Value: config.Value, ReadOnly: config.ReadOnly, Source: int8(config.Source), IsSensitive: config.IsSensitive})
 	}
 }
@@ -84,7 +84,10 @@ const (
 	configCleanupPolicy     = "cleanup.policy"
 	configTimestampType     = "message.timestamp.type"
 	configMinInsyncReplicas = "min.insync.replicas"
+	configCompressionType   = "compression.type"
 )
+
+var storedTopicConfigs = []string{configRetentionMs, configRetentionBytes, configSegmentBytes}
 
 type topicConfigCreator interface {
 	CreateTopicWithConfig(context.Context, metadata.TopicSpec, *metadatapb.TopicConfig) (*protocol.MetadataTopic, error)
