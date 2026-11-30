@@ -74,7 +74,7 @@ func (h *handler) createTopicResponseConfigs(ctx context.Context, header *protoc
 		result.ConfigErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
 		return
 	}
-	for _, config := range describeConfigEntries(h.topicConfigValues(cfg), storedTopicConfigs, false, false) {
+	for _, config := range describeConfigEntries(h.topicConfigValues(cfg), nil, false, false) {
 		result.Configs = append(result.Configs, kmsg.CreateTopicsResponseTopicConfig{Name: config.Name, Value: config.Value, ReadOnly: config.ReadOnly, Source: int8(config.Source), IsSensitive: config.IsSensitive})
 	}
 }
@@ -86,8 +86,6 @@ const (
 	configMinInsyncReplicas = "min.insync.replicas"
 	configCompressionType   = "compression.type"
 )
-
-var storedTopicConfigs = []string{configRetentionMs, configRetentionBytes, configSegmentBytes}
 
 type topicConfigCreator interface {
 	CreateTopicWithConfig(context.Context, metadata.TopicSpec, *metadatapb.TopicConfig) (*protocol.MetadataTopic, error)
@@ -121,7 +119,7 @@ func invalidTopicConfig(message string) *kerr.Error {
 
 func checkIgnoredCreateConfig(name string, input *string) (bool, *kerr.Error) {
 	switch name {
-	case configCleanupPolicy, configTimestampType, configMinInsyncReplicas:
+	case configCleanupPolicy, configTimestampType, configMinInsyncReplicas, configCompressionType:
 	default:
 		return false, nil
 	}
@@ -146,6 +144,10 @@ func checkIgnoredCreateConfig(name string, input *string) (bool, *kerr.Error) {
 	case configTimestampType:
 		if strings.TrimSpace(value) != "CreateTime" {
 			return true, invalidTopicConfig(fmt.Sprintf("message.timestamp.type %q is not supported; KafScale stores CreateTime", value))
+		}
+	case configCompressionType:
+		if strings.TrimSpace(value) != "producer" {
+			return true, invalidTopicConfig(fmt.Sprintf("compression.type %q is not supported; KafScale stores batches as the producer compressed them, so only producer is accepted", value))
 		}
 	case configMinInsyncReplicas:
 		parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 32)

@@ -52,12 +52,12 @@ restart persistence requires etcd.
 | 14 | SyncGroup | 0-4 | Partition assignment |
 | 15 | DescribeGroups | 0-5 | Ops visibility |
 | 16 | ListGroups | 0-5 | Ops visibility (wide range for older admin clients) |
-| 23 | OffsetForLeaderEpoch | 3 | Safe consumer recovery |
-| 29 | DescribeAcls | 0-3 | Read-only view of broker ACLs, see [Listing ACLs with Kafka tools](security.md#listing-acls-with-kafka-tools) |
 | 18 | ApiVersions | 0-4 | Client capability negotiation |
 | 19 | CreateTopics | 0-7 | Topic management; default counts v4+, resolved settings v5+, topic IDs v7 |
 | 20 | DeleteTopics | 0-2 | Topic management |
 | 22 | InitProducerId | 0-4 | Nontransactional idempotent producers; fresh ID, epoch 0 |
+| 23 | OffsetForLeaderEpoch | 3 | Safe consumer recovery |
+| 29 | DescribeAcls | 0-3 | Read-only view of broker ACLs, see [Listing ACLs with Kafka tools](security.md#listing-acls-with-kafka-tools) |
 | 32 | DescribeConfigs | 4 | Read topic/broker config |
 | 33 | AlterConfigs | 1 | Runtime config changes (whitelist) |
 | 37 | CreatePartitions | 0-3 | Scale partitions |
@@ -83,8 +83,9 @@ kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --create --topic orders \
   --partitions 3 --replication-factor 1
 ```
 
-Responses include resolved partition counts, replication factor, and the
-configs just written from v5, plus the created topic ID in v7. `validateOnly`
+Responses include resolved partition counts, replication factor, and from v5
+the same topic configs and sources that `DescribeConfigs` returns for the new
+topic, plus the created topic ID in v7. `validateOnly`
 resolves and validates defaults without creating a topic or allocating an ID.
 A denied config read permission uses the separate topic config error field; a
 successful creation remains successful.
@@ -95,13 +96,16 @@ Topic configs at creation:
   validation as `AlterConfigs`. CreateTopics and `AlterConfigs` both require
   `segment.bytes` to be between 14 and 2147483647, as in Kafka. Topic metadata
   and overrides commit together.
-- Accepted and ignored: `cleanup.policy=delete`,
+- Accepted and ignored: `cleanup.policy=delete`, `compression.type=producer`,
   `message.timestamp.type=CreateTime` and `min.insync.replicas` set to an
   integer of at least 1. They match what KafScale already does, so they are
-  not stored and not listed in the response. `AlterConfigs` still rejects them.
+  not stored. The response lists their fixed values. `AlterConfigs` still
+  rejects them.
 - Rejected with `INVALID_CONFIG`: `cleanup.policy` with `compact`, including
   `compact,delete`, because KafScale has no log compaction;
-  `message.timestamp.type=LogAppendTime`; any other config; invalid values;
+  `message.timestamp.type=LogAppendTime`; `compression.type` other than
+  `producer`, because brokers store batches as the producer compressed them;
+  any other config; invalid values;
   a config set twice. Manual replica assignments return
   `INVALID_REPLICA_ASSIGNMENT`.
 
@@ -193,7 +197,7 @@ key lists a topic override first, when there is one, then its default. With
 | Key | Value | Read-only | Notes |
 |-----|-------|-----------|-------|
 | `cleanup.policy` | `delete` | Yes | No log compaction. Brokers do not expire segments; S3 lifecycle rules do. |
-| `compression.type` | `producer` | Yes | Batches are stored as the producer compressed them. |
+| `compression.type` | `producer` | Yes | Batches are stored as the producer compressed them. CreateTopics accepts only `producer`. |
 | `message.timestamp.type` | `CreateTime` | Yes | Producer timestamps are kept. |
 | `min.insync.replicas` | `1` | Yes | One copy of each partition in S3. |
 | `retention.bytes` | stored value, default `-1` | No | Stored only. Brokers do not delete records by size. |
