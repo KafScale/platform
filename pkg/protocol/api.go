@@ -35,6 +35,7 @@ const (
 	APIKeyDeleteTopics         int16 = 20
 	APIKeyInitProducerID       int16 = 22
 	APIKeyOffsetForLeaderEpoch int16 = 23
+	APIKeyDescribeAcls         int16 = 29
 	APIKeyDescribeConfigs      int16 = 32
 	APIKeyAlterConfigs         int16 = 33
 	APIKeyCreatePartitions     int16 = 37

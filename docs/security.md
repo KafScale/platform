@@ -103,6 +103,52 @@ topic list returns all committed partitions the principal may fetch. An empty
 topic list returns no partitions. Explicitly named denied topics return
 `TOPIC_AUTHORIZATION_FAILED` without committed offsets or metadata.
 
+### Listing ACLs with Kafka tools
+
+Brokers and proxies answer `DescribeAcls`, so `kafka-acls.sh --list`, Kpow and
+other admin tools show the broker ACLs. `CreateAcls` and `DeleteAcls` are not
+supported; change ACLs in `KAFSCALE_ACL_JSON` or `KAFSCALE_ACL_FILE`.
+
+The request needs the `admin` action on the `cluster` resource, the same as
+reading broker configs. Other principals get `CLUSTER_AUTHORIZATION_FAILED`.
+With ACLs disabled the response is `SECURITY_DISABLED`.
+
+Each KafScale rule is listed as Kafka bindings:
+
+| KafScale action | Kafka resource | Kafka operations |
+|-----------------|----------------|------------------|
+| `produce` | Topic | `WRITE` |
+| `fetch` | Topic | `READ`, `DESCRIBE_CONFIGS` |
+| `group_read` | Group | `DESCRIBE` |
+| `group_write` | Group | `READ` |
+| `group_admin` | Group | `DELETE` |
+| `admin` | Cluster `kafka-cluster` | `ALL` |
+
+- The principal is `User:<name>` and the host is always `*`.
+- A rule with action `*` lists every operation in the table for the resources
+  it covers. A rule with resource `*` lists each resource its action applies to.
+- A name `*` or an empty name is the literal `*`. A name ending in `*` is a
+  `PREFIXED` pattern without the `*`. Other names are `LITERAL`.
+- A cluster rule is listed only when its name matches `cluster`, the name
+  brokers check.
+- Deny rules are listed with permission `DENY`. As in Kafka, a deny wins over
+  an allow.
+- With `"default_policy": "allow"`, the list also has `ALLOW` bindings for
+  `User:*` on every resource, which is how Kafka expresses that unmatched
+  requests are allowed. With `deny` there is no such binding.
+- Rules with an unknown action, or an action on a resource it does not apply to,
+  grant nothing and are not listed.
+- The `admin` action also covers deleting topics, adding partitions and
+  altering topic configs. Kafka checks those on the topic, so the `ALL` binding
+  on the cluster is the closest Kafka form.
+
+Put the client settings, for example `client.id` or the TLS keystore, in a
+properties file and pass it with `--command-config`:
+
+```bash
+kafka-acls.sh --bootstrap-server <proxy-host>:9092 --command-config admin.properties --list
+```
+
 ### Client Configuration
 
 In legacy mode, set `client.id` to the principal name used in ACLs. This value

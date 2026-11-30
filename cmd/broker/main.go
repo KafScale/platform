@@ -520,6 +520,10 @@ func (h *handler) Handle(ctx context.Context, header *protocol.RequestHeader, re
 		return h.withAdminMetrics(header.APIKey, func() ([]byte, error) {
 			return h.handleDescribeConfigs(ctx, header, req)
 		})
+	case *kmsg.DescribeACLsRequest:
+		return h.withAdminMetrics(header.APIKey, func() ([]byte, error) {
+			return h.handleDescribeAcls(principal, header, req)
+		})
 	case *kmsg.AlterConfigsRequest:
 		return h.withAdminMetrics(header.APIKey, func() ([]byte, error) {
 			alterReq := req
@@ -3165,6 +3169,7 @@ func generateApiVersions() []kmsg.ApiVersionsResponseApiKey {
 		{key: protocol.APIKeyOffsetForLeaderEpoch, minVersion: 3, maxVersion: 3},
 		{key: protocol.APIKeyDescribeConfigs, minVersion: 4, maxVersion: 4},
 		{key: protocol.APIKeyAlterConfigs, minVersion: 1, maxVersion: 1},
+		{key: protocol.APIKeyDescribeAcls, minVersion: 0, maxVersion: 3},
 		{key: protocol.APIKeyCreatePartitions, minVersion: 0, maxVersion: 3},
 		{key: protocol.APIKeyCreateTopics, minVersion: 0, maxVersion: protocol.CreateTopicsMaxVersion},
 		{key: protocol.APIKeyDeleteTopics, minVersion: 0, maxVersion: 2},

@@ -53,6 +53,7 @@ restart persistence requires etcd.
 | 15 | DescribeGroups | 0-5 | Ops visibility |
 | 16 | ListGroups | 0-5 | Ops visibility (wide range for older admin clients) |
 | 23 | OffsetForLeaderEpoch | 3 | Safe consumer recovery |
+| 29 | DescribeAcls | 0-3 | Read-only view of broker ACLs, see [Listing ACLs with Kafka tools](security.md#listing-acls-with-kafka-tools) |
 | 18 | ApiVersions | 0-4 | Client capability negotiation |
 | 19 | CreateTopics | 0-7 | Topic management; default counts v4+, resolved settings v5+, topic IDs v7 |
 | 20 | DeleteTopics | 0-2 | Topic management |
@@ -230,6 +231,7 @@ use the proxy's advertised host and port.
 | 26 | EndTxn | Transactions not supported |
 | 27 | WriteTxnMarkers | Transactions not supported |
 | 28 | TxnOffsetCommit | Transactions not supported |
+| 30-31 | CreateAcls/DeleteAcls | ACLs are set with `KAFSCALE_ACL_JSON` or `KAFSCALE_ACL_FILE` |
 | 46 | ListPartitionReassignments | No manual reassignment |
 | 47 | OffsetDelete | S3 lifecycle handles cleanup |
 | 48-49 | DescribeClientQuotas/AlterClientQuotas | Quotas deferred |
