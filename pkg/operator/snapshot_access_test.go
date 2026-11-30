@@ -114,10 +114,12 @@ func newSnapshotAccessHarness(t *testing.T) *snapshotAccessHarness {
 	h.r = &ClusterReconciler{
 		Client: c,
 		Scheme: scheme,
-		now:    func() time.Time { return h.now },
-		newSnapshotS3Client: func(_ context.Context, cfg storage.S3Config) (storage.S3Client, error) {
-			h.configs = append(h.configs, cfg)
-			return h.s3, nil
+		snapshotAccess: &snapshotAccessCache{
+			now: func() time.Time { return h.now },
+			newClient: func(_ context.Context, cfg storage.S3Config) (storage.S3Client, error) {
+				h.configs = append(h.configs, cfg)
+				return h.s3, nil
+			},
 		},
 	}
 	return h
@@ -269,14 +271,14 @@ func TestVerifySnapshotS3AccessSecretErrorsAreNotCached(t *testing.T) {
 
 func TestVerifySnapshotS3AccessClientErrorAndEnsureError(t *testing.T) {
 	h := newSnapshotAccessHarness(t)
-	h.r.newSnapshotS3Client = func(context.Context, storage.S3Config) (storage.S3Client, error) {
+	h.r.snapshotAccess.newClient = func(context.Context, storage.S3Config) (storage.S3Client, error) {
 		return nil, errors.New("bad endpoint")
 	}
 	if err := h.verify(t); err == nil || err.Error() != "bad endpoint" {
 		t.Fatalf("expected client error, got %v", err)
 	}
 	t.Setenv(operatorEtcdSnapshotCreateBucketEnv, "1")
-	h.r.newSnapshotS3Client = func(context.Context, storage.S3Config) (storage.S3Client, error) {
+	h.r.snapshotAccess.newClient = func(context.Context, storage.S3Config) (storage.S3Client, error) {
 		return failingEnsureS3{h.s3}, nil
 	}
 	if err := h.verify(t); err == nil || err.Error() != "create failed" {
@@ -328,5 +330,75 @@ func TestVerifySnapshotS3AccessNotManagedForgetsCache(t *testing.T) {
 	}
 	if _, ok := h.r.snapshotAccess.entries["default/demo"]; ok {
 		t.Fatal("unmanaged etcd must drop the cached success")
+	}
+}
+
+func TestSnapshotAccessCacheNilProbesEveryTime(t *testing.T) {
+	var c *snapshotAccessCache
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	c.record("default/demo", "fp", now)
+	if c.fresh("default/demo", "fp", now) {
+		t.Fatal("a nil cache must never report a fresh check")
+	}
+	c.forget("default/demo")
+	if c.clock().IsZero() {
+		t.Fatal("a nil cache must fall back to the wall clock")
+	}
+}
+
+func TestVerifySnapshotS3AccessRechecksWhenClusterChanges(t *testing.T) {
+	h := newSnapshotAccessHarness(t)
+	if err := h.verify(t); err != nil {
+		t.Fatal(err)
+	}
+	h.cluster.Annotations = map[string]string{"example.com/recheck": "1"}
+	if err := h.verify(t); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.verify(t); err != nil {
+		t.Fatal(err)
+	}
+	h.cluster.Generation++
+	if err := h.verify(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.s3.uploads) != 3 {
+		t.Fatalf("annotation and generation changes must each trigger one check, got %d", len(h.s3.uploads))
+	}
+}
+
+func TestVerifySnapshotS3AccessCachedSuccessRestoresCondition(t *testing.T) {
+	h := newSnapshotAccessHarness(t)
+	if err := h.verify(t); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&h.cluster.Status.Conditions, metav1.Condition{
+		Type:   "EtcdSnapshotAccess",
+		Status: metav1.ConditionFalse,
+		Reason: "SnapshotAccessFailed",
+	})
+	if err := h.verify(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.s3.uploads) != 1 {
+		t.Fatalf("cached success must not probe again, got %d", len(h.s3.uploads))
+	}
+	cond := meta.FindStatusCondition(h.cluster.Status.Conditions, "EtcdSnapshotAccess")
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "SnapshotAccessOK" {
+		t.Fatalf("cached success must report access, got %+v", cond)
+	}
+}
+
+func TestAnnotationsFingerprintIsOrderIndependent(t *testing.T) {
+	a := annotationsFingerprint(map[string]string{"a": "1", "b": "2"})
+	b := annotationsFingerprint(map[string]string{"b": "2", "a": "1"})
+	if a != b {
+		t.Fatal("fingerprint must not depend on map order")
+	}
+	if annotationsFingerprint(map[string]string{"a": "1=b"}) == annotationsFingerprint(map[string]string{"a=1": "b"}) {
+		t.Fatal("fingerprint must separate keys from values")
+	}
+	if annotationsFingerprint(nil) != "" {
+		t.Fatal("no annotations must give an empty fingerprint")
 	}
 }

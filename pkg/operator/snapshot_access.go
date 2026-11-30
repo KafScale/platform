@@ -17,9 +17,11 @@ package operator
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,8 +54,10 @@ const (
 )
 
 type snapshotAccessCache struct {
-	mu      sync.Mutex
-	entries map[string]snapshotAccessEntry
+	mu        sync.Mutex
+	entries   map[string]snapshotAccessEntry
+	now       func() time.Time
+	newClient func(context.Context, storage.S3Config) (storage.S3Client, error)
 }
 
 type snapshotAccessEntry struct {
@@ -61,7 +65,24 @@ type snapshotAccessEntry struct {
 	checkedAt   time.Time
 }
 
+func (c *snapshotAccessCache) clock() time.Time {
+	if c == nil || c.now == nil {
+		return time.Now()
+	}
+	return c.now()
+}
+
+func (c *snapshotAccessCache) client(ctx context.Context, cfg storage.S3Config) (storage.S3Client, error) {
+	if c == nil || c.newClient == nil {
+		return storage.NewS3Client(ctx, cfg)
+	}
+	return c.newClient(ctx, cfg)
+}
+
 func (c *snapshotAccessCache) fresh(clusterKey, fingerprint string, now time.Time) bool {
+	if c == nil {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[clusterKey]
@@ -69,6 +90,9 @@ func (c *snapshotAccessCache) fresh(clusterKey, fingerprint string, now time.Tim
 }
 
 func (c *snapshotAccessCache) record(clusterKey, fingerprint string, now time.Time) {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -78,6 +102,9 @@ func (c *snapshotAccessCache) record(clusterKey, fingerprint string, now time.Ti
 }
 
 func (c *snapshotAccessCache) forget(clusterKey string) {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.entries, clusterKey)
@@ -87,23 +114,9 @@ func snapshotAccessProbeKey(cluster *kafscalev1.KafscaleCluster) string {
 	return path.Join(snapshotPrefix(cluster), "health", snapshotAccessProbeName)
 }
 
-func (r *ClusterReconciler) clock() time.Time {
-	if r.now != nil {
-		return r.now()
-	}
-	return time.Now()
-}
-
-func (r *ClusterReconciler) snapshotS3Client(ctx context.Context, cfg storage.S3Config) (storage.S3Client, error) {
-	if r.newSnapshotS3Client != nil {
-		return r.newSnapshotS3Client(ctx, cfg)
-	}
-	return storage.NewS3Client(ctx, cfg)
-}
-
 func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster *kafscalev1.KafscaleCluster, resolution EtcdResolution) error {
 	clusterKey := cluster.Namespace + "/" + cluster.Name
-	now := r.clock()
+	now := r.snapshotAccess.clock()
 	if !resolution.Managed {
 		r.snapshotAccess.forget(clusterKey)
 		operatorEtcdSnapshotAccessOK.WithLabelValues(clusterKey).Set(0)
@@ -147,14 +160,18 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 	}
 	createBucket := parseBoolEnv(operatorEtcdSnapshotCreateBucketEnv)
 	probeKey := snapshotAccessProbeKey(cluster)
-	fingerprint := strings.Join([]string{bucket, probeKey, endpoint, cfg.Region, cluster.Spec.S3.CredentialsSecretRef, secretVersion, boolToString(createBucket)}, "\x00")
+	fingerprint := strings.Join([]string{
+		bucket, probeKey, endpoint, cfg.Region, cluster.Spec.S3.CredentialsSecretRef, secretVersion, boolToString(createBucket),
+		strconv.FormatInt(cluster.Generation, 10), annotationsFingerprint(cluster.Annotations),
+	}, "\x00")
 	if r.snapshotAccess.fresh(clusterKey, fingerprint, now) {
+		r.markSnapshotAccessOK(ctx, cluster, clusterKey, now)
 		return nil
 	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	client, err := r.snapshotS3Client(checkCtx, cfg)
+	client, err := r.snapshotAccess.client(checkCtx, cfg)
 	if err != nil {
 		return fail(err)
 	}
@@ -171,17 +188,30 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 			"cluster", clusterKey, "bucket", bucket, "key", probeKey, "error", err.Error())
 	}
 	r.snapshotAccess.record(clusterKey, fingerprint, now)
+	r.markSnapshotAccessOK(ctx, cluster, clusterKey, now)
+	return nil
+}
 
+func (r *ClusterReconciler) markSnapshotAccessOK(ctx context.Context, cluster *kafscalev1.KafscaleCluster, clusterKey string, now time.Time) {
 	operatorEtcdSnapshotAccessOK.WithLabelValues(clusterKey).Set(1)
-	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+	changed := meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
 		Type:               "EtcdSnapshotAccess",
 		Status:             metav1.ConditionTrue,
 		Reason:             "SnapshotAccessOK",
 		Message:            "Snapshot bucket is writable.",
 		LastTransitionTime: metav1.NewTime(now),
 	})
-	_ = r.Client.Status().Update(ctx, cluster)
-	return nil
+	if changed {
+		_ = r.Client.Status().Update(ctx, cluster)
+	}
+}
+
+func annotationsFingerprint(annotations map[string]string) string {
+	if len(annotations) == 0 {
+		return ""
+	}
+	encoded, _ := json.Marshal(annotations)
+	return string(encoded)
 }
 
 func (r *ClusterReconciler) loadS3Credentials(ctx context.Context, cluster *kafscalev1.KafscaleCluster, cfg *storage.S3Config) error {
