@@ -992,7 +992,7 @@ export KAFSCALE_S3_READ_REGION=eu-west-1
 - `KAFSCALE_READAHEAD_SEGMENTS`: Segment readahead count.
 - `KAFSCALE_TIME_INDEX_INTERVAL_BATCHES`: Batches per sparse timestamp-index window (default `128`; nonpositive values use the default). Smaller windows use more index memory and narrow timestamp lookup range reads. Changes affect newly written index objects; existing objects are never rewritten. Restored in-memory indexes use the current interval.
 - `KAFSCALE_AUTO_CREATE_TOPICS`: Auto-create topics (`true/false`).
-- `KAFSCALE_AUTO_CREATE_PARTITIONS`: Partition count for auto-created topics (default `1`). Produce requests cannot increase this count by naming a higher partition. An out-of-range partition on a missing topic is rejected without creating the topic. Existing topics retain their own partition counts.
+- `KAFSCALE_AUTO_CREATE_PARTITIONS`: Default partition count for auto-created topics and explicit CreateTopics v4+ requests that omit a count (default `1`; nonpositive values fall back to `1`). This applies even when auto-creation is disabled. No additional upper cap is applied within the positive int32 range, so size this default for available broker memory. Produce requests cannot increase this count by naming a higher partition. An out-of-range partition on a missing topic is rejected without creating the topic. Existing topics retain their own partition counts.
 - `KAFSCALE_USE_MEMORY_S3`: Use in-memory S3 client (dev only).
 - `KAFSCALE_OFFSETS_RETENTION_MINUTES`: Retention for Empty consumer groups and their committed offsets (default `10080`, seven days). Zero or negative disables automatic expiry.
   - In Kubernetes, set `KafscaleCluster.spec.config.offsetsRetentionMinutes` to zero or more. Zero disables expiry, and omission uses the broker default.
@@ -1036,7 +1036,7 @@ Cost-optimized (accepts a larger loss window after crash):
 - `KAFSCALE_PROXY_ETCD_ENDPOINTS`: Etcd endpoints for metadata snapshots.
 - `KAFSCALE_PROXY_ETCD_USERNAME`, `KAFSCALE_PROXY_ETCD_PASSWORD`: Etcd auth for proxy.
 - `KAFSCALE_PROXY_BACKENDS`: Optional comma-separated broker list (`host:port`) for backend routing.
-- `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC`: How long the proxy keeps serving from its last etcd read when etcd cannot be read (default `60` seconds). Past this time the proxy goes NotReady and stops routing. See [Proxy behavior when etcd is down](#proxy-behavior-when-etcd-is-down). The operator sets it from `spec.lfsProxy.backendCacheTTLSeconds`. The Helm chart proxy sets it from `proxy.backendCacheTTLSeconds` (default `60`).
+- `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC`: How long the proxy keeps serving from its last etcd read when etcd cannot be read (default `60` seconds). Past this time the proxy goes NotReady and stops routing. See [Proxy behavior when etcd is down](#proxy-behavior-when-etcd-is-down). The operator sets it from `spec.lfsProxy.backendCacheTTLSeconds`. The Helm chart proxy sets it from `proxy.backendCacheTTLSeconds` (default `60`). It also sets how often the proxy rechecks which CreateTopics versions the brokers support. See [CreateTopics](https://github.com/KafScale/platform/blob/main/docs/protocol.md#creating-topics-with-the-apache-kafka-cli).
 - `KAFSCALE_PROXY_BACKEND_BACKOFF_MS`: Backoff between backend connection retries (default `500`).
 - `KAFSCALE_PROXY_BACKEND_RETRIES`: Backend connection retry count (default `6`).
 - `KAFSCALE_PROXY_READYZ_FETCH_PROBE`: Gate `/readyz` on a real Fetch round-trip (default `true`). See [Proxy readiness](#proxy-readiness).
