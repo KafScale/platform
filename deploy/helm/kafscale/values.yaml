@@ -47,6 +47,19 @@ operator:
   etcdSnapshotImage:
     repository: amazon/aws-cli
     tag: "2.15.0"
+  etcdSnapshot:
+    # Empty uses each cluster's spec.s3.bucket. Set to keep snapshots in a separate bucket.
+    bucket: ""
+    # Empty uses _kafscale/etcd-snapshots. The operator appends <namespace>/<cluster>.
+    prefix: ""
+    # Empty uses each cluster's spec.s3.endpoint.
+    endpoint: ""
+    # Creates the snapshot bucket when it is missing. Needs s3:CreateBucket.
+    createBucket: false
+    # Enables bucket versioning and the public access block, where the provider supports them.
+    protectBucket: false
+    # Cron schedule for the snapshot CronJob. Empty uses "0 * * * *".
+    schedule: ""
   etcdReplicas: 3
   etcdStorageSize: ""
   etcdStorageClass: ""

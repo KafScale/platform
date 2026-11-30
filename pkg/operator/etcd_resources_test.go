@@ -169,7 +169,7 @@ func TestEnsureEtcdEnvOverrides(t *testing.T) {
 	if got := envValue(env, "SNAPSHOT_BUCKET"); got != "snap-bucket" {
 		t.Fatalf("expected snapshot bucket override, got %q", got)
 	}
-	if got := envValue(env, "SNAPSHOT_PREFIX"); got != "snap-prefix" {
+	if got := envValue(env, "SNAPSHOT_PREFIX"); got != "snap-prefix/default/override" {
 		t.Fatalf("expected snapshot prefix override, got %q", got)
 	}
 	if got := envValue(env, "AWS_ENDPOINT_URL"); got != "http://minio.local" {

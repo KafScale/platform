@@ -761,7 +761,7 @@ func runCmdWithStdoutErr(ctx context.Context, name string, args ...string) ([]by
 func listSnapshotObjects(t *testing.T, ctx context.Context, namespace string) []byte {
 	t.Helper()
 	podName := fmt.Sprintf("s3-list-%d", time.Now().UnixNano())
-	bucket := fmt.Sprintf("kafscale-etcd-%s-kafscale", namespace)
+	prefix := fmt.Sprintf("_kafscale/etcd-snapshots/%s/kafscale/", namespace)
 	if err := execCommand(ctx, "kubectl", "-n", namespace, "run", podName, "--restart=Never",
 		"--image=amazon/aws-cli:2.15.0",
 		"--env", "AWS_ACCESS_KEY_ID=minioadmin",
@@ -769,7 +769,7 @@ func listSnapshotObjects(t *testing.T, ctx context.Context, namespace string) []
 		"--env", "AWS_DEFAULT_REGION=us-east-1",
 		"--env", "AWS_EC2_METADATA_DISABLED=true",
 		"--command", "--", "sh", "-c",
-		"aws --endpoint-url http://minio."+namespace+".svc.cluster.local:9000 s3api list-objects-v2 --bucket "+bucket+" --prefix etcd-snapshots/ --query 'Contents[].Key' --output text"); err != nil {
+		"aws --endpoint-url http://minio."+namespace+".svc.cluster.local:9000 s3api list-objects-v2 --bucket kafscale-snapshots --prefix "+prefix+" --query 'Contents[].Key' --output text"); err != nil {
 		t.Fatalf("start s3 list pod: %v", err)
 	}
 	runCmdGetOutput(t, ctx, "kubectl", "-n", namespace, "wait", "--for=jsonpath={.status.phase}=Succeeded", "pod/"+podName, "--timeout=60s")

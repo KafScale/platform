@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 
@@ -74,8 +75,7 @@ const (
 	defaultEtcdctlImage              = "ghcr.io/kafscale/kafscale-etcd-tools:dev"
 	defaultEtcdStorageSize           = "10Gi"
 	defaultEtcdReplicas              = 3
-	defaultSnapshotBucketPrefix      = "kafscale-etcd"
-	defaultSnapshotPrefix            = "etcd-snapshots"
+	defaultSnapshotPrefix            = "_kafscale/etcd-snapshots"
 	defaultSnapshotSchedule          = "0 * * * *"
 	defaultSnapshotImage             = "amazon/aws-cli:2.15.0"
 	defaultSnapshotStaleAfterSeconds = 2 * 60 * 60
@@ -619,7 +619,12 @@ func reconcileEtcdSnapshotCronJob(ctx context.Context, c client.Client, scheme *
 						"fi\n" +
 						"if [ \"$PROTECT_BUCKET\" = \"1\" ]; then\n" +
 						"  aws $ENDPOINT_OPT s3api head-bucket --bucket \"$SNAPSHOT_BUCKET\" >/dev/null\n" +
-						"  aws $ENDPOINT_OPT s3api put-bucket-versioning --bucket \"$SNAPSHOT_BUCKET\" --versioning-configuration Status=Enabled\n" +
+						"  if ! VERSIONING_OUT=$(aws $ENDPOINT_OPT s3api put-bucket-versioning --bucket \"$SNAPSHOT_BUCKET\" --versioning-configuration Status=Enabled 2>&1); then\n" +
+						"    case \"$VERSIONING_OUT\" in\n" +
+						"      *NotImplemented*) echo \"bucket versioning unsupported by endpoint; continuing\" ;;\n" +
+						"      *) echo \"$VERSIONING_OUT\" >&2; exit 1 ;;\n" +
+						"    esac\n" +
+						"  fi\n" +
 						"  if ! aws $ENDPOINT_OPT s3api put-public-access-block --bucket \"$SNAPSHOT_BUCKET\" --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true >/dev/null 2>&1; then\n" +
 						"    echo \"public access block unsupported by endpoint; continuing\"\n" +
 						"  fi\n" +
@@ -833,64 +838,18 @@ func managedEtcdMemberClientEndpoints(cluster *kafscalev1.KafscaleCluster) []str
 }
 
 func snapshotBucket(cluster *kafscalev1.KafscaleCluster) string {
-	bucket := strings.TrimSpace(os.Getenv(operatorEtcdSnapshotBucketEnv))
-	if bucket == "" {
-		bucket = defaultEtcdSnapshotBucket(cluster)
+	if bucket := strings.TrimSpace(os.Getenv(operatorEtcdSnapshotBucketEnv)); bucket != "" {
+		return bucket
 	}
-	return strings.TrimSpace(bucket)
+	return strings.TrimSpace(cluster.Spec.S3.Bucket)
 }
 
 func snapshotPrefix(cluster *kafscalev1.KafscaleCluster) string {
-	prefix := strings.TrimSpace(os.Getenv(operatorEtcdSnapshotPrefixEnv))
-	if prefix != "" {
-		return strings.Trim(prefix, "/")
+	base := strings.Trim(strings.TrimSpace(os.Getenv(operatorEtcdSnapshotPrefixEnv)), "/")
+	if base == "" {
+		base = defaultSnapshotPrefix
 	}
-	return strings.Trim(defaultSnapshotPrefix, "/")
-}
-
-func defaultEtcdSnapshotBucket(cluster *kafscalev1.KafscaleCluster) string {
-	name := strings.TrimSpace(cluster.Name)
-	namespace := strings.TrimSpace(cluster.Namespace)
-	if name == "" && namespace == "" {
-		return defaultSnapshotBucketPrefix
-	}
-	if namespace == "" {
-		return sanitizeBucketName(fmt.Sprintf("%s-%s", defaultSnapshotBucketPrefix, name))
-	}
-	if name == "" {
-		return sanitizeBucketName(fmt.Sprintf("%s-%s", defaultSnapshotBucketPrefix, namespace))
-	}
-	return sanitizeBucketName(fmt.Sprintf("%s-%s-%s", defaultSnapshotBucketPrefix, namespace, name))
-}
-
-func sanitizeBucketName(raw string) string {
-	raw = strings.ToLower(strings.TrimSpace(raw))
-	if raw == "" {
-		return defaultSnapshotBucketPrefix
-	}
-	var b strings.Builder
-	b.Grow(len(raw))
-	lastDash := false
-	for _, r := range raw {
-		switch {
-		case r >= 'a' && r <= 'z':
-			b.WriteRune(r)
-			lastDash = false
-		case r >= '0' && r <= '9':
-			b.WriteRune(r)
-			lastDash = false
-		default:
-			if !lastDash {
-				b.WriteByte('-')
-				lastDash = true
-			}
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
-		return defaultSnapshotBucketPrefix
-	}
-	return out
+	return path.Join(base, cluster.Namespace, cluster.Name)
 }
 
 func etcdLabels(cluster *kafscalev1.KafscaleCluster) map[string]string {

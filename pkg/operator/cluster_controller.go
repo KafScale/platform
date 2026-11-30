@@ -42,6 +42,7 @@ import (
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	"github.com/KafScale/platform/v2/internal/s3env"
+	"github.com/KafScale/platform/v2/pkg/storage"
 )
 
 const (
@@ -58,6 +59,10 @@ type ClusterReconciler struct {
 	Client    client.Client
 	Scheme    *runtime.Scheme
 	Publisher *SnapshotPublisher
+
+	snapshotAccess      snapshotAccessCache
+	now                 func() time.Time
+	newSnapshotS3Client func(context.Context, storage.S3Config) (storage.S3Client, error)
 }
 
 func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *ClusterReconciler {
@@ -72,6 +77,9 @@ func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *Clust
 func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var cluster kafscalev1.KafscaleCluster
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.snapshotAccess.forget(req.String())
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 

@@ -22,6 +22,20 @@ This is the canonical guide for upgrading from published v1.6.3
 and v2.0.1 as well, except for the Go module path described in [Go types](#go-types)
 and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201-to-v210).
 
+## Upgrading from v2.1.0
+
+- Managed etcd snapshots move to the cluster bucket (`spec.s3.bucket`) under
+  `_kafscale/etcd-snapshots/<namespace>/<cluster>/`. Earlier releases used a
+  separate `kafscale-etcd-<namespace>-<cluster>` bucket. Take a manual snapshot
+  right after the upgrade so a restore finds one. See
+  [Upgrading from separate snapshot buckets](operations.md#upgrading-from-separate-snapshot-buckets).
+- S3 segment and index writes and segment listings no longer create a missing
+  bucket. They fail with `bucket <name> does not exist`. Broker startup still
+  creates the bucket, and the operator creates the snapshot bucket only with
+  `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET=1`. `kafscale-cli` commands
+  that list segments now fail on a missing bucket instead of reporting no
+  segments.
+
 ## Upgrading from v2.0.1 to v2.1.0
 
 v2.1.0 adds nontransactional idempotent producers, committed reads, new IDs for

@@ -463,13 +463,13 @@ If no etcd endpoints are supplied, the operator will provision a 3-node etcd Sta
 - Use an SSD-capable StorageClass for the etcd PVCs (`storageClassName`), with enough IOPS headroom.
 - Set a PodDisruptionBudget so only one etcd pod can be evicted at a time.
 - Pin etcd pods across zones with topology spread or anti-affinity.
-- Enable snapshot backups to a dedicated S3 bucket and retain at least 7 days of snapshots.
+- Keep at least 7 days of etcd snapshots. They go to the cluster bucket by default; see the snapshot settings below for a separate bucket.
 - Monitor leader changes, fsync latency, and disk usage; alert on slow or flapping members.
 
 The operator tunes managed etcd automatically:
 
 - In-process periodic compaction (5m retention) and a 4 GiB backend quota on the etcd StatefulSet.
-- `<cluster>-etcd-snapshot` CronJob (hourly, `0 * * * *`): writes `etcd-snapshots/<timestamp>.db` and a matching `.sha256` into the snapshot bucket (default `kafscale-etcd-<namespace>-<cluster>`, prefix `etcd-snapshots`). Override the schedule with `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE`.
+- `<cluster>-etcd-snapshot` CronJob (hourly, `0 * * * *`): writes `<prefix>/<namespace>/<cluster>/<timestamp>.db` and a matching `.sha256`. By default this is `_kafscale/etcd-snapshots/<namespace>/<cluster>/` in the cluster bucket (`spec.s3.bucket`), using the cluster endpoint and credentials. Override the schedule with `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE` (Helm `operator.etcdSnapshot.schedule`).
 - `<cluster>-etcd-maintenance` CronJob (every 6h): per-member defrag and NOSPACE alarm disarm.
 - `<cluster>-etcd-maintenance-check` CronJob (every 15m): runs maintenance only when backend size crosses 75% of quota or a NOSPACE alarm is active.
 
@@ -487,7 +487,39 @@ Use a new Job name for each manual snapshot. Verify the manual Job's `Complete` 
 
 The `KafscaleCluster` condition `EtcdSnapshot` tracks scheduled snapshots through the CronJob's `status.lastSuccessfulTime`. A recent scheduled success sets `EtcdSnapshot=True` with reason `SnapshotHealthy`; no recorded success or an older success produces `SnapshotNeverSucceeded` or `SnapshotStale`. With operator-managed etcd, the operator watches CronJob status changes and requests a recheck at most one minute later, but reconciliation delays can postpone the condition update.
 
-The snapshot bucket defaults to `kafscale-etcd-<namespace>-<cluster>`. The CronJob is created only when etcd is operator-managed. External etcd gets `EtcdSnapshot=False` with reason `SnapshotNotManaged` on the next reconcile.
+The CronJob is created only when etcd is operator-managed. External etcd gets `EtcdSnapshot=False` with reason `SnapshotNotManaged` on the next reconcile.
+
+### Snapshot storage
+
+Snapshots use the cluster's `spec.s3` target by default: the same bucket, endpoint, region and credentials Secret as the brokers, under `_kafscale/etcd-snapshots/<namespace>/<cluster>/`. KafScale reserves the `_kafscale/` prefix in the bucket. Every operator setting below applies to all clusters the operator manages, and the operator always appends `<namespace>/<cluster>` to the prefix, so clusters never share snapshot keys.
+
+| Helm value | Operator env var | Default | Effect |
+|------------|------------------|---------|--------|
+| `operator.etcdSnapshot.bucket` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET` | `spec.s3.bucket` | Separate snapshot bucket. The credentials in `spec.s3.credentialsSecretRef` must be able to write it. |
+| `operator.etcdSnapshot.prefix` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` | `_kafscale/etcd-snapshots` | Base key prefix. |
+| `operator.etcdSnapshot.endpoint` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT` | `spec.s3.endpoint` | S3 endpoint for snapshots. |
+| `operator.etcdSnapshot.createBucket` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET` | off | Create the snapshot bucket when it is missing. |
+| `operator.etcdSnapshot.protectBucket` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET` | off | Enable bucket versioning and the public access block before each upload. |
+| `operator.etcdSnapshot.schedule` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE` | `0 * * * *` | Snapshot CronJob schedule. |
+
+With the default shared bucket:
+
+- `protectBucket` turns on versioning for the data bucket too. Versioning keeps every overwritten and deleted segment, index and snapshot as a noncurrent version, so add a lifecycle rule that expires noncurrent versions or leave `protectBucket` off.
+- Bucket lifecycle rules that are not limited to a prefix also expire snapshots. Scope expiry rules for broker data to the broker prefix (`<namespace>/`) and give `_kafscale/etcd-snapshots/` its own retention of at least 7 days.
+- The snapshot Job needs `s3:PutObject` and the etcd restore init container needs `s3:ListBucket` and `s3:GetObject` on the snapshot prefix. The brokers already need these on the bucket.
+
+When `protectBucket` is on, the Job needs `s3:PutBucketVersioning` and `s3:PutBucketPublicAccessBlock`. If the provider answers `NotImplemented` to bucket versioning, the Job logs `bucket versioning unsupported by endpoint; continuing` and still uploads the snapshot. Any other versioning error, for example `AccessDenied`, fails the Job. The public access block is best effort: any error logs `public access block unsupported by endpoint; continuing`. See [S3 provider support](supported.md#etcd-snapshot-bucket-protection) for which providers support each call.
+
+The operator checks that it can write the snapshot location on reconcile. It writes `<prefix>/<namespace>/<cluster>/health/access-probe.txt`, deletes it, and sets the `EtcdSnapshotAccess` condition. A successful check is reused for 10 minutes unless the bucket, prefix, endpoint, region, credentials Secret or bucket creation setting changes. A failed check runs again on the next reconcile. If the delete is denied the operator logs it and the next check overwrites the same key, so probe objects do not accumulate.
+
+#### Upgrading from separate snapshot buckets
+
+Earlier releases wrote snapshots to `kafscale-etcd-<namespace>-<cluster>` under `etcd-snapshots/`. After the upgrade the CronJob writes to the new location and the etcd restore init container only looks there. Until the first new snapshot exists, a restore finds no snapshot. Do one of these right after upgrading:
+
+- Take a snapshot now with the manual Job shown above, then check that `_kafscale/etcd-snapshots/<namespace>/<cluster>/` holds a `.db` and a `.sha256` object.
+- Or, when the operator manages a single cluster, keep the old bucket by setting `operator.etcdSnapshot.bucket` to `kafscale-etcd-<namespace>-<cluster>`. The prefix still gains `<namespace>/<cluster>`, so take a manual snapshot in that case too. Copy older snapshots into the new prefix if you need them for a restore.
+
+The same applies if you set `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` before: the operator now appends `<namespace>/<cluster>` to it.
 
 Override schedules and thresholds via the operator etcd env vars listed below.
 
@@ -702,7 +734,7 @@ Etcd restores recover committed consumer offsets. If a consumer has **no committ
 - Set `auto.offset.reset=earliest` as a safety net for new or uncommitted consumers.
 
 Minimal env + spec checklist for a smooth run:
-- Operator env: `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET` (optional override), `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT` (if non-AWS), optionally `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET=1`.
+- Operator env: none required. Snapshots use the cluster `spec.s3` target. Optional: `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET` for a separate bucket, `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT`, `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET=1`.
 - Cluster spec: `spec.s3.bucket`, `spec.s3.region`, `spec.s3.credentialsSecretRef`, `spec.s3.endpoint` (if non-AWS). Optional read replica: `spec.s3.readBucket`, `spec.s3.readRegion`, `spec.s3.readEndpoint`.
 - Secret keys: `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY`.
 - Console auth env: `KAFSCALE_UI_USERNAME`, `KAFSCALE_UI_PASSWORD`. The Helm chart sets them from `console.auth.existingSecret` or from `console.auth.username` and `console.auth.password`.
@@ -923,15 +955,15 @@ advertised address.
 - `KAFSCALE_OPERATOR_ETCD_MAINTENANCE_CHECK_SCHEDULE`: Reactive size-check CronJob schedule (default `*/15 * * * *`).
 - `KAFSCALE_OPERATOR_ETCD_MAINTENANCE_ENABLED`: Enable maintenance CronJobs (`0`/`false` to disable; enabled by default).
 - `KAFSCALE_OPERATOR_ETCD_MAINTENANCE_SIZE_THRESHOLD_PCT`: Backend size threshold percent of quota before reactive maintenance runs (default `75`).
-- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET`: Override snapshot bucket (default: `kafscale-etcd-<namespace>-<cluster>`, separate from broker segment storage).
-- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX`: Snapshot prefix (default `etcd-snapshots`).
-- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE`: Cron schedule for snapshots (default `0 * * * *`).
+- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET`: Separate snapshot bucket (default: the cluster `spec.s3.bucket`). Helm `operator.etcdSnapshot.bucket`.
+- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX`: Base snapshot prefix; the operator appends `<namespace>/<cluster>` (default `_kafscale/etcd-snapshots`). Helm `operator.etcdSnapshot.prefix`.
+- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE`: Cron schedule for snapshots (default `0 * * * *`). Helm `operator.etcdSnapshot.schedule`.
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_ETCDCTL_IMAGE`: Etcdctl image for snapshots, restore and maintenance jobs (code default `ghcr.io/kafscale/kafscale-etcd-tools:dev`; the Helm chart sets the chart appVersion tag).
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_IMAGE`: AWS CLI image for uploads (default `amazon/aws-cli:2.15.0`).
-- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT`: S3 endpoint override (MinIO/custom).
+- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT`: Snapshot S3 endpoint (default: the cluster `spec.s3.endpoint`). Helm `operator.etcdSnapshot.endpoint`.
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_STALE_AFTER_SEC`: Staleness threshold seconds (default `7200`).
-- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET`: Auto-create the snapshot bucket (`1` to enable).
-- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET`: Enable versioning + public access block (`1` to enable).
+- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET`: Create the snapshot bucket when it is missing (`1` to enable). Helm `operator.etcdSnapshot.createBucket`.
+- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET`: Enable bucket versioning and the public access block, continuing when the provider answers `NotImplemented` (`1` to enable). Helm `operator.etcdSnapshot.protectBucket`.
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SKIP_PREFLIGHT`: Skip the S3 write preflight (`1` to enable).
 - `KAFSCALE_OPERATOR_ETCD_DEFRAG_SCHEDULE`: Deprecated alias for `KAFSCALE_OPERATOR_ETCD_MAINTENANCE_SCHEDULE`. Used only when the new variable is unset.
 - `KAFSCALE_OPERATOR_ETCD_DEFRAG_ENABLED`: Deprecated alias for `KAFSCALE_OPERATOR_ETCD_MAINTENANCE_ENABLED`. Setting either one to `0`/`false`/`no`/`off` disables maintenance.

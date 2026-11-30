@@ -80,6 +80,32 @@ spec:
               value: "{{ .Values.operator.etcdSnapshotImage.repository }}:{{ .Values.operator.etcdSnapshotImage.tag }}"
             - name: KAFSCALE_OPERATOR_ETCD_SNAPSHOT_ETCDCTL_IMAGE
               value: "{{ .Values.operator.etcdSnapshotEtcdctlImage.repository }}:{{ ternary "latest" (default .Chart.AppVersion .Values.operator.etcdSnapshotEtcdctlImage.tag) .Values.operator.etcdSnapshotEtcdctlImage.useLatest }}"
+{{- with .Values.operator.etcdSnapshot }}
+{{- if .bucket }}
+            - name: KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET
+              value: {{ .bucket | quote }}
+{{- end }}
+{{- if .prefix }}
+            - name: KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX
+              value: {{ .prefix | quote }}
+{{- end }}
+{{- if .endpoint }}
+            - name: KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT
+              value: {{ .endpoint | quote }}
+{{- end }}
+{{- if .createBucket }}
+            - name: KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET
+              value: "1"
+{{- end }}
+{{- if .protectBucket }}
+            - name: KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET
+              value: "1"
+{{- end }}
+{{- if .schedule }}
+            - name: KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE
+              value: {{ .schedule | quote }}
+{{- end }}
+{{- end }}
             - name: KAFSCALE_OPERATOR_ETCD_REPLICAS
               value: "{{ .Values.operator.etcdReplicas }}"
 {{- if .Values.operator.etcdStorageSize }}

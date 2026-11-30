@@ -435,49 +435,50 @@ func TestPopulateEtcdSnapshotStatusStale(t *testing.T) {
 
 // --- etcd_resources.go helpers ---
 
-func TestSanitizeBucketName(t *testing.T) {
-	tests := []struct {
-		input string
-		want  string
-	}{
-		{"my-bucket", "my-bucket"},
-		{"My_Bucket.123", "my-bucket-123"},
-		{"   spaces  ", "spaces"},
-		{"", defaultSnapshotBucketPrefix},
-		{"!!!!", defaultSnapshotBucketPrefix},
-		{"a--b", "a-b"},
-		{"-leading-trailing-", "leading-trailing"},
+func TestSnapshotBucketDefaultsToClusterBucket(t *testing.T) {
+	cluster := &kafscalev1.KafscaleCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "prod"},
+		Spec:       kafscalev1.KafscaleClusterSpec{S3: kafscalev1.S3Spec{Bucket: " data-bucket "}},
 	}
-	for _, tc := range tests {
-		t.Run(tc.input, func(t *testing.T) {
-			got := sanitizeBucketName(tc.input)
-			if got != tc.want {
-				t.Fatalf("sanitizeBucketName(%q) = %q, want %q", tc.input, got, tc.want)
-			}
-		})
+	t.Setenv(operatorEtcdSnapshotBucketEnv, "")
+	if got := snapshotBucket(cluster); got != "data-bucket" {
+		t.Fatalf("default snapshot bucket = %q, want data-bucket", got)
+	}
+	t.Setenv(operatorEtcdSnapshotBucketEnv, " separate-snapshots ")
+	if got := snapshotBucket(cluster); got != "separate-snapshots" {
+		t.Fatalf("override snapshot bucket = %q, want separate-snapshots", got)
+	}
+	t.Setenv(operatorEtcdSnapshotBucketEnv, "")
+	cluster.Spec.S3.Bucket = ""
+	if got := snapshotBucket(cluster); got != "" {
+		t.Fatalf("snapshot bucket without spec.s3.bucket = %q, want empty", got)
 	}
 }
 
-func TestDefaultEtcdSnapshotBucket(t *testing.T) {
+func TestSnapshotPrefixIsPerCluster(t *testing.T) {
+	cluster := &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "prod"}}
 	tests := []struct {
-		name      string
-		namespace string
+		env  string
+		want string
 	}{
-		{"", ""},
-		{"demo", ""},
-		{"", "default"},
-		{"demo", "default"},
+		{env: "", want: "_kafscale/etcd-snapshots/prod/demo"},
+		{env: "  ", want: "_kafscale/etcd-snapshots/prod/demo"},
+		{env: "backups/etcd", want: "backups/etcd/prod/demo"},
+		{env: "/backups/etcd/", want: "backups/etcd/prod/demo"},
+		{env: "/", want: "_kafscale/etcd-snapshots/prod/demo"},
 	}
 	for _, tc := range tests {
-		t.Run(fmt.Sprintf("%s/%s", tc.namespace, tc.name), func(t *testing.T) {
-			cluster := &kafscalev1.KafscaleCluster{
-				ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: tc.namespace},
-			}
-			got := defaultEtcdSnapshotBucket(cluster)
-			if got == "" {
-				t.Fatal("expected non-empty bucket name")
+		t.Run(tc.env, func(t *testing.T) {
+			t.Setenv(operatorEtcdSnapshotPrefixEnv, tc.env)
+			if got := snapshotPrefix(cluster); got != tc.want {
+				t.Fatalf("snapshotPrefix with %q = %q, want %q", tc.env, got, tc.want)
 			}
 		})
+	}
+	other := &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "staging"}}
+	t.Setenv(operatorEtcdSnapshotPrefixEnv, "")
+	if snapshotPrefix(other) == snapshotPrefix(cluster) {
+		t.Fatal("clusters with the same name in different namespaces must not share a snapshot prefix")
 	}
 }
 

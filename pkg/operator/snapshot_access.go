@@ -19,13 +19,16 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
@@ -43,10 +46,66 @@ const (
 	awsSessionTokenEnv                   = "AWS_SESSION_TOKEN"
 )
 
+const (
+	snapshotAccessCheckInterval = 10 * time.Minute
+	snapshotAccessProbeName     = "access-probe.txt"
+)
+
+type snapshotAccessCache struct {
+	mu      sync.Mutex
+	entries map[string]snapshotAccessEntry
+}
+
+type snapshotAccessEntry struct {
+	fingerprint string
+	checkedAt   time.Time
+}
+
+func (c *snapshotAccessCache) fresh(clusterKey, fingerprint string, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[clusterKey]
+	return ok && entry.fingerprint == fingerprint && now.Sub(entry.checkedAt) < snapshotAccessCheckInterval
+}
+
+func (c *snapshotAccessCache) record(clusterKey, fingerprint string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]snapshotAccessEntry)
+	}
+	c.entries[clusterKey] = snapshotAccessEntry{fingerprint: fingerprint, checkedAt: now}
+}
+
+func (c *snapshotAccessCache) forget(clusterKey string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, clusterKey)
+}
+
+func snapshotAccessProbeKey(cluster *kafscalev1.KafscaleCluster) string {
+	return path.Join(snapshotPrefix(cluster), "health", snapshotAccessProbeName)
+}
+
+func (r *ClusterReconciler) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func (r *ClusterReconciler) snapshotS3Client(ctx context.Context, cfg storage.S3Config) (storage.S3Client, error) {
+	if r.newSnapshotS3Client != nil {
+		return r.newSnapshotS3Client(ctx, cfg)
+	}
+	return storage.NewS3Client(ctx, cfg)
+}
+
 func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster *kafscalev1.KafscaleCluster, resolution EtcdResolution) error {
 	clusterKey := cluster.Namespace + "/" + cluster.Name
-	now := time.Now()
+	now := r.clock()
 	if !resolution.Managed {
+		r.snapshotAccess.forget(clusterKey)
 		operatorEtcdSnapshotAccessOK.WithLabelValues(clusterKey).Set(0)
 		meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
 			Type:               "EtcdSnapshotAccess",
@@ -62,11 +121,14 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 		return nil
 	}
 
-	bucket := snapshotBucket(cluster)
-	if bucket == "" {
-		err := fmt.Errorf("snapshot bucket is not configured")
+	fail := func(err error) error {
+		r.snapshotAccess.forget(clusterKey)
 		r.recordSnapshotAccessFailure(ctx, cluster, clusterKey, err)
 		return err
+	}
+	bucket := snapshotBucket(cluster)
+	if bucket == "" {
+		return fail(fmt.Errorf("snapshot bucket is not configured"))
 	}
 
 	endpoint := s3env.Trim(os.Getenv(operatorEtcdSnapshotEndpointEnv))
@@ -79,31 +141,36 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 		Endpoint:       endpoint,
 		ForcePathStyle: endpoint != "",
 	}
-	if err := r.loadS3Credentials(ctx, cluster, &cfg); err != nil {
-		r.recordSnapshotAccessFailure(ctx, cluster, clusterKey, err)
-		return err
+	secretVersion, err := r.loadS3CredentialsVersion(ctx, cluster, &cfg)
+	if err != nil {
+		return fail(err)
+	}
+	createBucket := parseBoolEnv(operatorEtcdSnapshotCreateBucketEnv)
+	probeKey := snapshotAccessProbeKey(cluster)
+	fingerprint := strings.Join([]string{bucket, probeKey, endpoint, cfg.Region, cluster.Spec.S3.CredentialsSecretRef, secretVersion, boolToString(createBucket)}, "\x00")
+	if r.snapshotAccess.fresh(clusterKey, fingerprint, now) {
+		return nil
 	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	client, err := storage.NewS3Client(checkCtx, cfg)
+	client, err := r.snapshotS3Client(checkCtx, cfg)
 	if err != nil {
-		r.recordSnapshotAccessFailure(ctx, cluster, clusterKey, err)
-		return err
+		return fail(err)
 	}
-	if parseBoolEnv(operatorEtcdSnapshotCreateBucketEnv) {
+	if createBucket {
 		if err := client.EnsureBucket(checkCtx); err != nil {
-			r.recordSnapshotAccessFailure(ctx, cluster, clusterKey, err)
-			return err
+			return fail(err)
 		}
 	}
-
-	prefix := snapshotPrefix(cluster)
-	key := fmt.Sprintf("%s/health/%s-%d.txt", strings.Trim(prefix, "/"), cluster.Name, now.UnixNano())
-	if err := client.UploadSegment(checkCtx, key, []byte("ok")); err != nil {
-		r.recordSnapshotAccessFailure(ctx, cluster, clusterKey, err)
-		return err
+	if err := client.UploadIndex(checkCtx, probeKey, []byte("ok")); err != nil {
+		return fail(err)
 	}
+	if err := client.DeleteIndex(checkCtx, probeKey); err != nil {
+		ctrl.LoggerFrom(ctx).Info("could not delete etcd snapshot access probe; the next check overwrites it",
+			"cluster", clusterKey, "bucket", bucket, "key", probeKey, "error", err.Error())
+	}
+	r.snapshotAccess.record(clusterKey, fingerprint, now)
 
 	operatorEtcdSnapshotAccessOK.WithLabelValues(clusterKey).Set(1)
 	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
@@ -118,22 +185,27 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 }
 
 func (r *ClusterReconciler) loadS3Credentials(ctx context.Context, cluster *kafscalev1.KafscaleCluster, cfg *storage.S3Config) error {
+	_, err := r.loadS3CredentialsVersion(ctx, cluster, cfg)
+	return err
+}
+
+func (r *ClusterReconciler) loadS3CredentialsVersion(ctx context.Context, cluster *kafscalev1.KafscaleCluster, cfg *storage.S3Config) (string, error) {
 	if s3env.Trim(cluster.Spec.S3.CredentialsSecretRef) == "" {
-		return nil
+		return "", nil
 	}
 	secret := &corev1.Secret{}
 	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Spec.S3.CredentialsSecretRef}
 	if err := r.Client.Get(ctx, key, secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			return fmt.Errorf("s3 credentials secret %s not found", cluster.Spec.S3.CredentialsSecretRef)
+			return "", fmt.Errorf("s3 credentials secret %s not found", cluster.Spec.S3.CredentialsSecretRef)
 		}
-		return err
+		return "", err
 	}
 	cfg.AccessKeyID, cfg.SecretAccessKey, cfg.SessionToken = selectSnapshotS3Credentials(func(key string) (string, bool) {
 		val, ok := secret.Data[key]
 		return string(val), ok
 	})
-	return nil
+	return secret.ResourceVersion, nil
 }
 
 func selectSnapshotS3Credentials(lookup func(string) (string, bool)) (accessKey, secretKey, sessionToken string) {
