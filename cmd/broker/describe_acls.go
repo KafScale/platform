@@ -43,10 +43,10 @@ func (h *handler) handleDescribeAcls(principal string, header *protocol.RequestH
 }
 
 func validACLFilter(req *kmsg.DescribeACLsRequest) bool {
-	return req.ResourceType != kmsg.ACLResourceTypeUnknown &&
-		req.ResourcePatternType != kmsg.ACLResourcePatternTypeUnknown &&
-		req.Operation != kmsg.ACLOperationUnknown &&
-		req.PermissionType != kmsg.ACLPermissionTypeUnknown
+	return req.ResourceType >= kmsg.ACLResourceTypeAny && req.ResourceType <= kmsg.ACLResourceTypeUser &&
+		req.ResourcePatternType >= kmsg.ACLResourcePatternTypeAny && req.ResourcePatternType <= kmsg.ACLResourcePatternTypePrefixed &&
+		req.Operation >= kmsg.ACLOperationAny && req.Operation <= kmsg.ACLOperationDescribeTokens &&
+		req.PermissionType >= kmsg.ACLPermissionTypeAny && req.PermissionType <= kmsg.ACLPermissionTypeAllow
 }
 
 func describeACLResources(bindings []acl.KafkaBinding, req *kmsg.DescribeACLsRequest) []kmsg.DescribeACLsResponseResource {

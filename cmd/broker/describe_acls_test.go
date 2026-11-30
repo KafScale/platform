@@ -192,11 +192,27 @@ func TestDescribeAclsErrors(t *testing.T) {
 		func(r *kmsg.DescribeACLsRequest) { r.ResourcePatternType = kmsg.ACLResourcePatternTypeUnknown },
 		func(r *kmsg.DescribeACLsRequest) { r.Operation = kmsg.ACLOperationUnknown },
 		func(r *kmsg.DescribeACLsRequest) { r.PermissionType = kmsg.ACLPermissionTypeUnknown },
+		func(r *kmsg.DescribeACLsRequest) { r.ResourceType = kmsg.ACLResourceTypeUser + 1 },
+		func(r *kmsg.DescribeACLsRequest) { r.ResourceType = -1 },
+		func(r *kmsg.DescribeACLsRequest) { r.ResourcePatternType = kmsg.ACLResourcePatternTypePrefixed + 1 },
+		func(r *kmsg.DescribeACLsRequest) { r.Operation = kmsg.ACLOperationDescribeTokens + 1 },
+		func(r *kmsg.DescribeACLsRequest) { r.Operation = -1 },
+		func(r *kmsg.DescribeACLsRequest) { r.PermissionType = kmsg.ACLPermissionTypeAllow + 1 },
 	} {
 		req := anyACLFilter()
 		mutate(req)
-		if resp := describeAcls(t, h, "admin", 3, req); resp.ErrorCode != protocol.INVALID_REQUEST || resp.ErrorMessage == nil {
+		if resp := describeAcls(t, h, "admin", 3, req); resp.ErrorCode != protocol.INVALID_REQUEST || resp.ErrorMessage == nil || len(resp.Resources) != 0 {
 			t.Fatalf("invalid filter: %+v", resp)
+		}
+	}
+	for _, mutate := range []func(*kmsg.DescribeACLsRequest){
+		func(r *kmsg.DescribeACLsRequest) { r.ResourceType = kmsg.ACLResourceTypeUser },
+		func(r *kmsg.DescribeACLsRequest) { r.Operation = kmsg.ACLOperationDescribeTokens },
+	} {
+		req := anyACLFilter()
+		mutate(req)
+		if resp := describeAcls(t, h, "admin", 3, req); resp.ErrorCode != 0 || len(resp.Resources) != 0 {
+			t.Fatalf("known filter with no bindings: %+v", resp)
 		}
 	}
 }

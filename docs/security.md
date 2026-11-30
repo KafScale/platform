@@ -139,8 +139,14 @@ Each KafScale rule is listed as Kafka bindings:
 - Rules with an unknown action, or an action on a resource it does not apply to,
   grant nothing and are not listed.
 - The `admin` action also covers deleting topics, adding partitions and
-  altering topic configs. Kafka checks those on the topic, so the `ALL` binding
-  on the cluster is the closest Kafka form.
+  altering topic configs, and it passes the topic checks in Metadata: an admin
+  sees every topic and can auto-create topics through Metadata without
+  `fetch` or `produce`. Kafka checks most of these on the topic, so a cluster
+  `ALL` grant does not express them; it is only the closest Kafka form. `admin`
+  does not let a principal produce or fetch.
+- A principal named `anonymous`, which is what brokers use when a client has no
+  identity, is listed as `User:ANONYMOUS`, the Kafka name for it. A principal
+  literally named `ANONYMOUS` is listed the same way.
 
 Put the client settings, for example `client.id` or the TLS keystore, in a
 properties file and pass it with `--command-config`:

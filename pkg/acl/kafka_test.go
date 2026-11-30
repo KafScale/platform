@@ -127,3 +127,26 @@ func TestKafkaBindingsDefaultAllow(t *testing.T) {
 		t.Fatalf("missing guest deny binding in %+v", got)
 	}
 }
+
+func TestKafkaBindingsAnonymousPrincipal(t *testing.T) {
+	a := NewAuthorizer(Config{
+		Enabled: true,
+		Principals: []PrincipalRules{
+			{Name: " anonymous ", Allow: []Rule{{Action: ActionProduce, Resource: ResourceTopic, Name: "public"}}},
+			{Name: "ANONYMOUS", Allow: []Rule{{Action: ActionProduce, Resource: ResourceTopic, Name: "loud"}}},
+		},
+	})
+	got := a.KafkaBindings()
+	want := []KafkaBinding{
+		binding(kmsg.ACLResourceTypeTopic, "loud", kmsg.ACLResourcePatternTypeLiteral, "User:ANONYMOUS", kmsg.ACLOperationWrite, kmsg.ACLPermissionTypeAllow),
+		binding(kmsg.ACLResourceTypeTopic, "public", kmsg.ACLResourcePatternTypeLiteral, "User:ANONYMOUS", kmsg.ACLOperationWrite, kmsg.ACLPermissionTypeAllow),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("binding %d: got %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

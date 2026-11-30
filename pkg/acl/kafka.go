@@ -24,10 +24,11 @@ import (
 )
 
 const (
-	kafkaClusterName  = "kafka-cluster"
-	kafkaUserPrefix   = "User:"
-	kafkaWildcard     = "*"
-	kafkaWildcardHost = "*"
+	kafkaClusterName   = "kafka-cluster"
+	kafkaUserPrefix    = "User:"
+	kafkaAnonymousUser = "User:ANONYMOUS"
+	kafkaWildcard      = "*"
+	kafkaWildcardHost  = "*"
 )
 
 type KafkaBinding struct {
@@ -73,14 +74,21 @@ func (a *Authorizer) KafkaBindings() []KafkaBinding {
 		}
 	}
 	for name, rules := range a.principals {
-		add(kafkaUserPrefix+name, rules.Deny, kmsg.ACLPermissionTypeDeny)
-		add(kafkaUserPrefix+name, rules.Allow, kmsg.ACLPermissionTypeAllow)
+		add(kafkaPrincipal(name), rules.Deny, kmsg.ACLPermissionTypeDeny)
+		add(kafkaPrincipal(name), rules.Allow, kmsg.ACLPermissionTypeAllow)
 	}
 	if a.defaultAllow {
 		add(kafkaUserPrefix+kafkaWildcard, []Rule{{Action: ActionAny, Resource: ResourceAny, Name: kafkaWildcard}}, kmsg.ACLPermissionTypeAllow)
 	}
 	slices.SortFunc(bindings, compareKafkaBindings)
 	return bindings
+}
+
+func kafkaPrincipal(name string) string {
+	if name == AnonymousPrincipal {
+		return kafkaAnonymousUser
+	}
+	return kafkaUserPrefix + name
 }
 
 func ruleBindings(principal string, rule Rule, permission kmsg.ACLPermissionType) []KafkaBinding {

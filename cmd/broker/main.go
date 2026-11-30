@@ -816,10 +816,10 @@ func principalFromContext(ctx context.Context, header *protocol.RequestHeader) s
 		}
 	}
 	if header == nil || header.ClientID == nil {
-		return "anonymous"
+		return acl.AnonymousPrincipal
 	}
 	if strings.TrimSpace(*header.ClientID) == "" {
-		return "anonymous"
+		return acl.AnonymousPrincipal
 	}
 	return *header.ClientID
 }
