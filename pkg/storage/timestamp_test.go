@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -107,6 +108,37 @@ func TestBatchOffsetForTimestampMalformed(t *testing.T) {
 		batch := mutate(buildRecoveryBatch(0, 1000, []int64{0}).Bytes)
 		if _, _, err := batchOffsetForTimestamp(batch, 0, 1, 0, kgo.DefaultDecompressor()); err == nil {
 			t.Fatal("malformed batch succeeded")
+		}
+	}
+}
+
+func TestSegmentPersistsVerifiedBatchMaxima(t *testing.T) {
+	for _, codec := range []kgo.CompressionCodec{kgo.NoCompression(), kgo.GzipCompression(), kgo.SnappyCompression(), kgo.Lz4Compression(), kgo.ZstdCompression()} {
+		compressor, err := kgo.DefaultCompressor(codec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch := buildRecoveryBatch(5, 100, []int64{0, 200, 50})
+		compressed, actual := batch.Bytes[recordBatchHeaderLen:], kgo.CodecNone
+		if compressor != nil {
+			compressed, actual = compressor.Compress(new(bytes.Buffer), compressed)
+		}
+		batch.Bytes = append(batch.Bytes[:recordBatchHeaderLen:recordBatchHeaderLen], compressed...)
+		binary.BigEndian.PutUint16(batch.Bytes[21:23], uint16(actual))
+		binary.BigEndian.PutUint32(batch.Bytes[8:12], uint32(len(batch.Bytes)-batchFrameHeaderLen))
+		binary.BigEndian.PutUint64(batch.Bytes[35:43], 0)
+		binary.BigEndian.PutUint32(batch.Bytes[17:21], crc32Checksum(batch.Bytes[21:]))
+		original := append([]byte(nil), batch.Bytes...)
+		artifact, err := BuildSegment(SegmentWriterConfig{}, []RecordBatch{batch}, time.Unix(1, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := artifact.SegmentBytes[segmentHeaderLen : len(artifact.SegmentBytes)-segmentFooterLen]
+		if binary.BigEndian.Uint16(artifact.SegmentBytes[6:8]) != segmentFlagVerifiedTimestamps || binary.BigEndian.Uint64(stored[35:43]) != 300 || binary.BigEndian.Uint32(stored[17:21]) != crc32Checksum(stored[21:]) {
+			t.Fatalf("codec %d: unverified stored timestamps", actual)
+		}
+		if !bytes.Equal(original, batch.Bytes) {
+			t.Fatal("segment build mutated its input")
 		}
 	}
 }

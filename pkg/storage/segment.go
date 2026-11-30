@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	segmentMagic     = "KAFS"
-	footerMagic      = "END!"
-	segmentFooterLen = 16
+	segmentFlagVerifiedTimestamps uint16 = 1
+	segmentMagic                         = "KAFS"
+	footerMagic                          = "END!"
+	segmentFooterLen                     = 16
 )
 
 var (
@@ -39,6 +40,10 @@ func BuildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.T
 }
 
 func buildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.Time, timeInterval int32) (*SegmentArtifact, error) {
+	return buildSegmentWithVerifiedTimestamps(cfg, batches, created, timeInterval, false)
+}
+
+func buildSegmentWithVerifiedTimestamps(cfg SegmentWriterConfig, batches []RecordBatch, created time.Time, timeInterval int32, verified bool) (*SegmentArtifact, error) {
 	if len(batches) == 0 {
 		return nil, fmt.Errorf("no batches to serialize")
 	}
@@ -50,13 +55,24 @@ func buildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.T
 	var totalMessages int32
 	lastOffset := batches[len(batches)-1].BaseOffset + int64(batches[len(batches)-1].LastOffsetDelta)
 
+	verifiedTimestamps := true
 	for _, batch := range batches {
 		if len(batch.Bytes) < recordBatchHeaderLen {
 			return nil, fmt.Errorf("batch payload empty")
 		}
 		position := headerLen + body.Len()
 		index.MaybeAdd(batch.BaseOffset, int32(position), batch.MessageCount)
-		timeIndex.add(batch, int32(position))
+		batchVerified := verified
+		if !batchVerified {
+			batch.Bytes = append([]byte(nil), batch.Bytes...)
+			batchVerified = normalizeBatchTimestamps(batch, timeIndex.decompressor)
+		}
+		if !batchVerified {
+			verifiedTimestamps = false
+			timeIndex.invalid, timeIndex.entries = true, nil
+		} else if !timeIndex.invalid {
+			timeIndex.addTimestamp(batch, int32(position), int64(binary.BigEndian.Uint64(batch.Bytes[35:43])))
+		}
 		if _, err := body.Write(batch.Bytes); err != nil {
 			return nil, err
 		}
@@ -67,6 +83,9 @@ func buildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.T
 	crc := crc32.Checksum(bodyBytes, crcTable)
 
 	header := buildHeader(batches[0].BaseOffset, totalMessages, created)
+	if verifiedTimestamps {
+		binary.BigEndian.PutUint16(header[6:8], segmentFlagVerifiedTimestamps)
+	}
 	footer := buildFooter(crc, lastOffset)
 
 	segment := bytes.NewBuffer(make([]byte, 0, len(header)+len(bodyBytes)+len(footer)))

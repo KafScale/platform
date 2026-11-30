@@ -167,20 +167,22 @@ func scanRecord(reader *bytes.Reader) (timestampDelta int64, offsetDelta int32, 
 	if recordLen > int64(reader.Len()) {
 		return 0, 0, fmt.Errorf("record length %d exceeds remaining batch bytes %d", recordLen, reader.Len())
 	}
-	recordData := make([]byte, int(recordLen))
-	if _, err := io.ReadFull(reader, recordData); err != nil {
+	remaining := reader.Len() - int(recordLen)
+	if _, err := reader.ReadByte(); err != nil {
 		return 0, 0, err
 	}
-	buf := bytes.NewReader(recordData)
-	if _, err := buf.ReadByte(); err != nil {
-		return 0, 0, err
-	}
-	timestampDelta, err = readVarint(buf)
+	timestampDelta, err = readVarint(reader)
 	if err != nil {
 		return 0, 0, err
 	}
-	offsetDelta64, err := readVarint(buf)
+	offsetDelta64, err := readVarint(reader)
 	if err != nil {
+		return 0, 0, err
+	}
+	if reader.Len() < remaining {
+		return 0, 0, fmt.Errorf("record timestamp exceeds record bounds")
+	}
+	if _, err := reader.Seek(int64(reader.Len()-remaining), io.SeekCurrent); err != nil {
 		return 0, 0, err
 	}
 	return timestampDelta, int32(offsetDelta64), nil

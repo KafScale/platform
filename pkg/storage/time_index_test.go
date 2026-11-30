@@ -16,6 +16,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -24,6 +25,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func TestTimeIndexPersistenceAndCompatibility(t *testing.T) {
@@ -90,6 +93,13 @@ func TestTimeIndexPersistenceAndCompatibility(t *testing.T) {
 			if _, err := log.RestoreFromS3(ctx); err != nil {
 				t.Fatal(err)
 			}
+			wantEntries := 1
+			if mode == "valid" {
+				wantEntries = 3
+			}
+			if len(log.timeIndexes[0]) != wantEntries {
+				t.Fatalf("restored entries=%d, want %d", len(log.timeIndexes[0]), wantEntries)
+			}
 			if offset, ts, err := log.OffsetForTimestamp(ctx, 2500); err != nil || offset != 0 || ts != 3000 {
 				t.Fatalf("lookup skipped record: %d %d %v", offset, ts, err)
 			}
@@ -144,8 +154,8 @@ func TestTimeIndexSkipsS3SegmentsAndBatches(t *testing.T) {
 				if _, err := log.RestoreFromS3(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if s3.indexReads != 0 {
-					t.Fatalf("restore unexpectedly downloaded sidecars: %d", s3.indexReads)
+				if s3.indexReads != 3 {
+					t.Fatalf("restore sidecar reads: %d", s3.indexReads)
 				}
 			}
 			s3.reset()
@@ -344,7 +354,7 @@ func TestTimestampLookupSkipsMultipleSegments(t *testing.T) {
 				if _, err := log.RestoreFromS3(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if s3.indexReads != 0 {
+				if s3.indexReads != 32 {
 					t.Fatalf("sidecar GETs: %d", s3.indexReads)
 				}
 			}
@@ -372,6 +382,108 @@ func TestTimestampLookupSkipsMultipleSegments(t *testing.T) {
 			defer s3.mu.Unlock()
 			if len(s3.reads) != 0 {
 				t.Fatalf("future lookup read %d segments", len(s3.reads))
+			}
+		})
+	}
+}
+
+func TestStoredTimeIndexValidatesWindows(t *testing.T) {
+	batches := []RecordBatch{buildRecoveryBatch(10, 300, []int64{0}), buildRecoveryBatch(11, 100, []int64{0}), buildRecoveryBatch(12, 400, []int64{0})}
+	artifact, err := buildSegment(SegmentWriterConfig{}, batches, time.Now(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"valid", "maximum", "offset", "position", "extra", "first"} {
+		t.Run(mode, func(t *testing.T) {
+			stored := append([]TimeIndexEntry(nil), artifact.TimeIndex...)
+			switch mode {
+			case "maximum":
+				stored[1].MaxTimestamp++
+			case "offset":
+				stored[1].Offset++
+			case "position":
+				stored[1].Position++
+			case "extra":
+				stored = append(stored, TimeIndexEntry{MaxTimestamp: 400, Offset: 13, Position: int32(len(artifact.SegmentBytes))})
+			case "first":
+				stored[0].Position++
+			}
+			_, got, _, err := rebuildSegmentStateWithStoredTimeIndex(artifact.SegmentBytes, 10, 12, 1, 128, stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "valid" {
+				if len(got) != 3 || &got[0] != &stored[0] {
+					t.Fatal("valid persisted index was rebuilt")
+				}
+			} else if len(got) != 1 || got[0].MaxTimestamp != 400 || got[0].Offset != 10 {
+				t.Fatalf("invalid index did not fall back: %+v", got)
+			}
+		})
+	}
+}
+
+func TestLegacyTimeIndexRebuildIgnoresBatchMaximum(t *testing.T) {
+	ctx := context.Background()
+	batch := buildRecoveryBatch(10, 100, []int64{0, 200})
+	artifact, err := BuildSegment(SegmentWriterConfig{}, []RecordBatch{batch}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := artifact.SegmentBytes
+	binary.BigEndian.PutUint16(data[6:8], 0)
+	body := data[segmentHeaderLen : len(data)-segmentFooterLen]
+	binary.BigEndian.PutUint64(body[35:43], 0)
+	binary.BigEndian.PutUint32(body[17:21], crc32Checksum(body[21:]))
+	binary.BigEndian.PutUint32(data[len(data)-segmentFooterLen:], crc32Checksum(body))
+	s3 := &timestampProbeS3{MemoryS3Client: NewMemoryS3Client()}
+	log := NewPartitionLog("default", "legacy", 0, 10, s3, nil, PartitionLogConfig{}, nil, nil, nil)
+	if err := s3.UploadSegment(ctx, log.segmentKey(10), data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.RestoreFromS3(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s3.indexReads != 0 {
+		t.Fatal("legacy restore downloaded an unusable sidecar")
+	}
+	if offset, timestamp, err := log.OffsetForTimestamp(ctx, 200); err != nil || offset != 11 || timestamp != 300 {
+		t.Fatalf("legacy lookup: %d %d %v", offset, timestamp, err)
+	}
+}
+
+func BenchmarkTimestampIndexRestore(b *testing.B) {
+	compressor, err := kgo.DefaultCompressor(kgo.GzipCompression())
+	if err != nil {
+		b.Fatal(err)
+	}
+	var batches []RecordBatch
+	for i := 0; i < 128; i++ {
+		batch := buildRecoveryBatch(int64(i*100), int64(i*1000), make([]int64, 100))
+		compressed, codec := compressor.Compress(new(bytes.Buffer), batch.Bytes[recordBatchHeaderLen:])
+		batch.Bytes = append(batch.Bytes[:recordBatchHeaderLen:recordBatchHeaderLen], compressed...)
+		binary.BigEndian.PutUint16(batch.Bytes[21:23], uint16(codec))
+		binary.BigEndian.PutUint32(batch.Bytes[8:12], uint32(len(batch.Bytes)-batchFrameHeaderLen))
+		binary.BigEndian.PutUint32(batch.Bytes[17:21], crc32Checksum(batch.Bytes[21:]))
+		batches = append(batches, batch)
+	}
+	artifact, err := buildSegment(SegmentWriterConfig{}, batches, time.Now(), 16)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, legacy := range []bool{true, false} {
+		b.Run(fmt.Sprintf("legacy=%t", legacy), func(b *testing.B) {
+			data := append([]byte(nil), artifact.SegmentBytes...)
+			if legacy {
+				binary.BigEndian.PutUint16(data[6:8], 0)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, entries, _, err := rebuildSegmentStateWithStoredTimeIndex(data, 0, artifact.LastOffset, 128, 16, artifact.TimeIndex)
+				if err != nil || len(entries) != 8 {
+					b.Fatalf("restore: %d %v", len(entries), err)
+				}
 			}
 		})
 	}

@@ -427,12 +427,30 @@ func TestListOffsetsMatchesFetchVisibilityWithAcksZero(t *testing.T) {
 	}
 }
 
-func TestProduceRejectsClientLogAppendTime(t *testing.T) {
+func TestProduceNormalizesClientLogAppendTime(t *testing.T) {
 	batch := timestampBatchBytes(1000, 0)
 	binary.BigEndian.PutUint16(batch[21:23], 0x08)
 	binary.BigEndian.PutUint64(batch[35:43], 0)
 	binary.BigEndian.PutUint32(batch[17:21], crc32.Checksum(batch[21:], crc32.MakeTable(crc32.Castagnoli)))
-	if _, code := validateProduceRecordSet(batch); code != protocol.INVALID_TIMESTAMP {
-		t.Fatalf("client LogAppendTime accepted: %d", code)
+	batches, code := validateProduceRecordSet(batch)
+	if code != protocol.NONE {
+		t.Fatalf("client LogAppendTime rejected: %d", code)
+	}
+	log := storage.NewPartitionLog("default", "times", 0, 0, storage.NewMemoryS3Client(), nil, storage.PartitionLogConfig{Buffer: storage.WriteBufferConfig{MaxBytes: 1 << 20}}, nil, nil, nil)
+	for _, flush := range []bool{false, true} {
+		if flush {
+			if err := log.Flush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := log.AppendBatches(context.Background(), batches, false); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := log.Read(context.Background(), 0, 1<<20)
+		if err != nil || binary.BigEndian.Uint16(stored[21:23])&8 != 0 || binary.BigEndian.Uint64(stored[35:43]) != 1000 || binary.BigEndian.Uint32(stored[17:21]) != crc32.Checksum(stored[21:], produceCRC32CTable) {
+			t.Fatalf("timestamps not normalized after flush=%t: %x %v", flush, stored, err)
+		}
+		if offset, timestamp, err := log.OffsetForTimestamp(context.Background(), 1000); err != nil || offset != 0 || timestamp != 1000 {
+			t.Fatalf("normalized lookup: %d %d %v", offset, timestamp, err)
+		}
 	}
 }

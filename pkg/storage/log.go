@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/cache"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
@@ -299,9 +300,6 @@ func (l *PartitionLog) restoreSegment(ctx context.Context, obj S3Object) (*resto
 	if err != nil {
 		return nil, err
 	}
-	// Sidecars are untrusted hints: bounds and ordering cannot prove that an
-	// offset/position pair identifies the batch containing that offset.
-	// Derive every read index from validated immutable segment bytes.
 	entries, timeEntries, producers, err := l.restoreSegmentState(ctx, obj, base, lastOffset)
 	if err != nil {
 		return nil, err
@@ -363,6 +361,7 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 			return duplicate, true, nil
 		}
 	}
+	decompressor := kgo.DefaultDecompressor()
 	for _, batch := range batches {
 		if len(batch.Bytes) < recordBatchHeaderMinSize || batch.LastOffsetDelta < 0 {
 			return nil, false, fmt.Errorf("invalid record batch")
@@ -370,7 +369,8 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 		batch.Bytes = append([]byte(nil), batch.Bytes...)
 		PatchRecordBatchBaseOffset(&batch, nextOffset)
 		nextOffset += int64(batch.LastOffsetDelta) + 1
-		staged.Append(batch)
+		verified := normalizeBatchTimestamps(batch, decompressor)
+		staged.appendWithVerifiedTimestamps(batch, verified)
 	}
 	result := &AppendResult{BaseOffset: baseOffset, LastOffset: nextOffset - 1}
 	if !forceFlush && !staged.ShouldFlush(time.Now()) {
@@ -379,11 +379,12 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 		l.mu.Unlock()
 		return result, false, nil
 	}
+	verifiedTimestamps := !staged.unverifiedTimestamps
 	stagedBatches := staged.Drain()
 	if len(stagedBatches) == 0 {
 		return result, false, nil
 	}
-	artifact, err := buildSegment(l.cfg.Segment, stagedBatches, time.Now(), l.cfg.TimeIndexIntervalBatches)
+	artifact, err := buildSegmentWithVerifiedTimestamps(l.cfg.Segment, stagedBatches, time.Now(), l.cfg.TimeIndexIntervalBatches, verifiedTimestamps)
 	if err != nil {
 		return nil, false, fmt.Errorf("build segment: %w", err)
 	}

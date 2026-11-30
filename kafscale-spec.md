@@ -91,7 +91,7 @@ Each segment is a self-contained file with messages and metadata:
 ├────────────────────────────────────────────────────────────────┤
 │ Magic Number        │ 4 bytes  │ 0x4B414653 ("KAFS")           │
 │ Version             │ 2 bytes  │ Format version (1)            │
-│ Flags               │ 2 bytes  │ Compression, etc.             │
+│ Flags               │ 2 bytes  │ Bit 0: verified timestamps     │
 │ Base Offset         │ 8 bytes  │ First offset in segment       │
 │ Message Count       │ 4 bytes  │ Number of messages            │
 │ Created Timestamp   │ 8 bytes  │ Unix millis                   │
@@ -197,11 +197,17 @@ interval is 128 batches, configurable with `KAFSCALE_TIME_INDEX_INTERVAL_BATCHES
 This costs 20 bytes per window plus 20 bytes per index object. Live buffered
 records are scanned only up to the Fetch-visible watermark.
 
-Restore derives both indexes during its existing validation of segment bytes,
-without another sidecar GET. Missing, legacy, corrupt, or mismatched sidecars do
-not affect recovery and are never rewritten. The S3 trailer remains available
-for offline readers; the broker caches the rebuilt sparse index. No additional
-S3 objects or retention, copying, or point-in-time recovery lifecycles are added.
+The append path normalizes timestamp metadata to CreateTime once from records
+and preserves the corrected batch maxima and CRC32C in the write buffer. Flush
+stores those batches without another decode. Segment flag bit 0 marks these
+headers as verified. Restore downloads the time-index sidecar for flagged
+segments and validates each window's offset, position and cumulative maximum
+against the immutable segment while validating its checksum and offsets. Valid
+stored entries populate the broker cache directly. Missing, corrupt, or
+mismatched sidecars fall back to a header-only rebuild without decompression;
+unflagged legacy segments derive maxima from records. Recovery never rewrites
+sidecars. No additional S3 objects or retention, copying, or point-in-time
+recovery lifecycles are added.
 
 ---
 

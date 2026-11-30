@@ -150,7 +150,7 @@ func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
 		}
 		connections.Add(1)
 		defer func() { _ = conn.Close() }()
-		for call := 0; call < 2; call++ {
+		for call := 0; call < 4; call++ {
 			frame, err := protocol.ReadFrame(conn)
 			if err != nil {
 				backendDone <- err
@@ -217,39 +217,42 @@ func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
 	req.Resources = append(req.Resources, kmsg.DescribeConfigsRequestResource{ResourceType: kmsg.ConfigResourceTypeBroker, ResourceName: ""})
 	pool := newConnPool(time.Second)
 	defer pool.Close()
-	wire, err := p.handleDescribeConfigsRouting(ctx, &protocol.RequestHeader{APIVersion: 4, CorrelationID: 9}, kmsg.NewRequestFormatter().AppendRequest(nil, req, 9)[4:], pool)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, ok := protocol.SkipResponseHeader(req.Key(), 4, wire)
-	if !ok {
-		t.Fatal("invalid response header")
-	}
-	response := kmsg.NewPtrDescribeConfigsResponse()
-	response.SetVersion(4)
-	if err := response.ReadFrom(body); err != nil {
-		t.Fatal(err)
-	}
-	if len(response.Resources) != len(req.Resources) || response.ThrottleMillis != 17 {
-		t.Fatal(response)
-	}
-	for i, result := range response.Resources {
-		if result.ResourceName != req.Resources[i].ResourceName || result.ResourceType != req.Resources[i].ResourceType {
-			t.Fatalf("response order changed: %+v", result)
+	for call := 0; call < 2; call++ {
+		wire, err := p.handleDescribeConfigsRouting(ctx, &protocol.RequestHeader{APIVersion: 4, CorrelationID: 9}, kmsg.NewRequestFormatter().AppendRequest(nil, req, 9)[4:], pool)
+		if err != nil {
+			t.Fatal(err)
 		}
-		expected := int16(0)
-		if result.ResourceName == "topic-50" {
-			expected = protocol.TOPIC_AUTHORIZATION_FAILED
+		body, ok := protocol.SkipResponseHeader(req.Key(), 4, wire)
+		if !ok {
+			t.Fatal("invalid response header")
 		}
-		if result.ErrorCode != expected {
-			t.Fatal(result)
+		response := kmsg.NewPtrDescribeConfigsResponse()
+		response.SetVersion(4)
+		if err := response.ReadFrom(body); err != nil {
+			t.Fatal(err)
 		}
-		if result.ResourceType == kmsg.ConfigResourceTypeBroker && result.ResourceName == "0" {
-			if len(result.Configs) != 1 || result.Configs[0].Value == nil || *result.Configs[0].Value != "public.example:19092" {
-				t.Fatalf("backend listener leaked: %+v", result)
+		if len(response.Resources) != len(req.Resources) || response.ThrottleMillis != 17 {
+			t.Fatal(response)
+		}
+		for i, result := range response.Resources {
+			if result.ResourceName != req.Resources[i].ResourceName || result.ResourceType != req.Resources[i].ResourceType {
+				t.Fatalf("response order changed: %+v", result)
+			}
+			expected := int16(0)
+			if result.ResourceName == "topic-50" {
+				expected = protocol.TOPIC_AUTHORIZATION_FAILED
+			}
+			if result.ErrorCode != expected {
+				t.Fatal(result)
+			}
+			if result.ResourceType == kmsg.ConfigResourceTypeBroker && result.ResourceName == "0" {
+				if len(result.Configs) != 1 || result.Configs[0].Value == nil || *result.Configs[0].Value != "public.example:19092" {
+					t.Fatalf("backend listener leaked: %+v", result)
+				}
 			}
 		}
 	}
+
 	select {
 	case err := <-backendDone:
 		if err != nil {
@@ -258,7 +261,7 @@ func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("backend did not complete")
 	}
-	if connections.Load() != 1 || topicCalls.Load() != 1 || brokerCalls.Load() != 1 {
+	if connections.Load() != 1 || topicCalls.Load() != 2 || brokerCalls.Load() != 2 {
 		t.Fatalf("connections=%d topicCalls=%d brokerCalls=%d", connections.Load(), topicCalls.Load(), brokerCalls.Load())
 	}
 }

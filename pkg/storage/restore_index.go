@@ -42,7 +42,25 @@ func (l *PartitionLog) restoreSegmentState(ctx context.Context, obj S3Object, ba
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return rebuildSegmentStateWithTimeInterval(data, base, last, l.cfg.Segment.IndexIntervalMessages, l.cfg.TimeIndexIntervalBatches)
+	var stored []TimeIndexEntry
+	if len(data) >= segmentHeaderLen+segmentFooterLen && binary.BigEndian.Uint16(data[6:8])&segmentFlagVerifiedTimestamps != 0 {
+		if err := l.acquireS3(ctx); err != nil {
+			return nil, nil, nil, err
+		}
+		started = time.Now()
+		indexBytes, indexErr := l.s3.DownloadIndex(ctx, l.indexKey(base))
+		l.releaseS3()
+		if l.onS3Op != nil {
+			l.onS3Op("download_time_index", time.Since(started), indexErr)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+		if indexErr == nil {
+			stored, _ = parseTimeIndex(indexBytes, binary.BigEndian.Uint32(data[len(data)-segmentFooterLen:]))
+		}
+	}
+	return rebuildSegmentStateWithStoredTimeIndex(data, base, last, l.cfg.Segment.IndexIntervalMessages, l.cfg.TimeIndexIntervalBatches, stored)
 }
 
 // rebuildSegmentIndex validates the complete winning segment before using its
@@ -58,6 +76,10 @@ func rebuildSegmentState(data []byte, base, last int64, interval int32) ([]*Inde
 }
 
 func rebuildSegmentStateWithTimeInterval(data []byte, base, last int64, interval, timeInterval int32) ([]*IndexEntry, []TimeIndexEntry, producerStates, error) {
+	return rebuildSegmentStateWithStoredTimeIndex(data, base, last, interval, timeInterval, nil)
+}
+
+func rebuildSegmentStateWithStoredTimeIndex(data []byte, base, last int64, interval, timeInterval int32, stored []TimeIndexEntry) ([]*IndexEntry, []TimeIndexEntry, producerStates, error) {
 	if len(data) < segmentHeaderLen+segmentFooterLen || base < 0 || last < base || last == math.MaxInt64 {
 		return nil, nil, nil, fmt.Errorf("invalid segment bounds")
 	}
@@ -79,6 +101,13 @@ func rebuildSegmentStateWithTimeInterval(data []byte, base, last int64, interval
 	if crc32.Checksum(body, crcTable) != binary.BigEndian.Uint32(footer[:4]) {
 		return nil, nil, nil, fmt.Errorf("segment checksum mismatch")
 	}
+	verified := binary.BigEndian.Uint16(data[6:8])&segmentFlagVerifiedTimestamps != 0
+	useStored := verified && len(stored) > 0 && stored[0].Offset == base && stored[0].Position == segmentHeaderLen
+	storedWindow := 0
+	maximum := int64(math.MinInt64)
+	fallback := func() ([]*IndexEntry, []TimeIndexEntry, producerStates, error) {
+		return rebuildSegmentStateWithStoredTimeIndex(data, base, last, interval, timeInterval, nil)
+	}
 	index := NewIndexBuilder(interval)
 	timeIndex := newTimeIndexBuilder(timeInterval)
 	producers := make(producerStates)
@@ -91,9 +120,15 @@ func rebuildSegmentStateWithTimeInterval(data []byte, base, last int64, interval
 		if frameLen > uint64(len(body)-position) {
 			return nil, nil, nil, fmt.Errorf("record batch exceeds segment bounds")
 		}
-		batch, err := NewRecordBatchFromBytes(body[position : position+int(frameLen)])
-		if err != nil {
-			return nil, nil, nil, err
+		if frameLen < recordBatchHeaderMinSize {
+			return nil, nil, nil, fmt.Errorf("record batch too small")
+		}
+		batchBytes := body[position : position+int(frameLen)]
+		batch := RecordBatch{
+			BaseOffset:      int64(binary.BigEndian.Uint64(batchBytes[:8])),
+			LastOffsetDelta: int32(binary.BigEndian.Uint32(batchBytes[23:27])),
+			MessageCount:    int32(binary.BigEndian.Uint32(batchBytes[57:61])),
+			Bytes:           batchBytes,
 		}
 		if batch.BaseOffset != next || batch.LastOffsetDelta < 0 || int64(batch.LastOffsetDelta) > last-next {
 			return nil, nil, nil, fmt.Errorf("record batch offsets do not match segment bounds")
@@ -103,12 +138,34 @@ func rebuildSegmentStateWithTimeInterval(data []byte, base, last int64, interval
 		}
 		producers.recoverBatch(batch)
 		index.MaybeAdd(batch.BaseOffset, int32(segmentHeaderLen+position), batch.MessageCount)
-		timeIndex.add(batch, int32(segmentHeaderLen+position))
+		if useStored {
+			if storedWindow+1 < len(stored) && batch.BaseOffset >= stored[storedWindow+1].Offset {
+				if stored[storedWindow].MaxTimestamp != maximum {
+					return fallback()
+				}
+				storedWindow++
+				entry := stored[storedWindow]
+				if entry.Offset != batch.BaseOffset || entry.Position != int32(segmentHeaderLen+position) {
+					return fallback()
+				}
+			}
+			maximum = max(maximum, int64(binary.BigEndian.Uint64(batch.Bytes[35:43])))
+		} else if verified {
+			timeIndex.addTimestamp(batch, int32(segmentHeaderLen+position), int64(binary.BigEndian.Uint64(batch.Bytes[35:43])))
+		} else {
+			timeIndex.add(batch, int32(segmentHeaderLen+position))
+		}
 		next += int64(batch.LastOffsetDelta) + 1
 		position += int(frameLen)
 	}
 	if next != last+1 {
 		return nil, nil, nil, fmt.Errorf("segment does not contain its advertised last offset")
+	}
+	if useStored {
+		if storedWindow != len(stored)-1 || stored[storedWindow].MaxTimestamp != maximum {
+			return fallback()
+		}
+		return index.Entries(), stored, producers, nil
 	}
 	return index.Entries(), timeIndex.entries, producers, nil
 }

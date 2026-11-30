@@ -105,12 +105,16 @@ timestamp selectors return `INVALID_REQUEST`.
 
 A sparse time index is persisted in each S3 `.index` object. Its cumulative
 maxima are computed from record timestamps, including compressed records.
-Producer-supplied LogAppendTime batches are rejected with `INVALID_TIMESTAMP`.
+Producer-supplied timestamp-type flags and maxima are normalized to CreateTime
+using the timestamps encoded in the records.
 `KAFSCALE_TIME_INDEX_INTERVAL_BATCHES` controls density (default 128; nonpositive
 values use that default). A lookup skips older segments, finds a candidate
 window, and scans that window with one range GET. Buffered records are scanned
-locally. Restore rebuilds indexes during its existing validated segment read;
-it does not download sidecars or rewrite immutable objects. Legacy offset-index
+locally. New segments persist verified batch timestamp maxima. Restore loads
+and validates the stored time index against those headers without decompressing
+records; missing or invalid indexes are rebuilt from the verified headers.
+Legacy segments rebuild timestamp maxima from records. Recovery never rewrites
+immutable objects. Legacy offset-index
 readers ignore the optional time-index trailer. See the
 [storage format](../kafscale-spec.md#index-file-format).
 
@@ -216,6 +220,6 @@ keeping old logs can reuse producer IDs.
 Kafscale rejects SASL handshake/auth requests as unsupported
 API keys and closes the connection (no SASL-specific error payload is returned).
 
-Fetch v4 is advertised for librdkafka MsgVer2 negotiation. Produce accepts magic-2 record batches; legacy magic-0/1 MessageSets return `UNSUPPORTED_VERSION` (35), and truncated record batches return `CORRUPT_MESSAGE` (2).
+Fetch v4 is advertised for librdkafka MsgVer2 negotiation. Produce accepts magic-2 record batches; legacy magic-0/1 MessageSets return `UNSUPPORTED_VERSION` (35), and truncated record batches return `CORRUPT_MESSAGE` (2). Batch timestamp metadata is normalized to CreateTime from record timestamps, including producer batches carrying the LogAppendTime flag. Broker-side LogAppendTime policy is not currently configurable.
 
 Classic consumer-group APIs also advertise their older supported versions for librdkafka feature detection: FindCoordinator v0-v3, JoinGroup/SyncGroup/Heartbeat/LeaveGroup v0-v4, OffsetCommit v1-v3, and OffsetFetch v1-v5.

@@ -276,3 +276,25 @@ func encodeRecoveryVarint(value int64) []byte {
 func crc32Checksum(data []byte) uint32 {
 	return crc32.Checksum(data, crcTable)
 }
+
+func TestScanRecordKeepsRecordBounds(t *testing.T) {
+	for _, data := range [][]byte{{0, 0, 0, 0}, {2, 0, 0, 0}, {4, 0, 0, 0}} {
+		if _, _, err := scanRecord(bytes.NewReader(data)); err == nil {
+			t.Fatalf("short record accepted: %x", data)
+		}
+	}
+}
+
+func TestScanRecordDoesNotCopyValues(t *testing.T) {
+	data := append(encodeRecoveryVarint(1<<20), make([]byte, 1<<20)...)
+	allocations := testing.AllocsPerRun(100, func() {
+		reader := bytes.NewReader(data)
+		delta, offset, err := scanRecord(reader)
+		if err != nil || delta != 0 || offset != 0 || reader.Len() != 0 {
+			t.Fatalf("record scan: %d %d %v remaining=%d", delta, offset, err, reader.Len())
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("timestamp scan allocated %f times", allocations)
+	}
+}

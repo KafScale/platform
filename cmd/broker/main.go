@@ -1351,9 +1351,6 @@ func validateProduceRecordSet(records []byte) ([]storage.RecordBatch, int16) {
 		if crc32.Checksum(records[21:int(length)], produceCRC32CTable) != binary.BigEndian.Uint32(records[17:21]) {
 			return nil, protocol.CORRUPT_MESSAGE
 		}
-		if binary.BigEndian.Uint16(records[21:23])&0x08 != 0 {
-			return nil, protocol.INVALID_TIMESTAMP
-		}
 		if binary.BigEndian.Uint16(records[21:23])&0x30 != 0 {
 			// Transactional batches and control/commit markers are unsupported.
 			return nil, protocol.UNSUPPORTED_VERSION

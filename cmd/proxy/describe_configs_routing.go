@@ -76,7 +76,7 @@ func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protoc
 		var conn net.Conn
 		var target string
 		if group.addr == "" {
-			conn, target, err = p.connectBackend(ctx)
+			conn, target, err = p.connectDescribeConfigsBackend(ctx, pool)
 		} else {
 			target = group.addr
 			conn, err = pool.Borrow(ctx, target)
@@ -126,7 +126,27 @@ func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protoc
 			}
 			resp.Resources[i] = result
 		}
-
 	}
 	return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
+}
+
+func (p *proxy) connectDescribeConfigsBackend(ctx context.Context, pool *connPool) (net.Conn, string, error) {
+	if !p.listenerRoutable(ctx) {
+		return nil, "", errStaleRoutes
+	}
+	if len(pool.conns) > 0 {
+		backends, err := p.currentBackends(ctx)
+		if err != nil || len(backends) == 0 {
+			if p.cacheFresh() {
+				backends = p.cachedBackendsSnapshot()
+			}
+		}
+		for _, addr := range backends {
+			if _, ok := pool.conns[addr]; ok {
+				conn, err := pool.Borrow(ctx, addr)
+				return conn, addr, err
+			}
+		}
+	}
+	return p.connectBackend(ctx)
 }

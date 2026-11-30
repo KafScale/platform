@@ -18,9 +18,10 @@ package storage
 import (
 	"encoding/binary"
 	"fmt"
-	"github.com/twmb/franz-go/pkg/kgo"
 	"hash/crc32"
 	"sort"
+
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const timeIndexMagic = "TIDX"
@@ -60,6 +61,10 @@ func (b *timeIndexBuilder) add(batch RecordBatch, position int32) {
 		b.entries = nil
 		return
 	}
+	b.addTimestamp(batch, position, timestamp)
+}
+
+func (b *timeIndexBuilder) addTimestamp(batch RecordBatch, position int32, timestamp int64) {
 	if len(b.entries) > 0 {
 		timestamp = max(timestamp, b.entries[len(b.entries)-1].MaxTimestamp)
 	}

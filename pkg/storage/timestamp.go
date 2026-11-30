@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -151,4 +152,19 @@ func batchRecordMaxTimestamp(batch RecordBatch, decompressor kgo.Decompressor) (
 		maximum = max(maximum, timestamp)
 	}
 	return maximum, nil
+}
+
+func normalizeBatchTimestamps(batch RecordBatch, decompressor kgo.Decompressor) bool {
+	attributes := binary.BigEndian.Uint16(batch.Bytes[21:23])
+	binary.BigEndian.PutUint16(batch.Bytes[21:23], attributes&^8)
+	maximum, err := batchRecordMaxTimestamp(batch, decompressor)
+	if err != nil {
+		binary.BigEndian.PutUint16(batch.Bytes[21:23], attributes)
+		return false
+	}
+	if attributes&8 != 0 || int64(binary.BigEndian.Uint64(batch.Bytes[35:43])) != maximum {
+		binary.BigEndian.PutUint64(batch.Bytes[35:43], uint64(maximum))
+		binary.BigEndian.PutUint32(batch.Bytes[17:21], crc32.Checksum(batch.Bytes[21:], crcTable))
+	}
+	return true
 }
