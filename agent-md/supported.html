@@ -35,7 +35,7 @@ KafScale uses S3-compatible object storage as its source of truth. While designe
 |----------|--------------|-------|
 | AWS S3 | ✅ Native | Full support, including IRSA |
 | DigitalOcean Spaces | ✅ Native | Drop-in replacement |
-| Cloudflare R2 | ✅ Native | Zero egress fees |
+| Cloudflare R2 | ✅ Native | Zero egress fees. Tested with v2.1.0, see [How to run KafScale on Cloudflare R2](/howto/cloudflare-r2/) |
 | Backblaze B2 | ❌ Not supported | No conditional writes (`If-None-Match: *`), see below |
 | Wasabi | ✅ Native | Flat pricing model |
 | Linode Object Storage | ✅ Native | S3-compatible |
@@ -62,8 +62,9 @@ The backend must reject a create-only write to an existing key with `412
 Precondition Failed`.
 
 - AWS S3 and MinIO support it and are tested.
-- Cloudflare R2 documents atomic `If-None-Match: *` on `PutObject`. Ceph RGW is
-  reported to support it. Neither was tested here.
+- Cloudflare R2 supports it and was tested with v2.1.0: the second create-only
+  write gets `412 Precondition Failed`. Ceph RGW is reported to support it but
+  was not tested here.
 - Backblaze B2 does not support conditional writes. The Google Cloud Storage XML
   API supports `If-None-Match` only on reads.
 - For other providers, check their documentation before upgrading. A backend
@@ -188,13 +189,15 @@ kubectl -n kafscale create secret generic kafscale-s3 \
 
 ## Cloudflare R2
 
-S3-compatible with zero egress fees. Ideal for high-read workloads.
+S3-compatible with zero egress fees. Ideal for high-read workloads. The step by
+step guide, with etcd snapshots, free tier limits and test results, is
+[How to run KafScale on Cloudflare R2](/howto/cloudflare-r2/).
 
 ### KafScaleCluster
 
 ```yaml
-apiVersion: kafscale.io/v1alpha1
-kind: KafScaleCluster
+apiVersion: kafscale.io/v1
+kind: KafscaleCluster
 metadata:
   name: production
   namespace: kafscale
@@ -215,12 +218,15 @@ spec:
 Generate R2 API tokens in Cloudflare dashboard under R2 → Manage R2 API Tokens.
 
 ```bash
-kubectl -n kafscale create secret generic kafscale-s3 \
-  --from-literal=AWS_ACCESS_KEY_ID=... \
-  --from-literal=AWS_SECRET_ACCESS_KEY=...
+umask 077
+printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' '<access key id>' '<secret access key>' > r2.env
+kubectl -n kafscale create secret generic kafscale-s3 --from-env-file=r2.env
+rm r2.env
 ```
 
-**Note:** Replace `<ACCOUNT_ID>` with your Cloudflare account ID.
+**Note:** Replace `<ACCOUNT_ID>` with your Cloudflare account ID. Operator-managed
+etcd writes snapshots to a separate bucket by default. To keep them in the R2
+bucket, see [Keep etcd snapshots in the same bucket](/howto/cloudflare-r2/#4-keep-etcd-snapshots-in-the-same-bucket).
 
 ---
 
@@ -455,6 +461,6 @@ aws s3 ls s3://kafscale-test/ --endpoint-url https://your-endpoint.com
 | AWS S3 | - | ✅ Production |
 | MinIO | 2024-01-xx | ✅ Production |
 | DigitalOcean Spaces | - | ✅ Tested |
-| Cloudflare R2 | - | ✅ Tested |
+| Cloudflare R2 | v2.1.0 (2026-11) | ✅ Tested, [guide](/howto/cloudflare-r2/) |
 
 *Other backends listed should work but may not be continuously tested. Community reports welcome.*

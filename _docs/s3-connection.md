@@ -70,6 +70,8 @@ For an S3-compatible service, add `spec.s3.endpoint`, for example
 endpoint is configured. Keep `bucket`, `region` and `credentialsSecretRef` set.
 Follow the [Helm guide](/quickstart/) to install the chart and create the cluster.
 
+For Cloudflare R2, follow [How to run KafScale on Cloudflare R2](/howto/cloudflare-r2/).
+
 ## Release Compose with your bucket
 
 Download `docker-compose.yaml` and `SHA256SUMS` from a release that has assets

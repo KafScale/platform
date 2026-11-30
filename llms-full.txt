@@ -94,6 +94,12 @@ KafScale speaks the Kafka protocol, so standard tools work through the KafScale 
 
 Guides: https://kafscale.io/kafka-tools/
 
+## Does KafScale run on Cloudflare R2?
+
+Yes. R2 is S3-compatible, so KafScale uses it with its normal S3 client: set spec.s3.endpoint to https://<ACCOUNT_ID>.r2.cloudflarestorage.com, spec.s3.region to auto, and put AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the credentials Secret. Path-style addressing is turned on automatically. Tested with v2.1.0: the startup check for If-None-Match: * passed (R2 returns 412 Precondition Failed), produce and consume with checksums matching, broker restarts with restore from R2, consumer group resume, etcd snapshot and restore, and topic prune all worked, with the AWS SDK default checksums. R2's free tier per month, from Cloudflare's pricing page, is 10 GB-month of Standard storage, 1 million Class A and 10 million Class B operations, and egress is free. Each flush writes a segment and an index object (2 Class A operations per partition), so batch on the producer to stay in the free tier. Operator-managed etcd snapshots go to a separate bucket by default; set KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET and KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX on the operator to keep them in the R2 bucket, and leave KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET off because R2 has no bucket versioning.
+
+Guide: https://kafscale.io/howto/cloudflare-r2/
+
 ## Commercial support
 
 Commercial support and an enterprise version of KafScale are available from Scalytics as Lascaris: https://www.scalytics.io/lascaris
@@ -114,6 +120,7 @@ Commercial support and an enterprise version of KafScale are available from Scal
 - Release notes: https://kafscale.io/releases/ (latest: v2.1.0, https://kafscale.io/releases/v2.1.0/)
 - Local quick start: https://kafscale.io/local-quickstart/
 - Install the CLI: https://kafscale.io/cli-install/
+- Run KafScale on Cloudflare R2 (how-to): https://kafscale.io/howto/cloudflare-r2/
 - Kafka tools (Kafka CLI, kcat, Kpow): https://kafscale.io/kafka-tools/
 - Kafka CLI with KafScale: https://kafscale.io/kafka-tools/kafka-cli/
 - kcat with KafScale: https://kafscale.io/kafka-tools/kcat/
