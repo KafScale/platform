@@ -18,9 +18,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"log/slog"
 	"strings"
 	"sync/atomic"
@@ -29,6 +31,7 @@ import (
 
 	"github.com/KafScale/platform/v2/pkg/metadata"
 	"github.com/KafScale/platform/v2/pkg/protocol"
+	"github.com/KafScale/platform/v2/pkg/storage"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -120,7 +123,7 @@ func TestListOffsetsFailureMappingAndLogging(t *testing.T) {
 	for _, version := range []int16{0, 4} {
 		for _, timestamp := range []int64{-2, -1, 1234} {
 			for _, failAt := range []int{1, 2} {
-				if failAt == 2 && timestamp != -2 {
+				if failAt == 2 && timestamp == -1 {
 					continue
 				}
 				for _, tc := range []struct {
@@ -132,6 +135,8 @@ func TestListOffsetsFailureMappingAndLogging(t *testing.T) {
 					{"deadline", fmt.Errorf("wrapped: %w", context.DeadlineExceeded), protocol.REQUEST_TIMED_OUT},
 					{"cancelled", fmt.Errorf("wrapped: %w", context.Canceled), protocol.REQUEST_TIMED_OUT},
 					{"parse", errors.New("invalid stored next_offset"), protocol.UNKNOWN_SERVER_ERROR},
+					{"owner", metadata.ErrNotOwner, protocol.NOT_LEADER_OR_FOLLOWER},
+					{"storage", storage.ErrObjectStorage, protocol.KAFKA_STORAGE_ERROR},
 				} {
 					t.Run(fmt.Sprintf("v%d_timestamp_%d_call_%d_%s", version, timestamp, failAt, tc.name), func(t *testing.T) {
 						memory := metadata.NewInMemoryStore(defaultMetadata())
@@ -259,5 +264,193 @@ func TestListOffsetsMixedPartitions(t *testing.T) {
 	}
 	if store.creates.Load() != 0 {
 		t.Fatal("mixed ListOffsets created a topic")
+	}
+}
+
+func TestListOffsetsTimestampResponse(t *testing.T) {
+	for version := int16(0); version <= 4; version++ {
+		for _, flush := range []bool{false, true} {
+			t.Run(fmt.Sprintf("v%d/flush%t", version, flush), func(t *testing.T) {
+				store := metadata.NewInMemoryStore(defaultMetadata())
+				h := newTestHandler(store)
+				h.flushOnAck = flush
+				log, err := h.getPartitionLog(context.Background(), "orders", 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var records []byte
+				for i, delta := range []int64{0, 100, 200} {
+					record := kmsg.Record{TimestampDelta64: delta, OffsetDelta: int32(i), Value: []byte("value")}
+					record.Length = int32(len(record.AppendTo(nil)) - 1)
+					records = record.AppendTo(records)
+				}
+				batch := kmsg.RecordBatch{Magic: 2, LastOffsetDelta: 2, FirstTimestamp: 1000, MaxTimestamp: 1200, NumRecords: 3, Records: records}
+				data := batch.AppendTo(nil)
+				binary.BigEndian.PutUint32(data[8:12], uint32(len(data)-12))
+				parsed, err := storage.NewRecordBatchFromBytes(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := log.AppendBatch(context.Background(), parsed); err != nil {
+					t.Fatal(err)
+				}
+				if flush {
+					if err := log.Flush(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, tc := range []struct{ target, offset, timestamp int64 }{{0, 0, 1000}, {1000, 0, 1000}, {1050, 1, 1100}, {1200, 2, 1200}, {1201, -1, -1}} {
+					part := requestListOffset(t, h, version, "orders", 0, tc.target)
+					if part.ErrorCode != protocol.NONE {
+						t.Fatalf("target %d: %+v", tc.target, part)
+					}
+					if version == 0 {
+						if tc.offset == -1 {
+							if len(part.OldStyleOffsets) != 0 {
+								t.Fatalf("no match: %+v", part)
+							}
+						} else if len(part.OldStyleOffsets) != 1 || part.OldStyleOffsets[0] != tc.offset {
+							t.Fatalf("v0: %+v", part)
+						}
+					} else if part.Offset != tc.offset || part.Timestamp != tc.timestamp {
+						t.Fatalf("target %d: %+v", tc.target, part)
+					}
+				}
+				invalid := requestListOffset(t, h, version, "orders", 0, -3)
+				if invalid.ErrorCode != protocol.INVALID_REQUEST {
+					t.Fatalf("invalid timestamp: %+v", invalid)
+				}
+			})
+		}
+	}
+}
+
+func timestampBatchBytes(first int64, deltas ...int64) []byte {
+	var records []byte
+	maximum := first
+	for i, delta := range deltas {
+		record := kmsg.Record{TimestampDelta64: delta, OffsetDelta: int32(i), Value: []byte("value")}
+		record.Length = int32(len(record.AppendTo(nil)) - 1)
+		records = record.AppendTo(records)
+		maximum = max(maximum, first+delta)
+	}
+	batch := kmsg.RecordBatch{Magic: 2, ProducerID: -1, ProducerEpoch: -1, FirstSequence: -1, LastOffsetDelta: int32(len(deltas) - 1), FirstTimestamp: first, MaxTimestamp: maximum, NumRecords: int32(len(deltas)), Records: records}
+	data := batch.AppendTo(nil)
+	binary.BigEndian.PutUint32(data[8:12], uint32(len(data)-12))
+	binary.BigEndian.PutUint32(data[17:21], crc32.Checksum(data[21:], crc32.MakeTable(crc32.Castagnoli)))
+	return data
+}
+
+func TestListOffsetsMatchesFetchVisibilityWithAcksZero(t *testing.T) {
+	for _, syncFlush := range []bool{false, true} {
+		for _, isolation := range []int8{0, 1} {
+			t.Run(fmt.Sprintf("sync%t/isolation%d", syncFlush, isolation), func(t *testing.T) {
+				ctx := context.Background()
+				store := metadata.NewInMemoryStore(defaultMetadata())
+				h := newTestHandler(store)
+				t.Cleanup(h.coordinator.Stop)
+				h.flushOnAck = syncFlush
+				h.logConfig.Buffer.MaxBytes = 1 << 20
+				h.logConfig.Buffer.FlushInterval = time.Hour
+				produce := func(acks int16, timestamp int64) {
+					t.Helper()
+					req := &kmsg.ProduceRequest{Version: 9, Acks: acks, TimeoutMillis: 1000, Topics: []kmsg.ProduceRequestTopic{{Topic: "orders", Partitions: []kmsg.ProduceRequestTopicPartition{{Records: timestampBatchBytes(timestamp, 0)}}}}}
+					wire, err := h.handleProduce(ctx, &protocol.RequestHeader{APIVersion: 9}, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if acks == 0 {
+						if wire != nil {
+							t.Fatal("acks=0 returned a response")
+						}
+					} else if p := decodeKmsgResponse(t, 9, wire, kmsg.NewPtrProduceResponse).Topics[0].Partitions[0]; p.ErrorCode != 0 {
+						t.Fatal(p)
+					}
+				}
+				produce(-1, 1000)
+				log, err := h.getPartitionLog(ctx, "orders", 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := log.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				produce(0, 2000)
+				if log.BufferedHighWatermark() != 2 {
+					t.Fatal("acks=0 did not leave a buffered record")
+				}
+				visible := int64(1)
+				if !syncFlush && isolation == 0 {
+					visible = 2
+				}
+				fetch := kmsg.NewPtrFetchRequest()
+				fetch.IsolationLevel, fetch.MaxBytes = isolation, 1<<20
+				fetch.Topics = []kmsg.FetchRequestTopic{{Topic: "orders", Partitions: []kmsg.FetchRequestTopicPartition{{PartitionMaxBytes: 1 << 20}}}}
+				fetched, _, err := h.fetchResponseOnce(ctx, &protocol.RequestHeader{APIVersion: 4}, fetch)
+				if err != nil || fetched.Topics[0].Partitions[0].HighWatermark != visible {
+					t.Fatalf("fetch visibility: %+v %v", fetched, err)
+				}
+				lookup := func(target int64) kmsg.ListOffsetsResponseTopicPartition {
+					t.Helper()
+					req := kmsg.NewPtrListOffsetsRequest()
+					req.IsolationLevel = isolation
+					req.Topics = []kmsg.ListOffsetsRequestTopic{{Topic: "orders", Partitions: []kmsg.ListOffsetsRequestTopicPartition{{Timestamp: target}}}}
+					wire, err := h.handleListOffsets(ctx, &protocol.RequestHeader{APIVersion: 4}, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					part := decodeKmsgResponse(t, 4, wire, kmsg.NewPtrListOffsetsResponse).Topics[0].Partitions[0]
+					if part.ErrorCode != 0 {
+						t.Fatal(part)
+					}
+					return part
+				}
+				if p := lookup(-1); p.Offset != visible {
+					t.Fatalf("latest: %+v, visible %d", p, visible)
+				}
+				part := lookup(1500)
+				if visible == 1 {
+					if part.Offset != -1 || part.Timestamp != -1 {
+						t.Fatalf("exposed acks=0 buffer: %+v", part)
+					}
+				} else if part.Offset != 1 || part.Timestamp != 2000 {
+					t.Fatalf("hidden visible tail: %+v", part)
+				}
+				if err := log.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if p := lookup(1500); p.Offset != 1 || p.Timestamp != 2000 {
+					t.Fatalf("not visible after flush: %+v", p)
+				}
+			})
+		}
+	}
+}
+
+func TestProduceNormalizesClientLogAppendTime(t *testing.T) {
+	batch := timestampBatchBytes(1000, 0)
+	binary.BigEndian.PutUint16(batch[21:23], 0x08)
+	binary.BigEndian.PutUint64(batch[35:43], 0)
+	binary.BigEndian.PutUint32(batch[17:21], crc32.Checksum(batch[21:], crc32.MakeTable(crc32.Castagnoli)))
+	batches, code := validateProduceRecordSet(batch)
+	if code != protocol.NONE {
+		t.Fatalf("client LogAppendTime rejected: %d", code)
+	}
+	log := storage.NewPartitionLog("default", "times", 0, 0, storage.NewMemoryS3Client(), nil, storage.PartitionLogConfig{Buffer: storage.WriteBufferConfig{MaxBytes: 1 << 20}}, nil, nil, nil)
+	for _, flush := range []bool{false, true} {
+		if flush {
+			if err := log.Flush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := log.AppendBatches(context.Background(), batches, false); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := log.Read(context.Background(), 0, 1<<20)
+		if err != nil || binary.BigEndian.Uint16(stored[21:23])&8 != 0 || binary.BigEndian.Uint64(stored[35:43]) != 1000 || binary.BigEndian.Uint32(stored[17:21]) != crc32.Checksum(stored[21:], produceCRC32CTable) {
+			t.Fatalf("timestamps not normalized after flush=%t: %x %v", flush, stored, err)
+		}
+		if offset, timestamp, err := log.OffsetForTimestamp(context.Background(), 1000); err != nil || offset != 0 || timestamp != 1000 {
+			t.Fatalf("normalized lookup: %d %d %v", offset, timestamp, err)
+		}
 	}
 }

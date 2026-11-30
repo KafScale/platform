@@ -49,7 +49,7 @@ func buildRestorePlan(segmentBytes, indexBytes []byte, restoreTo time.Time, crea
 	if len(batches) == 0 {
 		return &segmentRestorePlan{keep: false}, nil
 	}
-	artifact, err := BuildSegment(SegmentWriterConfig{IndexIntervalMessages: indexInterval}, batches, createdAt)
+	artifact, err := buildSegment(SegmentWriterConfig{IndexIntervalMessages: indexInterval}, batches, createdAt, recoveryTimeIndexInterval(segmentBytes, indexBytes), false)
 	if err != nil {
 		return nil, err
 	}
@@ -60,6 +60,35 @@ func buildRestorePlan(segmentBytes, indexBytes []byte, restoreTo time.Time, crea
 		lastOffset:   artifact.LastOffset,
 		keep:         true,
 	}, nil
+}
+
+func recoveryTimeIndexInterval(segment, index []byte) int32 {
+	if len(segment) < segmentHeaderLen+segmentFooterLen {
+		return defaultTimeIndexIntervalBatches
+	}
+	entries, err := parseTimeIndex(index, binary.BigEndian.Uint32(segment[len(segment)-segmentFooterLen:]))
+	if err != nil || len(entries) == 0 || entries[0].Position != segmentHeaderLen {
+		return defaultTimeIndexIntervalBatches
+	}
+	end := len(segment) - segmentFooterLen
+	if len(entries) > 1 {
+		end = int(entries[1].Position)
+	}
+	if end <= segmentHeaderLen || end > len(segment)-segmentFooterLen {
+		return defaultTimeIndexIntervalBatches
+	}
+	var batches int32
+	for position := segmentHeaderLen; position < end; batches++ {
+		if end-position < recordBatchHeaderMinSize {
+			return defaultTimeIndexIntervalBatches
+		}
+		size := uint64(binary.BigEndian.Uint32(segment[position+8:position+12])) + batchFrameHeaderLen
+		if size < recordBatchHeaderMinSize || size > uint64(end-position) {
+			return defaultTimeIndexIntervalBatches
+		}
+		position += int(size)
+	}
+	return batches
 }
 
 func collectRecoverableBatches(segmentBytes []byte, cutoffMs int64) ([]RecordBatch, error) {
@@ -167,20 +196,22 @@ func scanRecord(reader *bytes.Reader) (timestampDelta int64, offsetDelta int32, 
 	if recordLen > int64(reader.Len()) {
 		return 0, 0, fmt.Errorf("record length %d exceeds remaining batch bytes %d", recordLen, reader.Len())
 	}
-	recordData := make([]byte, int(recordLen))
-	if _, err := io.ReadFull(reader, recordData); err != nil {
+	remaining := reader.Len() - int(recordLen)
+	if _, err := reader.ReadByte(); err != nil {
 		return 0, 0, err
 	}
-	buf := bytes.NewReader(recordData)
-	if _, err := buf.ReadByte(); err != nil {
-		return 0, 0, err
-	}
-	timestampDelta, err = readVarint(buf)
+	timestampDelta, err = readVarint(reader)
 	if err != nil {
 		return 0, 0, err
 	}
-	offsetDelta64, err := readVarint(buf)
+	offsetDelta64, err := readVarint(reader)
 	if err != nil {
+		return 0, 0, err
+	}
+	if reader.Len() < remaining {
+		return 0, 0, fmt.Errorf("record timestamp exceeds record bounds")
+	}
+	if _, err := reader.Seek(int64(reader.Len()-remaining), io.SeekCurrent); err != nil {
 		return 0, 0, err
 	}
 	return timestampDelta, int32(offsetDelta64), nil

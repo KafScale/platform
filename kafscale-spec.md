@@ -91,11 +91,11 @@ Each segment is a self-contained file with messages and metadata:
 ├────────────────────────────────────────────────────────────────┤
 │ Magic Number        │ 4 bytes  │ 0x4B414653 ("KAFS")           │
 │ Version             │ 2 bytes  │ Format version (1)            │
-│ Flags               │ 2 bytes  │ Compression, etc.             │
+│ Flags               │ 2 bytes  │ Bit 0: verified timestamps     │
 │ Base Offset         │ 8 bytes  │ First offset in segment       │
 │ Message Count       │ 4 bytes  │ Number of messages            │
 │ Created Timestamp   │ 8 bytes  │ Unix millis                   │
-│ Reserved            │ 4 bytes  │ Future use                    │
+│ Header CRC32C        │ 4 bytes  │ Set when flag bit 0 is set     │
 ├────────────────────────────────────────────────────────────────┤
 │ Message Batch 1                                                │
 ├────────────────────────────────────────────────────────────────┤
@@ -176,6 +176,44 @@ Sparse index for offset-to-position lookups:
 └────────────────────────────────────────────────────────────────┘
 ```
 
+New `.index` objects append an optional time-index trailer after the v1 sparse
+entries. The v1 prefix and segment format remain unchanged, so old readers can
+ignore the trailer. All integers use big-endian encoding:
+
+| Field | Bytes | Meaning |
+|---|---:|---|
+| Magic | 4 | `TIDX` |
+| Version / reserved | 2 / 2 | `2` / `0` |
+| Entry count | 4 | One entry per batch window (128 batches by default) |
+| Segment checksum | 4 | CRC32C from the segment footer |
+| Entries | 20 each | Cumulative window max timestamp (8), window base offset (8), segment byte position (4) |
+| Trailer checksum | 4 | CRC32C of the trailer excluding this field |
+
+Cumulative maxima are computed from records and remain monotonic for out-of-order
+timestamps. Each entry covers a batch window, starting at its stored offset and
+position and ending before the next entry. A broker skips older segments, searches
+the first candidate window, and scans its records with one range read. The default
+interval is 128 batches, configurable with `KAFSCALE_TIME_INDEX_INTERVAL_BATCHES`.
+This costs 20 bytes per window plus 20 bytes per index object. Live buffered
+records are scanned only up to the Fetch-visible watermark.
+
+The append path normalizes timestamp metadata to CreateTime once from records
+and preserves the corrected batch maxima and CRC32C in the write buffer. Flush
+stores those batches without another decode. Segment flag bit 0 marks these
+headers as verified, with CRC32C of the first 28 header bytes in bytes 28–31.
+Unflagged legacy headers retain the reserved zero field. This protects the flag
+and metadata used to select the header-only rebuild path.
+
+Restore rebuilds both indexes in its existing validated segment pass and never
+downloads sidecars. Flagged segments use verified batch maxima without record
+decompression; legacy segments derive maxima from records. Each segment body
+checksum is computed once. Existing S3 index objects retain their written
+density when the interval changes; newly written objects use the new interval,
+and restored in-memory indexes use the current setting. Exact point-in-time
+recovery preserves the source index's observed window density when rewriting a
+segment. Recovery never rewrites source sidecars. No additional S3 objects or
+retention, copying, or point-in-time recovery lifecycles are added.
+
 ---
 
 ## Kafka Protocol Implementation
@@ -192,7 +230,7 @@ decoding the unsupported body and keep the connection open for a client retry.
 |---------|------|---------|--------|-------|
 | 0 | Produce | 0-9 | ✅ Full | Core produce path |
 | 1 | Fetch | 11-13 | ✅ Full | Core consume path |
-| 2 | ListOffsets | 0-4 | ✅ Full | Required for consumers |
+| 2 | ListOffsets | 0-4 | ✅ Full | Earliest, latest, and record timestamp lookup; see [protocol semantics](docs/protocol.md) |
 | 3 | Metadata | 0-12 | ✅ Full | Topic/broker discovery |
 | 8 | OffsetCommit | 3 | ✅ Full | Consumer group tracking (v3 only) |
 | 9 | OffsetFetch | 5 | ✅ Full | Consumer group tracking (v5 only) |
@@ -208,7 +246,7 @@ decoding the unsupported body and keep the connection open for a client retry.
 | 19 | CreateTopics | 0-2 | ✅ Full | Topic management |
 | 20 | DeleteTopics | 0-2 | ✅ Full | Topic management |
 | 22 | InitProducerId | 0-4 | ✅ Nontransactional | Idempotent producers; transactions unsupported |
-| 32 | DescribeConfigs | 4 | ✅ Full | Read topic/broker config |
+| 32 | DescribeConfigs | 4 | ✅ Full | Read topic/broker config with broker-ID validation and proxy routing; see [protocol semantics](docs/protocol.md) |
 | 33 | AlterConfigs | 1 | ✅ Full | Runtime config changes (whitelist) |
 | 37 | CreatePartitions | 0-3 | ✅ Full | Scale partitions without topic recreation |
 | 42 | DeleteGroups | 0-2 | ✅ Full | Consumer group cleanup |

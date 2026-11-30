@@ -319,7 +319,10 @@ func (s *unreadableIndexS3) DownloadIndex(context.Context, string) ([]byte, erro
 func TestRestoreDoesNotRequireSidecarAccess(t *testing.T) {
 	ctx := context.Background()
 	s3 := &unreadableIndexS3{MemoryS3Client: NewMemoryS3Client()}
-	artifact := indexRepairFixture(t)
+	artifact, err := BuildSegment(SegmentWriterConfig{IndexIntervalMessages: 1}, []RecordBatch{buildRecoveryBatch(5, 100, []int64{0, 100}), buildRecoveryBatch(7, 300, []int64{0})}, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s3.UploadSegment(ctx, segmentObjectKey("default", "orders", 0, 5), artifact.SegmentBytes); err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +331,7 @@ func TestRestoreDoesNotRequireSidecarAccess(t *testing.T) {
 		t.Fatalf("last=%d err=%v", last, err)
 	}
 	if s3.indexReads != 0 {
-		t.Fatal("restore still reads an untrusted sidecar")
+		t.Fatalf("sidecar read attempts=%d, want 0", s3.indexReads)
 	}
 	data, err := log.Read(ctx, 6, 0)
 	if err != nil || len(data) < 8 || binary.BigEndian.Uint64(data[:8]) != 5 {

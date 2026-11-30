@@ -30,12 +30,13 @@ type WriteBufferConfig struct {
 
 // WriteBuffer accumulates record batches prior to segment serialization.
 type WriteBuffer struct {
-	cfg          WriteBufferConfig
-	mu           sync.Mutex
-	batches      []RecordBatch
-	sizeBytes    int
-	messageCount int
-	lastFlush    time.Time
+	cfg                  WriteBufferConfig
+	mu                   sync.Mutex
+	batches              []RecordBatch
+	sizeBytes            int
+	messageCount         int
+	lastFlush            time.Time
+	unverifiedTimestamps bool
 }
 
 // NewWriteBuffer creates an empty buffer.
@@ -48,8 +49,13 @@ func NewWriteBuffer(cfg WriteBufferConfig) *WriteBuffer {
 
 // Append adds a batch to the buffer.
 func (b *WriteBuffer) Append(batch RecordBatch) {
+	b.appendWithVerifiedTimestamps(batch, false)
+}
+
+func (b *WriteBuffer) appendWithVerifiedTimestamps(batch RecordBatch, verified bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.unverifiedTimestamps = b.unverifiedTimestamps || !verified
 	b.batches = append(b.batches, batch)
 	b.sizeBytes += len(batch.Bytes)
 	b.messageCount += int(batch.MessageCount)
@@ -62,6 +68,7 @@ func (b *WriteBuffer) clone() *WriteBuffer {
 	return &WriteBuffer{
 		cfg: b.cfg, batches: append([]RecordBatch(nil), b.batches...),
 		sizeBytes: b.sizeBytes, messageCount: b.messageCount, lastFlush: b.lastFlush,
+		unverifiedTimestamps: b.unverifiedTimestamps,
 	}
 }
 
@@ -96,6 +103,7 @@ func (b *WriteBuffer) Drain() []RecordBatch {
 	b.batches = b.batches[:0]
 	b.sizeBytes = 0
 	b.messageCount = 0
+	b.unverifiedTimestamps = false
 	b.lastFlush = time.Now()
 	return drained
 }

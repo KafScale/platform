@@ -741,8 +741,8 @@ func TestHandleListOffsets(t *testing.T) {
 				}
 				return
 			}
-			if part.Offset != tc.expected || part.Timestamp != tc.timestamp {
-				t.Fatalf("expected offset %d timestamp %d got offset %d timestamp %d", tc.expected, tc.timestamp, part.Offset, part.Timestamp)
+			if part.Offset != tc.expected || part.Timestamp != -1 {
+				t.Fatalf("expected offset %d timestamp %d got offset %d timestamp %d", tc.expected, -1, part.Offset, part.Timestamp)
 			}
 			if tc.version >= 4 && part.LeaderEpoch != tc.leaderEpoch {
 				t.Fatalf("expected leader epoch %d got %d", tc.leaderEpoch, part.LeaderEpoch)

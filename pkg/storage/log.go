@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/cache"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
@@ -46,6 +47,7 @@ type PartitionLogConfig struct {
 // PartitionLogOptions adds lease fencing without changing the published config.
 type PartitionLogOptions struct {
 	PartitionLogConfig
+	TimeIndexIntervalBatches int32
 	// CheckOwnership fences handles retained across a lease handoff.
 	CheckOwnership func() error
 	// CommitOffsets publishes durable offsets while readers wait. It must not call this log.
@@ -66,6 +68,7 @@ type PartitionLog struct {
 	onS3Op       func(string, time.Duration, error)
 	segments     []segmentRange
 	indexEntries map[int64][]*IndexEntry
+	timeIndexes  map[int64][]TimeIndexEntry
 	prefetchMu   sync.Mutex
 	appendMu     sync.Mutex
 	producers    producerStates
@@ -119,6 +122,7 @@ func NewPartitionLogWithOptions(namespace string, topic string, partition int32,
 		onS3Op:       onS3Op,
 		segments:     make([]segmentRange, 0),
 		indexEntries: make(map[int64][]*IndexEntry),
+		timeIndexes:  make(map[int64][]TimeIndexEntry),
 		s3sem:        sem,
 	}
 	return pl
@@ -159,9 +163,10 @@ const (
 )
 
 type restoredSegment struct {
-	producers producerStates
-	segment   segmentRange
-	entries   []*IndexEntry
+	producers   producerStates
+	segment     segmentRange
+	entries     []*IndexEntry
+	timeEntries []TimeIndexEntry
 }
 
 // RestoreFromS3 rebuilds segment ranges from objects already stored in S3.
@@ -234,10 +239,12 @@ waiting:
 	}
 	segments := make([]segmentRange, 0, total)
 	indexByBase := make(map[int64][]*IndexEntry, total)
+	timeByBase := make(map[int64][]TimeIndexEntry, total)
 	for _, result := range results {
 		if result != nil {
 			segments = append(segments, result.segment)
 			indexByBase[result.segment.baseOffset] = result.entries
+			timeByBase[result.segment.baseOffset] = result.timeEntries
 		}
 	}
 	sort.Slice(segments, func(i, j int) bool {
@@ -264,6 +271,7 @@ waiting:
 		l.mu.Lock()
 		l.segments = segments
 		l.indexEntries = indexByBase
+		l.timeIndexes = timeByBase
 		if last >= l.nextOffset {
 			l.nextOffset = last + 1
 		}
@@ -292,14 +300,11 @@ func (l *PartitionLog) restoreSegment(ctx context.Context, obj S3Object) (*resto
 	if err != nil {
 		return nil, err
 	}
-	// Sidecars are untrusted hints: bounds and ordering cannot prove that an
-	// offset/position pair identifies the batch containing that offset.
-	// Derive every read index from validated immutable segment bytes.
-	entries, producers, err := l.restoreSegmentState(ctx, obj, base, lastOffset)
+	entries, timeEntries, producers, err := l.restoreSegmentState(ctx, obj, base, lastOffset)
 	if err != nil {
 		return nil, err
 	}
-	return &restoredSegment{segment: segmentRange{baseOffset: base, lastOffset: lastOffset, size: obj.Size}, entries: entries, producers: producers}, nil
+	return &restoredSegment{segment: segmentRange{baseOffset: base, lastOffset: lastOffset, size: obj.Size}, entries: entries, timeEntries: timeEntries, producers: producers}, nil
 }
 
 // AppendBatch appends one batch through the atomic record-set path.
@@ -356,6 +361,7 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 			return duplicate, true, nil
 		}
 	}
+	decompressor := kgo.DefaultDecompressor()
 	for _, batch := range batches {
 		if len(batch.Bytes) < recordBatchHeaderMinSize || batch.LastOffsetDelta < 0 {
 			return nil, false, fmt.Errorf("invalid record batch")
@@ -363,7 +369,8 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 		batch.Bytes = append([]byte(nil), batch.Bytes...)
 		PatchRecordBatchBaseOffset(&batch, nextOffset)
 		nextOffset += int64(batch.LastOffsetDelta) + 1
-		staged.Append(batch)
+		verified := normalizeBatchTimestamps(batch, decompressor)
+		staged.appendWithVerifiedTimestamps(batch, verified)
 	}
 	result := &AppendResult{BaseOffset: baseOffset, LastOffset: nextOffset - 1}
 	if !forceFlush && !staged.ShouldFlush(time.Now()) {
@@ -372,11 +379,12 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 		l.mu.Unlock()
 		return result, false, nil
 	}
+	verifiedTimestamps := !staged.unverifiedTimestamps
 	stagedBatches := staged.Drain()
 	if len(stagedBatches) == 0 {
 		return result, false, nil
 	}
-	artifact, err := BuildSegment(l.cfg.Segment, stagedBatches, time.Now())
+	artifact, err := buildSegment(l.cfg.Segment, stagedBatches, time.Now(), l.cfg.TimeIndexIntervalBatches, verifiedTimestamps)
 	if err != nil {
 		return nil, false, fmt.Errorf("build segment: %w", err)
 	}
@@ -415,6 +423,7 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 	}
 	l.segments = append(l.segments, segmentRange{baseOffset: artifact.BaseOffset, lastOffset: artifact.LastOffset, size: int64(len(artifact.SegmentBytes))})
 	l.indexEntries[artifact.BaseOffset] = artifact.RelativeIndex
+	l.timeIndexes[artifact.BaseOffset] = artifact.TimeIndex
 	lastSegIdx := len(l.segments) - 1
 	l.mu.Unlock()
 	if l.cache != nil && l.cfg.CacheEnabled {
@@ -541,32 +550,28 @@ type AppendResult struct {
 // When the requested offset falls in a gap (e.g. after an orphaned segment was
 // skipped during restore), Read snaps forward to the next available segment.
 func (l *PartitionLog) Read(ctx context.Context, offset int64, maxBytes int32) ([]byte, error) {
+	return l.readWithTimeIndex(ctx, offset, maxBytes, false)
+}
+
+func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxBytes int32, useTimeIndex bool) ([]byte, error) {
 	if err := l.CheckOwnership(); err != nil {
 		return nil, err
 	}
 	l.mu.Lock()
 	var seg segmentRange
 	found := false
-	segIdx := -1
 	var entries []*IndexEntry
-	for i, s := range l.segments {
-		if offset >= s.baseOffset && offset <= s.lastOffset {
-			seg = s
-			found = true
-			segIdx = i
-			entries = l.indexEntries[s.baseOffset]
-			break
-		}
-		// Offset falls in a gap before this segment — snap forward.
-		if s.baseOffset > offset {
-			seg = s
-			found = true
-			segIdx = i
-			offset = s.baseOffset
-			entries = l.indexEntries[s.baseOffset]
-			break
+	segIdx := sort.Search(len(l.segments), func(i int) bool { return l.segments[i].lastOffset >= offset })
+	if segIdx < len(l.segments) {
+		seg = l.segments[segIdx]
+		found = true
+		offset = max(offset, seg.baseOffset)
+		entries = l.indexEntries[seg.baseOffset]
+		if useTimeIndex && len(l.timeIndexes[seg.baseOffset]) > 0 {
+			entries = timeIndexReadEntries(l.timeIndexes[seg.baseOffset], offset)
 		}
 	}
+
 	if !found {
 		// Staged flushes leave accepted data in the live buffer until commit.
 		body := l.buffer.RecordsFrom(offset, maxBytes)
@@ -577,6 +582,10 @@ func (l *PartitionLog) Read(ctx context.Context, offset int64, maxBytes int32) (
 		return nil, ErrOffsetOutOfRange
 	}
 	l.mu.Unlock()
+	rangeMaxBytes := maxBytes
+	if useTimeIndex {
+		rangeMaxBytes = 1
+	}
 
 	var data []byte
 	ok := false
@@ -588,7 +597,7 @@ func (l *PartitionLog) Read(ctx context.Context, offset int64, maxBytes int32) (
 		if err := l.acquireS3(ctx); err != nil {
 			return nil, err
 		}
-		if rangeRead, rng := l.segmentRangeForOffset(seg, entries, offset, maxBytes); rangeRead {
+		if rangeRead, rng := l.segmentRangeForOffset(seg, entries, offset, rangeMaxBytes); rangeRead {
 			start := time.Now()
 			bytes, err := l.s3.DownloadSegment(ctx, l.segmentKey(seg.baseOffset), rng)
 			l.releaseS3()
@@ -619,7 +628,7 @@ func (l *PartitionLog) Read(ctx context.Context, offset int64, maxBytes int32) (
 	l.startPrefetch(ctx, segIdx+1)
 
 	if ok {
-		body, err := l.sliceCachedSegment(seg, entries, offset, maxBytes, data)
+		body, err := l.sliceCachedSegmentWithRange(seg, entries, offset, maxBytes, rangeMaxBytes, data)
 		if err != nil {
 			return nil, err
 		}
@@ -628,7 +637,7 @@ func (l *PartitionLog) Read(ctx context.Context, offset int64, maxBytes int32) (
 	if rangeReadUsed {
 		return limitRecordBatchesFromOffset(data, offset, maxBytes), nil
 	}
-	body, err := l.sliceCachedSegment(seg, entries, offset, maxBytes, data)
+	body, err := l.sliceCachedSegmentWithRange(seg, entries, offset, maxBytes, rangeMaxBytes, data)
 	if err != nil {
 		return nil, err
 	}
@@ -674,11 +683,11 @@ func (l *PartitionLog) startPrefetch(ctx context.Context, nextIndex int) {
 	}
 }
 
-func (l *PartitionLog) sliceCachedSegment(seg segmentRange, entries []*IndexEntry, offset int64, maxBytes int32, data []byte) ([]byte, error) {
+func (l *PartitionLog) sliceCachedSegmentWithRange(seg segmentRange, entries []*IndexEntry, offset int64, maxBytes, rangeMaxBytes int32, data []byte) ([]byte, error) {
 	if len(entries) == 0 {
 		return append([]byte(nil), limitRecordBatchesFromOffset(segmentBody(data), offset, maxBytes)...), nil
 	}
-	start, end := l.computeSegmentRange(seg, entries, offset, maxBytes)
+	start, end := l.computeSegmentRange(seg, entries, offset, rangeMaxBytes)
 	if start < 0 || end < start {
 		return nil, ErrOffsetOutOfRange
 	}

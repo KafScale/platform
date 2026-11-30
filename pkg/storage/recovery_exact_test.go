@@ -78,6 +78,11 @@ func TestRecoverTopicToTimestampTruncatesFinalSegmentByRecordTimestamp(t *testin
 	if len(entries) != 1 || entries[0].Offset != 0 {
 		t.Fatalf("unexpected restored index entries: %+v", entries)
 	}
+	timeEntries, err := parseTimeIndex(indexBytes, binary.BigEndian.Uint32(segmentBytes[len(segmentBytes)-segmentFooterLen:]))
+	if err != nil || len(timeEntries) != 1 || timeEntries[0].MaxTimestamp != firstTimestamp+1000 {
+		t.Fatalf("truncated segment time index: %+v %v", timeEntries, err)
+	}
+
 }
 
 func TestRecoverTopicToTimestampSkipsFinalSegmentWhenItsFirstRecordIsAfterCutoff(t *testing.T) {
@@ -270,4 +275,47 @@ func encodeRecoveryVarint(value int64) []byte {
 
 func crc32Checksum(data []byte) uint32 {
 	return crc32.Checksum(data, crcTable)
+}
+
+func TestScanRecordKeepsRecordBounds(t *testing.T) {
+	for _, data := range [][]byte{{0, 0, 0, 0}, {2, 0, 0, 0}, {4, 0, 0, 0}} {
+		if _, _, err := scanRecord(bytes.NewReader(data)); err == nil {
+			t.Fatalf("short record accepted: %x", data)
+		}
+	}
+}
+
+func TestScanRecordDoesNotCopyValues(t *testing.T) {
+	data := append(encodeRecoveryVarint(1<<20), make([]byte, 1<<20)...)
+	allocations := testing.AllocsPerRun(100, func() {
+		reader := bytes.NewReader(data)
+		delta, offset, err := scanRecord(reader)
+		if err != nil || delta != 0 || offset != 0 || reader.Len() != 0 {
+			t.Fatalf("record scan: %d %d %v remaining=%d", delta, offset, err, reader.Len())
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("timestamp scan allocated %f times", allocations)
+	}
+}
+
+func TestExactRecoveryPreservesTimeIndexDensity(t *testing.T) {
+	for _, interval := range []int32{1, 2, 128} {
+		var batches []RecordBatch
+		for i := 0; i < 5; i++ {
+			batches = append(batches, buildRecoveryBatch(int64(i), int64(1000+i*100), []int64{0}))
+		}
+		artifact, err := buildSegment(SegmentWriterConfig{}, batches, time.Unix(1, 0), interval, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := buildRestorePlan(artifact.SegmentBytes, artifact.IndexBytes, time.UnixMilli(1350), time.Unix(1, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := parseTimeIndex(plan.indexBytes, binary.BigEndian.Uint32(plan.segmentBytes[len(plan.segmentBytes)-segmentFooterLen:]))
+		if err != nil || len(entries) != (4+int(interval)-1)/int(interval) || plan.lastOffset != 3 {
+			t.Fatalf("interval=%d entries=%+v last=%d err=%v", interval, entries, plan.lastOffset, err)
+		}
+	}
 }

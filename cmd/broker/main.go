@@ -74,6 +74,7 @@ type handler struct {
 	logMu                sync.RWMutex
 	logInit              singleflight.Group
 	logConfig            storage.PartitionLogConfig
+	timeIndexBatches     int32
 	coordinator          *broker.GroupCoordinator
 	leaseManager         *metadata.PartitionLeaseManager
 	groupLeaseManager    *metadata.GroupLeaseManager
@@ -1644,6 +1645,25 @@ func (h *handler) handleDescribeConfigs(ctx context.Context, header *protocol.Re
 				resources = append(resources, r)
 				continue
 			}
+			if resource.ResourceName == "" {
+				r := kmsg.NewDescribeConfigsResponseResource()
+				r.ResourceType = resource.ResourceType
+				r.ResourceName = resource.ResourceName
+				resources = append(resources, r)
+				continue
+			}
+
+			id, err := strconv.ParseInt(resource.ResourceName, 10, 32)
+			if err != nil || int32(id) != h.brokerInfo.NodeID {
+				r := kmsg.NewDescribeConfigsResponseResource()
+				r.ResourceType = resource.ResourceType
+				r.ResourceName = resource.ResourceName
+				r.ErrorCode = protocol.INVALID_REQUEST
+				message := fmt.Sprintf("Unexpected broker id %q; expected %d", resource.ResourceName, h.brokerInfo.NodeID)
+				r.ErrorMessage = &message
+				resources = append(resources, r)
+				continue
+			}
 			configs := h.brokerConfigEntries(resource.ConfigNames)
 			r := kmsg.NewDescribeConfigsResponseResource()
 			r.ErrorCode = protocol.NONE
@@ -1859,7 +1879,7 @@ func (h *handler) brokerConfigEntries(requested []string) []kmsg.DescribeConfigs
 	allow := configNameSet(requested)
 	entries := make([]kmsg.DescribeConfigsResponseResourceConfig, 0, 8)
 	entries = appendConfigEntry(entries, allow, configBrokerID, fmt.Sprintf("%d", h.brokerInfo.NodeID), true, kmsg.ConfigTypeInt, true)
-	entries = appendConfigEntry(entries, allow, configAdvertised, fmt.Sprintf("%s:%d", h.brokerInfo.Host, h.brokerInfo.Port), true, kmsg.ConfigTypeString, true)
+	entries = appendConfigEntry(entries, allow, configAdvertised, "PLAINTEXT://"+net.JoinHostPort(h.brokerInfo.Host, strconv.Itoa(int(h.brokerInfo.Port))), true, kmsg.ConfigTypeString, true)
 	entries = appendConfigEntry(entries, allow, configS3Bucket, os.Getenv("KAFSCALE_S3_BUCKET"), true, kmsg.ConfigTypeString, true)
 	entries = appendConfigEntry(entries, allow, configS3Region, os.Getenv("KAFSCALE_S3_REGION"), true, kmsg.ConfigTypeString, true)
 	entries = appendConfigEntry(entries, allow, configS3Endpoint, os.Getenv("KAFSCALE_S3_ENDPOINT"), true, kmsg.ConfigTypeString, true)
@@ -1944,6 +1964,7 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 			}
 			p := kmsg.NewListOffsetsResponseTopicPartition()
 			p.Partition = part.Partition
+			timestamp := int64(-1)
 			offset, err := func() (int64, error) {
 				nextOffset, err := h.store.NextOffset(ctx, topic.Topic, part.Partition)
 				if err != nil {
@@ -1956,8 +1977,27 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 						return 0, err
 					}
 					return plog.EarliestOffset(), nil
-				default:
+				case -1:
+					if !h.flushOnAck && req.IsolationLevel == 0 {
+						plog, err := h.loadPartitionLog(ctx, topic.Topic, part.Partition, false)
+						if err != nil {
+							return 0, err
+						}
+						return h.visibleHighWatermark(plog, nextOffset, req.IsolationLevel), nil
+					}
 					return nextOffset, nil
+				default:
+					if part.Timestamp < 0 {
+						p.ErrorCode = protocol.INVALID_REQUEST
+						return -1, nil
+					}
+					plog, err := h.loadPartitionLog(ctx, topic.Topic, part.Partition, false)
+					if err != nil {
+						return 0, err
+					}
+					var offset int64
+					offset, timestamp, err = plog.OffsetForTimestampBefore(ctx, part.Timestamp, h.visibleHighWatermark(plog, nextOffset, req.IsolationLevel))
+					return offset, err
 				}
 			}()
 			if err != nil {
@@ -1975,9 +2015,9 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 				}
 				h.logger.Warn("list offsets failed", "topic", topic.Topic, "partition", part.Partition, "timestamp", part.Timestamp, "error_code", p.ErrorCode, "error", err)
 			} else {
-				p.Timestamp = part.Timestamp
+				p.Timestamp = timestamp
 				p.Offset = offset
-				if header.APIVersion == 0 {
+				if header.APIVersion == 0 && p.ErrorCode == protocol.NONE && offset >= 0 {
 					max := part.MaxNumOffsets
 					if max <= 0 {
 						max = 1
@@ -2143,21 +2183,8 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			if offsetErr != nil {
 				durableOffset = -1
 			}
-			// In flush-disabled / acks=0 mode (KAFSCALE_PRODUCE_SYNC_FLUSH=false)
-			// no flush fires for the buffered tail, so the metadata store's
-			// high-watermark (nextOffset) lags the records already acknowledged to
-			// the producer. The fetch handler bounds reads at the watermark, so a
-			// consumer would otherwise never request those acknowledged offsets.
-			// Raise the effective watermark to include the in-memory buffered tail
-			// so acknowledged records are consumable (read-after-ack). This is a
-			// non-durable visibility raise: those buffered records are lost on a
-			// broker restart (the buffer is in-memory; restore is segment-only). In
-			// the default flushOnAck=true path every acknowledged produce is already
-			// flushed, the buffer is empty at fetch time, and this is a no-op.
-			if req.IsolationLevel == 0 && !h.flushOnAck && offsetErr == nil {
-				if buffered := plog.BufferedHighWatermark(); buffered > nextOffset {
-					nextOffset = buffered
-				}
+			if offsetErr == nil {
+				nextOffset = h.visibleHighWatermark(plog, nextOffset, req.IsolationLevel)
 			}
 			errorCode := int16(protocol.NONE)
 			if offsetErr != nil {
@@ -2336,7 +2363,7 @@ func (h *handler) loadPartitionLog(ctx context.Context, topic string, partition 
 			if err != nil {
 				return nil, err
 			}
-			cfg := storage.PartitionLogOptions{PartitionLogConfig: h.logConfig}
+			cfg := storage.PartitionLogOptions{PartitionLogConfig: h.logConfig, TimeIndexIntervalBatches: h.timeIndexBatches}
 			if h.leaseManager != nil {
 				cfg.CheckOwnership = func() error {
 					if h.leaseManager.OwnershipToken(topic, partition) != token {
@@ -2514,6 +2541,7 @@ func newHandler(store metadata.Store, s3Client storage.S3Client, brokerInfo prot
 		brokerInfo:           brokerInfo,
 		logger:               logger.With("component", "handler"),
 		autoCreateTopics:     autoCreate,
+		timeIndexBatches:     parseEnvInt32("KAFSCALE_TIME_INDEX_INTERVAL_BATCHES", 128),
 		autoCreatePartitions: autoPartitions,
 		allowAdminAPIs:       allowAdminAPIs,
 		traceKafka:           traceKafka,
@@ -3297,4 +3325,11 @@ func (h *handler) updateLeasedLogOffsets(ctx context.Context, topic, storageTopi
 		}
 	}
 	return h.updateLogOffsets(ctx, topic, storageTopic, partition, lastOffset)
+}
+
+func (h *handler) visibleHighWatermark(log *storage.PartitionLog, durable int64, isolation int8) int64 {
+	if !h.flushOnAck && isolation == 0 {
+		return max(durable, log.BufferedHighWatermark())
+	}
+	return durable
 }

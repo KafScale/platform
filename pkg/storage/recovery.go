@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"path"
 	"sort"
 	"strconv"
@@ -321,6 +322,9 @@ func parseSegmentLocation(key string, namespace string, topic string) (int32, in
 func parseSegmentHeaderCreatedAt(data []byte) (time.Time, error) {
 	if len(data) < segmentHeaderLen {
 		return time.Time{}, fmt.Errorf("header too small")
+	}
+	if binary.BigEndian.Uint16(data[6:8])&segmentFlagVerifiedTimestamps != 0 && crc32.Checksum(data[:28], crcTable) != binary.BigEndian.Uint32(data[28:32]) {
+		return time.Time{}, fmt.Errorf("segment header checksum mismatch")
 	}
 	reader := bytes.NewReader(data)
 	magic := make([]byte, len(segmentMagic))
