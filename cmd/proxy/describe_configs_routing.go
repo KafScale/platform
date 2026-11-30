@@ -131,8 +131,12 @@ func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protoc
 			pending[key] = indices[1:]
 			if result.ErrorCode == 0 && result.ResourceType == kmsg.ConfigResourceTypeBroker {
 				for j := range result.Configs {
-					if result.Configs[j].Name == "advertised.listeners" {
-						result.Configs[j].Value = p.rewriteAdvertisedListeners(result.Configs[j].Value)
+					if result.Configs[j].Name != "advertised.listeners" {
+						continue
+					}
+					result.Configs[j].Value = p.rewriteAdvertisedListeners(result.Configs[j].Value)
+					for k := range result.Configs[j].ConfigSynonyms {
+						result.Configs[j].ConfigSynonyms[k].Value = p.rewriteAdvertisedListeners(result.Configs[j].ConfigSynonyms[k].Value)
 					}
 				}
 			}
