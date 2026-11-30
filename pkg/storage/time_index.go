@@ -68,7 +68,6 @@ func (b *timeIndexBuilder) addTimestamp(batch RecordBatch, position int32, times
 	if len(b.entries) > 0 {
 		timestamp = max(timestamp, b.entries[len(b.entries)-1].MaxTimestamp)
 	}
-	// Each entry starts a window; its cumulative maximum includes the whole window.
 	if b.batches%b.interval == 0 {
 		b.entries = append(b.entries, TimeIndexEntry{MaxTimestamp: timestamp, Offset: batch.BaseOffset, Position: position})
 	} else {

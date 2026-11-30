@@ -49,7 +49,7 @@ func buildRestorePlan(segmentBytes, indexBytes []byte, restoreTo time.Time, crea
 	if len(batches) == 0 {
 		return &segmentRestorePlan{keep: false}, nil
 	}
-	artifact, err := BuildSegment(SegmentWriterConfig{IndexIntervalMessages: indexInterval}, batches, createdAt)
+	artifact, err := buildSegment(SegmentWriterConfig{IndexIntervalMessages: indexInterval}, batches, createdAt, recoveryTimeIndexInterval(segmentBytes, indexBytes), false)
 	if err != nil {
 		return nil, err
 	}
@@ -60,6 +60,35 @@ func buildRestorePlan(segmentBytes, indexBytes []byte, restoreTo time.Time, crea
 		lastOffset:   artifact.LastOffset,
 		keep:         true,
 	}, nil
+}
+
+func recoveryTimeIndexInterval(segment, index []byte) int32 {
+	if len(segment) < segmentHeaderLen+segmentFooterLen {
+		return defaultTimeIndexIntervalBatches
+	}
+	entries, err := parseTimeIndex(index, binary.BigEndian.Uint32(segment[len(segment)-segmentFooterLen:]))
+	if err != nil || len(entries) == 0 || entries[0].Position != segmentHeaderLen {
+		return defaultTimeIndexIntervalBatches
+	}
+	end := len(segment) - segmentFooterLen
+	if len(entries) > 1 {
+		end = int(entries[1].Position)
+	}
+	if end <= segmentHeaderLen || end > len(segment)-segmentFooterLen {
+		return defaultTimeIndexIntervalBatches
+	}
+	var batches int32
+	for position := segmentHeaderLen; position < end; batches++ {
+		if end-position < recordBatchHeaderMinSize {
+			return defaultTimeIndexIntervalBatches
+		}
+		size := uint64(binary.BigEndian.Uint32(segment[position+8:position+12])) + batchFrameHeaderLen
+		if size < recordBatchHeaderMinSize || size > uint64(end-position) {
+			return defaultTimeIndexIntervalBatches
+		}
+		position += int(size)
+	}
+	return batches
 }
 
 func collectRecoverableBatches(segmentBytes []byte, cutoffMs int64) ([]RecordBatch, error) {

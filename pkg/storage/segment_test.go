@@ -68,3 +68,22 @@ func TestBuildSegmentNoBatches(t *testing.T) {
 		t.Fatalf("expected error when no batches supplied")
 	}
 }
+
+func TestVerifiedTimestampHeaderChecksum(t *testing.T) {
+	artifact, err := BuildSegment(SegmentWriterConfig{}, []RecordBatch{buildRecoveryBatch(0, 100, []int64{0})}, time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, position := range []int{7, 8, 16, 20, 28, 31} {
+		data := append([]byte(nil), artifact.SegmentBytes...)
+		data[position] ^= 2
+		if _, _, _, err := rebuildSegmentState(data, 0, 0, 1); err == nil {
+			t.Fatalf("header corruption at %d accepted", position)
+		}
+	}
+	legacy := buildHeader(0, 1, time.Unix(1, 0))
+	binary.BigEndian.PutUint16(legacy[6:8], segmentFlagVerifiedTimestamps)
+	if _, err := parseSegmentHeaderCreatedAt(legacy); err == nil {
+		t.Fatal("unverified legacy header acquired verified timestamp flag")
+	}
+}

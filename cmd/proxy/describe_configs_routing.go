@@ -76,10 +76,12 @@ func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protoc
 	for _, group := range groups {
 		var conn net.Conn
 		var target string
+		reused := false
 		if group.addr == "" {
-			conn, target, err = p.connectDescribeConfigsBackend(ctx, pool)
+			conn, target, reused, err = p.connectDescribeConfigsBackend(ctx, pool)
 		} else {
 			target = group.addr
+			_, reused = pool.conns[target]
 			conn, err = pool.Borrow(ctx, target)
 		}
 		if err != nil {
@@ -91,8 +93,17 @@ func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protoc
 		sub := *req
 		sub.Resources = group.resources
 		reply, err := p.sendToOwner(ctx, header, conn, target, &sub)
-		if err != nil {
+		if err != nil && reused && ctx.Err() == nil {
 			p.closeConn(conn, target)
+			conn, err = pool.Borrow(ctx, target)
+			if err == nil {
+				reply, err = p.sendToOwner(ctx, header, conn, target, &sub)
+			}
+		}
+		if err != nil {
+			if conn != nil {
+				p.closeConn(conn, target)
+			}
 			for _, i := range group.indices {
 				resp.Resources[i].ErrorCode = protocol.REQUEST_TIMED_OUT
 			}
@@ -131,9 +142,9 @@ func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protoc
 	return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
 }
 
-func (p *proxy) connectDescribeConfigsBackend(ctx context.Context, pool *connPool) (net.Conn, string, error) {
+func (p *proxy) connectDescribeConfigsBackend(ctx context.Context, pool *connPool) (net.Conn, string, bool, error) {
 	if !p.listenerRoutable(ctx) {
-		return nil, "", errStaleRoutes
+		return nil, "", false, errStaleRoutes
 	}
 	if len(pool.conns) > 0 {
 		backends, err := p.currentBackends(ctx)
@@ -145,11 +156,12 @@ func (p *proxy) connectDescribeConfigsBackend(ctx context.Context, pool *connPoo
 		for _, addr := range backends {
 			if _, ok := pool.conns[addr]; ok {
 				conn, err := pool.Borrow(ctx, addr)
-				return conn, addr, err
+				return conn, addr, true, err
 			}
 		}
 	}
-	return p.connectBackend(ctx)
+	conn, addr, err := p.connectBackend(ctx)
+	return conn, addr, false, err
 }
 
 func (p *proxy) rewriteAdvertisedListeners(value *string) *string {
@@ -164,7 +176,7 @@ func (p *proxy) rewriteAdvertisedListeners(value *string) *string {
 	listeners := strings.Split(*value, ",")
 	for i, listener := range listeners {
 		name, _, named := strings.Cut(strings.TrimSpace(listener), "://")
-		if !named || name == "" {
+		if !named || name == "" || name == "PLAINTEXT" || name == "SSL" {
 			name = fallback
 		}
 		listeners[i] = name + "://" + address

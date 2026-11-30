@@ -1879,7 +1879,7 @@ func (h *handler) brokerConfigEntries(requested []string) []kmsg.DescribeConfigs
 	allow := configNameSet(requested)
 	entries := make([]kmsg.DescribeConfigsResponseResourceConfig, 0, 8)
 	entries = appendConfigEntry(entries, allow, configBrokerID, fmt.Sprintf("%d", h.brokerInfo.NodeID), true, kmsg.ConfigTypeInt, true)
-	entries = appendConfigEntry(entries, allow, configAdvertised, fmt.Sprintf("%s:%d", h.brokerInfo.Host, h.brokerInfo.Port), true, kmsg.ConfigTypeString, true)
+	entries = appendConfigEntry(entries, allow, configAdvertised, "PLAINTEXT://"+net.JoinHostPort(h.brokerInfo.Host, strconv.Itoa(int(h.brokerInfo.Port))), true, kmsg.ConfigTypeString, true)
 	entries = appendConfigEntry(entries, allow, configS3Bucket, os.Getenv("KAFSCALE_S3_BUCKET"), true, kmsg.ConfigTypeString, true)
 	entries = appendConfigEntry(entries, allow, configS3Region, os.Getenv("KAFSCALE_S3_REGION"), true, kmsg.ConfigTypeString, true)
 	entries = appendConfigEntry(entries, allow, configS3Endpoint, os.Getenv("KAFSCALE_S3_ENDPOINT"), true, kmsg.ConfigTypeString, true)
@@ -2186,7 +2186,6 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			if offsetErr == nil {
 				nextOffset = h.visibleHighWatermark(plog, nextOffset, req.IsolationLevel)
 			}
-
 			errorCode := int16(protocol.NONE)
 			if offsetErr != nil {
 				if errors.Is(offsetErr, metadata.ErrUnknownTopic) {

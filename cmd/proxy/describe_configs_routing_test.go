@@ -276,6 +276,8 @@ func TestRewriteAdvertisedListeners(t *testing.T) {
 		{name: "named", input: "INTERNAL://broker:9092, EXTERNAL://broker:9093", host: "public.example", want: "INTERNAL://public.example:19092,EXTERNAL://public.example:19092"},
 		{name: "ipv6", input: "PLAINTEXT://[::1]:9092", host: "2001:db8::1", want: "PLAINTEXT://[2001:db8::1]:19092"},
 		{name: "legacy", input: "broker:9092", host: "public.example", want: "PLAINTEXT://public.example:19092"},
+		{name: "plaintext_to_tls", input: "PLAINTEXT://broker:9092", host: "public.example", want: "SSL://public.example:19092", secure: true},
+		{name: "ssl_to_plaintext", input: "SSL://broker:9093", host: "public.example", want: "PLAINTEXT://public.example:19092"},
 		{name: "legacy_tls", input: "broker:9092", host: "public.example", want: "SSL://public.example:19092", secure: true},
 		{name: "empty", host: "public.example"},
 	} {
@@ -293,5 +295,74 @@ func TestRewriteAdvertisedListeners(t *testing.T) {
 	}
 	if got := (&proxy{}).rewriteAdvertisedListeners(nil); got != nil {
 		t.Fatal("nil listener value changed")
+	}
+}
+
+func TestDescribeConfigsRetriesStaleConnection(t *testing.T) {
+	for _, broker := range []bool{false, true} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("broker=%t/fail=%t", broker, fail), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				p := lfsTestProxy(nil, time.Minute)
+				p.backends = []string{"backend"}
+				p.brokerAddrs = map[string]string{"0": "backend"}
+				pool := newConnPool(time.Second)
+				defer pool.Close()
+				stale, peer := net.Pipe()
+				_ = peer.Close()
+				pool.Return("backend", stale)
+				dials := 0
+				pool.dial = func(context.Context, string) (net.Conn, error) {
+					dials++
+					if fail {
+						return nil, errors.New("backend offline")
+					}
+					server, client := net.Pipe()
+					go func() {
+						defer func() { _ = server.Close() }()
+						frame, err := protocol.ReadFrame(server)
+						if err != nil {
+							return
+						}
+						header, parsed, err := protocol.ParseRequest(frame.Payload)
+						if err != nil {
+							return
+						}
+						response := kmsg.NewPtrDescribeConfigsResponse()
+						for _, resource := range parsed.(*kmsg.DescribeConfigsRequest).Resources {
+							response.Resources = append(response.Resources, kmsg.DescribeConfigsResponseResource{ResourceType: resource.ResourceType, ResourceName: resource.ResourceName})
+						}
+						_ = protocol.WriteFrame(server, protocol.EncodeResponse(header.CorrelationID, header.APIVersion, response))
+					}()
+					return client, nil
+				}
+				req := kmsg.NewPtrDescribeConfigsRequest()
+				req.Version = 4
+				kind, name := kmsg.ConfigResourceTypeTopic, "orders"
+				if broker {
+					kind, name = kmsg.ConfigResourceTypeBroker, "0"
+				}
+				req.Resources = []kmsg.DescribeConfigsRequestResource{{ResourceType: kind, ResourceName: name}}
+				header := &protocol.RequestHeader{APIVersion: 4, CorrelationID: 12}
+				wire, err := p.handleDescribeConfigsRouting(ctx, header, kmsg.NewRequestFormatter().AppendRequest(nil, req, 12)[4:], pool)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, ok := protocol.SkipResponseHeader(req.Key(), 4, wire)
+				response := kmsg.NewPtrDescribeConfigsResponse()
+				response.Version = 4
+				if !ok || response.ReadFrom(body) != nil || len(response.Resources) != 1 {
+					t.Fatal("invalid response")
+				}
+				want := int16(0)
+				if fail {
+					want = protocol.REQUEST_TIMED_OUT
+				}
+				if dials != 1 || response.Resources[0].ErrorCode != want || (fail && len(pool.conns) != 0) {
+					t.Fatalf("dials=%d response=%+v pooled=%d", dials, response.Resources, len(pool.conns))
+				}
+			})
+		}
 	}
 }

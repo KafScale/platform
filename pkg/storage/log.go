@@ -384,7 +384,7 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 	if len(stagedBatches) == 0 {
 		return result, false, nil
 	}
-	artifact, err := buildSegmentWithVerifiedTimestamps(l.cfg.Segment, stagedBatches, time.Now(), l.cfg.TimeIndexIntervalBatches, verifiedTimestamps)
+	artifact, err := buildSegment(l.cfg.Segment, stagedBatches, time.Now(), l.cfg.TimeIndexIntervalBatches, verifiedTimestamps)
 	if err != nil {
 		return nil, false, fmt.Errorf("build segment: %w", err)
 	}

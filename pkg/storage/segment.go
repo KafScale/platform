@@ -36,14 +36,10 @@ var (
 
 // BuildSegment assembles segment + index bytes from buffered batches.
 func BuildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.Time) (*SegmentArtifact, error) {
-	return buildSegment(cfg, batches, created, 0)
+	return buildSegment(cfg, batches, created, 0, false)
 }
 
-func buildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.Time, timeInterval int32) (*SegmentArtifact, error) {
-	return buildSegmentWithVerifiedTimestamps(cfg, batches, created, timeInterval, false)
-}
-
-func buildSegmentWithVerifiedTimestamps(cfg SegmentWriterConfig, batches []RecordBatch, created time.Time, timeInterval int32, verified bool) (*SegmentArtifact, error) {
+func buildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.Time, timeInterval int32, verified bool) (*SegmentArtifact, error) {
 	if len(batches) == 0 {
 		return nil, fmt.Errorf("no batches to serialize")
 	}
@@ -85,6 +81,7 @@ func buildSegmentWithVerifiedTimestamps(cfg SegmentWriterConfig, batches []Recor
 	header := buildHeader(batches[0].BaseOffset, totalMessages, created)
 	if verifiedTimestamps {
 		binary.BigEndian.PutUint16(header[6:8], segmentFlagVerifiedTimestamps)
+		binary.BigEndian.PutUint32(header[28:32], crc32.Checksum(header[:28], crcTable))
 	}
 	footer := buildFooter(crc, lastOffset)
 

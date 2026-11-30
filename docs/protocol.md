@@ -110,12 +110,15 @@ using the timestamps encoded in the records.
 `KAFSCALE_TIME_INDEX_INTERVAL_BATCHES` controls density (default 128; nonpositive
 values use that default). A lookup skips older segments, finds a candidate
 window, and scans that window with one range GET. Buffered records are scanned
-locally. New segments persist verified batch timestamp maxima. Restore loads
-and validates the stored time index against those headers without decompressing
-records; missing or invalid indexes are rebuilt from the verified headers.
-Legacy segments rebuild timestamp maxima from records. Recovery never rewrites
-immutable objects. Legacy offset-index
-readers ignore the optional time-index trailer. See the
+locally. New segments persist verified batch timestamp maxima and protect the
+verification flag with a header checksum. Restore rebuilds the sparse index
+from these headers during its existing segment validation pass, without
+another index GET or record decompression. Legacy segments rebuild timestamp
+maxima from records. Recovery never rewrites immutable objects. Interval
+changes affect newly written index objects; existing objects retain their
+original density. In-memory indexes use the current interval when rebuilt on
+restore. Legacy offset-index readers ignore the optional time-index trailer.
+See the
 [storage format](../kafscale-spec.md#index-file-format).
 
 `DescribeConfigs` broker resources require a valid ID matching the receiving

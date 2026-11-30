@@ -298,3 +298,24 @@ func TestScanRecordDoesNotCopyValues(t *testing.T) {
 		t.Fatalf("timestamp scan allocated %f times", allocations)
 	}
 }
+
+func TestExactRecoveryPreservesTimeIndexDensity(t *testing.T) {
+	for _, interval := range []int32{1, 2, 128} {
+		var batches []RecordBatch
+		for i := 0; i < 5; i++ {
+			batches = append(batches, buildRecoveryBatch(int64(i), int64(1000+i*100), []int64{0}))
+		}
+		artifact, err := buildSegment(SegmentWriterConfig{}, batches, time.Unix(1, 0), interval, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := buildRestorePlan(artifact.SegmentBytes, artifact.IndexBytes, time.UnixMilli(1350), time.Unix(1, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := parseTimeIndex(plan.indexBytes, binary.BigEndian.Uint32(plan.segmentBytes[len(plan.segmentBytes)-segmentFooterLen:]))
+		if err != nil || len(entries) != (4+int(interval)-1)/int(interval) || plan.lastOffset != 3 {
+			t.Fatalf("interval=%d entries=%+v last=%d err=%v", interval, entries, plan.lastOffset, err)
+		}
+	}
+}

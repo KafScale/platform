@@ -330,8 +330,8 @@ func TestRestoreDoesNotRequireSidecarAccess(t *testing.T) {
 	if last, err := log.RestoreFromS3(ctx); err != nil || last != 7 {
 		t.Fatalf("last=%d err=%v", last, err)
 	}
-	if s3.indexReads != 1 {
-		t.Fatalf("sidecar read attempts=%d, want 1", s3.indexReads)
+	if s3.indexReads != 0 {
+		t.Fatalf("sidecar read attempts=%d, want 0", s3.indexReads)
 	}
 	data, err := log.Read(ctx, 6, 0)
 	if err != nil || len(data) < 8 || binary.BigEndian.Uint64(data[:8]) != 5 {

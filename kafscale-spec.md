@@ -95,7 +95,7 @@ Each segment is a self-contained file with messages and metadata:
 │ Base Offset         │ 8 bytes  │ First offset in segment       │
 │ Message Count       │ 4 bytes  │ Number of messages            │
 │ Created Timestamp   │ 8 bytes  │ Unix millis                   │
-│ Reserved            │ 4 bytes  │ Future use                    │
+│ Header CRC32C        │ 4 bytes  │ Set when flag bit 0 is set     │
 ├────────────────────────────────────────────────────────────────┤
 │ Message Batch 1                                                │
 ├────────────────────────────────────────────────────────────────┤
@@ -200,14 +200,19 @@ records are scanned only up to the Fetch-visible watermark.
 The append path normalizes timestamp metadata to CreateTime once from records
 and preserves the corrected batch maxima and CRC32C in the write buffer. Flush
 stores those batches without another decode. Segment flag bit 0 marks these
-headers as verified. Restore downloads the time-index sidecar for flagged
-segments and validates each window's offset, position and cumulative maximum
-against the immutable segment while validating its checksum and offsets. Valid
-stored entries populate the broker cache directly. Missing, corrupt, or
-mismatched sidecars fall back to a header-only rebuild without decompression;
-unflagged legacy segments derive maxima from records. Recovery never rewrites
-sidecars. No additional S3 objects or retention, copying, or point-in-time
-recovery lifecycles are added.
+headers as verified, with CRC32C of the first 28 header bytes in bytes 28–31.
+Unflagged legacy headers retain the reserved zero field. This protects the flag
+and metadata used to select the header-only rebuild path.
+
+Restore rebuilds both indexes in its existing validated segment pass and never
+downloads sidecars. Flagged segments use verified batch maxima without record
+decompression; legacy segments derive maxima from records. Each segment body
+checksum is computed once. Existing S3 index objects retain their written
+density when the interval changes; newly written objects use the new interval,
+and restored in-memory indexes use the current setting. Exact point-in-time
+recovery preserves the source index's observed window density when rewriting a
+segment. Recovery never rewrites source sidecars. No additional S3 objects or
+retention, copying, or point-in-time recovery lifecycles are added.
 
 ---
 

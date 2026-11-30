@@ -31,7 +31,7 @@ import (
 
 func TestTimeIndexPersistenceAndCompatibility(t *testing.T) {
 	batches := []RecordBatch{buildRecoveryBatch(0, 3000, []int64{0}), buildRecoveryBatch(1, 1000, []int64{0}), buildRecoveryBatch(2, 4000, []int64{0})}
-	artifact, err := buildSegment(SegmentWriterConfig{IndexIntervalMessages: 1000}, batches, time.Now(), 1)
+	artifact, err := buildSegment(SegmentWriterConfig{IndexIntervalMessages: 1000}, batches, time.Now(), 1, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,9 +94,6 @@ func TestTimeIndexPersistenceAndCompatibility(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantEntries := 1
-			if mode == "valid" {
-				wantEntries = 3
-			}
 			if len(log.timeIndexes[0]) != wantEntries {
 				t.Fatalf("restored entries=%d, want %d", len(log.timeIndexes[0]), wantEntries)
 			}
@@ -154,7 +151,7 @@ func TestTimeIndexSkipsS3SegmentsAndBatches(t *testing.T) {
 				if _, err := log.RestoreFromS3(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if s3.indexReads != 3 {
+				if s3.indexReads != 0 {
 					t.Fatalf("restore sidecar reads: %d", s3.indexReads)
 				}
 			}
@@ -354,7 +351,7 @@ func TestTimestampLookupSkipsMultipleSegments(t *testing.T) {
 				if _, err := log.RestoreFromS3(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if s3.indexReads != 32 {
+				if s3.indexReads != 0 {
 					t.Fatalf("sidecar GETs: %d", s3.indexReads)
 				}
 			}
@@ -382,42 +379,6 @@ func TestTimestampLookupSkipsMultipleSegments(t *testing.T) {
 			defer s3.mu.Unlock()
 			if len(s3.reads) != 0 {
 				t.Fatalf("future lookup read %d segments", len(s3.reads))
-			}
-		})
-	}
-}
-
-func TestStoredTimeIndexValidatesWindows(t *testing.T) {
-	batches := []RecordBatch{buildRecoveryBatch(10, 300, []int64{0}), buildRecoveryBatch(11, 100, []int64{0}), buildRecoveryBatch(12, 400, []int64{0})}
-	artifact, err := buildSegment(SegmentWriterConfig{}, batches, time.Now(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, mode := range []string{"valid", "maximum", "offset", "position", "extra", "first"} {
-		t.Run(mode, func(t *testing.T) {
-			stored := append([]TimeIndexEntry(nil), artifact.TimeIndex...)
-			switch mode {
-			case "maximum":
-				stored[1].MaxTimestamp++
-			case "offset":
-				stored[1].Offset++
-			case "position":
-				stored[1].Position++
-			case "extra":
-				stored = append(stored, TimeIndexEntry{MaxTimestamp: 400, Offset: 13, Position: int32(len(artifact.SegmentBytes))})
-			case "first":
-				stored[0].Position++
-			}
-			_, got, _, err := rebuildSegmentStateWithStoredTimeIndex(artifact.SegmentBytes, 10, 12, 1, 128, stored)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode == "valid" {
-				if len(got) != 3 || &got[0] != &stored[0] {
-					t.Fatal("valid persisted index was rebuilt")
-				}
-			} else if len(got) != 1 || got[0].MaxTimestamp != 400 || got[0].Offset != 10 {
-				t.Fatalf("invalid index did not fall back: %+v", got)
 			}
 		})
 	}
@@ -467,7 +428,7 @@ func BenchmarkTimestampIndexRestore(b *testing.B) {
 		binary.BigEndian.PutUint32(batch.Bytes[17:21], crc32Checksum(batch.Bytes[21:]))
 		batches = append(batches, batch)
 	}
-	artifact, err := buildSegment(SegmentWriterConfig{}, batches, time.Now(), 16)
+	artifact, err := buildSegment(SegmentWriterConfig{}, batches, time.Now(), 16, false)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -480,7 +441,7 @@ func BenchmarkTimestampIndexRestore(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_, entries, _, err := rebuildSegmentStateWithStoredTimeIndex(data, 0, artifact.LastOffset, 128, 16, artifact.TimeIndex)
+				_, entries, _, err := rebuildSegmentStateWithTimeInterval(data, 0, artifact.LastOffset, 128, 16)
 				if err != nil || len(entries) != 8 {
 					b.Fatalf("restore: %d %v", len(entries), err)
 				}

@@ -57,3 +57,24 @@ func TestDescribeConfigsBrokerID(t *testing.T) {
 		}
 	}
 }
+
+func TestDescribeConfigsBrokerListenerURI(t *testing.T) {
+	for _, tc := range []struct{ host, want string }{
+		{"broker.example", "PLAINTEXT://broker.example:19092"},
+		{"2001:db8::1", "PLAINTEXT://[2001:db8::1]:19092"},
+	} {
+		h := newTestHandler(metadata.NewInMemoryStore(defaultMetadata()))
+		t.Cleanup(h.coordinator.Stop)
+		h.brokerInfo.Host, h.brokerInfo.Port = tc.host, 19092
+		req := kmsg.NewPtrDescribeConfigsRequest()
+		req.Resources = []kmsg.DescribeConfigsRequestResource{{ResourceType: kmsg.ConfigResourceTypeBroker, ResourceName: "1", ConfigNames: []string{configAdvertised}}}
+		wire, err := h.handleDescribeConfigs(context.Background(), &protocol.RequestHeader{APIVersion: 4}, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := decodeKmsgResponse(t, 4, wire, kmsg.NewPtrDescribeConfigsResponse)
+		if len(resp.Resources) != 1 || resp.Resources[0].ErrorCode != 0 || len(resp.Resources[0].Configs) != 1 || resp.Resources[0].Configs[0].Value == nil || *resp.Resources[0].Configs[0].Value != tc.want {
+			t.Fatalf("broker listener: %+v", resp)
+		}
+	}
+}
