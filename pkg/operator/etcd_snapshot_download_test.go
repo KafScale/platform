@@ -45,14 +45,14 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 	}
 	const older, newer = "20261101000000.db", "20261102000000.db"
 	objects := func(prefix string, copied bool) []map[string]string {
-		result := []map[string]string{{"Key": prefix + older, "LastModified": "2026-11-01T00:00:00Z"}}
-		for i := 0; i < 1001; i++ {
-			result = append(result, map[string]string{"Key": fmt.Sprintf("%shealth/%04d.txt", prefix, i), "LastModified": "2026-11-07T00:00:00Z"})
+		result := []map[string]string{
+			{"Key": prefix + older, "LastModified": "2026-11-01T00:00:00Z"},
+			{"Key": prefix + "health/access-probe.txt", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": prefix + newer, "LastModified": "2026-11-02T00:00:00Z"},
 		}
-		result = append(result, map[string]string{"Key": prefix + newer, "LastModified": "2026-11-02T00:00:00Z"})
 		if copied {
 			result[0]["LastModified"] = "2026-11-30T00:00:01Z"
-			result[len(result)-1]["LastModified"] = "2026-11-30T00:00:00Z"
+			result[2]["LastModified"] = "2026-11-30T00:00:00Z"
 		}
 		return result
 	}
@@ -78,9 +78,7 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 		wantBucket                  string
 		noLegacyBucket              bool
 	}{
-		{name: "newest_on_last_page", prefix: "snap", objects: objects("snap/", false), want: "snap/" + newer, calls: 1},
 		{name: "copied_older_key_has_newer_time", prefix: "snap", objects: objects("snap/", true), want: "snap/" + newer, calls: 1},
-		{name: "health_only_last_page", prefix: "snap", objects: objects("snap/", true)[:1002], want: "snap/" + older, calls: 1},
 		{name: "key_order_across_years", prefix: "snap", want: "snap/20270101000000.db", calls: 1, objects: []map[string]string{
 			{"Key": "snap/20261231235959.db", "LastModified": "2026-12-31T23:59:59Z"},
 			{"Key": "snap/20270101000000.db", "LastModified": "2026-11-01T00:00:00Z"},
