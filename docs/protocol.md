@@ -93,28 +93,35 @@ returns `KAFKA_STORAGE_ERROR` on every version, as Kafka does. Other failures
 return `UNKNOWN_SERVER_ERROR`. Failed lookups
 emit warning logs with topic, partition, requested timestamp, error code, and cause.
 
-Timestamp lookups (`ListOffsets` timestamp >= 0) scan available records in offset
-order, including buffered data and compressed batches. They return the earliest
-offset whose record timestamp is at least the requested time, and that record's
-actual timestamp. No match returns offset and timestamp `-1` (an empty offset
-array in v0). Earliest (`-2`) and latest (`-1`) responses use timestamp `-1`.
-Other negative timestamp selectors return `INVALID_REQUEST`. A per-batch time
-index in each S3 `.index` object skips older segments and selects candidate batch
-ranges. Cumulative timestamp maxima preserve offset order for out-of-order
-producer timestamps. Brokers cache these indexes in memory; buffered batches
-are scanned locally. Recovery verifies the S3 index against validated segment
-bytes and rebuilds a missing, legacy, corrupt, or mismatched index locally without
-rewriting immutable objects. Existing v1 offset-index readers ignore the optional
-time-index trailer. See the [storage format](../kafscale-spec.md#index-file-format).
+Timestamp lookups (`ListOffsets` timestamp >= 0) return the earliest offset
+whose record timestamp is at least the requested time, with the actual record
+timestamp. No match returns offset and timestamp `-1` (an empty offset array in
+v0). Lookups use the same visibility boundary as Fetch: with the default
+`KAFSCALE_PRODUCE_SYNC_FLUSH=true`, an unflushed acks=0 tail is excluded. When
+sync flush is disabled, read-uncommitted lookups and latest offsets include the
+buffered tail; read-committed requests remain bounded by durable offsets.
+Earliest (`-2`) and latest (`-1`) responses use timestamp `-1`. Other negative
+timestamp selectors return `INVALID_REQUEST`.
+
+A sparse time index is persisted in each S3 `.index` object. Its cumulative
+maxima are computed from record timestamps, including compressed records.
+Producer-supplied LogAppendTime batches are rejected with `INVALID_TIMESTAMP`.
+`KAFSCALE_TIME_INDEX_INTERVAL_BATCHES` controls density (default 128; nonpositive
+values use that default). A lookup skips older segments, finds a candidate
+window, and scans that window with one range GET. Buffered records are scanned
+locally. Restore rebuilds indexes during its existing validated segment read;
+it does not download sidecars or rewrite immutable objects. Legacy offset-index
+readers ignore the optional time-index trailer. See the
+[storage format](../kafscale-spec.md#index-file-format).
 
 `DescribeConfigs` broker resources require a valid ID matching the receiving
-broker; mismatched or malformed IDs return `INVALID_REQUEST` without config
-entries. The proxy routes each broker resource by its real broker ID, including
-node 0, and never falls back to another broker. Unknown IDs and empty broker
-names (cluster defaults, currently unsupported) return `INVALID_REQUEST`.
-An unavailable target returns `REQUEST_TIMED_OUT`. Topic resources retain their
-normal behavior. Proxy broker config responses contain the requested broker's
-real configuration, including its advertised listener.
+broker; mismatched or malformed IDs return `INVALID_REQUEST` without configs.
+An empty broker name returns the dynamic cluster defaults, currently an empty
+successful result. The proxy routes named broker resources by real broker ID,
+including node 0, without falling back to another broker. Unknown IDs return
+`INVALID_REQUEST`; an unavailable target returns `REQUEST_TIMED_OUT`. Topic and
+default resources are forwarded together. Advertised listeners in proxy responses
+use the proxy's advertised host and port.
 
 ## Explicitly Unsupported
 

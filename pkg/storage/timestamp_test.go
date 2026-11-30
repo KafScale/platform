@@ -53,13 +53,13 @@ func TestOffsetForTimestamp(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				appendBatch(1000, []int64{0, 400, 100}) // Record timestamps need not be monotonic.
+				appendBatch(1000, []int64{0, 400, 100})
 				if state != "buffer" {
 					if err := log.Flush(ctx); err != nil {
 						t.Fatal(err)
 					}
 				}
-				appendBatch(1200, []int64{0, 800}) // A later batch may have an earlier timestamp.
+				appendBatch(1200, []int64{0, 800})
 				if state == "restored" {
 					if err := log.Flush(ctx); err != nil {
 						t.Fatal(err)

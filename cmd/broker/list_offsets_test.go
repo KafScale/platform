@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"log/slog"
 	"strings"
 	"sync/atomic"
@@ -272,6 +273,7 @@ func TestListOffsetsTimestampResponse(t *testing.T) {
 			t.Run(fmt.Sprintf("v%d/flush%t", version, flush), func(t *testing.T) {
 				store := metadata.NewInMemoryStore(defaultMetadata())
 				h := newTestHandler(store)
+				h.flushOnAck = flush
 				log, err := h.getPartitionLog(context.Background(), "orders", 0)
 				if err != nil {
 					t.Fatal(err)
@@ -320,5 +322,117 @@ func TestListOffsetsTimestampResponse(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func timestampBatchBytes(first int64, deltas ...int64) []byte {
+	var records []byte
+	maximum := first
+	for i, delta := range deltas {
+		record := kmsg.Record{TimestampDelta64: delta, OffsetDelta: int32(i), Value: []byte("value")}
+		record.Length = int32(len(record.AppendTo(nil)) - 1)
+		records = record.AppendTo(records)
+		maximum = max(maximum, first+delta)
+	}
+	batch := kmsg.RecordBatch{Magic: 2, ProducerID: -1, ProducerEpoch: -1, FirstSequence: -1, LastOffsetDelta: int32(len(deltas) - 1), FirstTimestamp: first, MaxTimestamp: maximum, NumRecords: int32(len(deltas)), Records: records}
+	data := batch.AppendTo(nil)
+	binary.BigEndian.PutUint32(data[8:12], uint32(len(data)-12))
+	binary.BigEndian.PutUint32(data[17:21], crc32.Checksum(data[21:], crc32.MakeTable(crc32.Castagnoli)))
+	return data
+}
+
+func TestListOffsetsMatchesFetchVisibilityWithAcksZero(t *testing.T) {
+	for _, syncFlush := range []bool{false, true} {
+		for _, isolation := range []int8{0, 1} {
+			t.Run(fmt.Sprintf("sync%t/isolation%d", syncFlush, isolation), func(t *testing.T) {
+				ctx := context.Background()
+				store := metadata.NewInMemoryStore(defaultMetadata())
+				h := newTestHandler(store)
+				t.Cleanup(h.coordinator.Stop)
+				h.flushOnAck = syncFlush
+				h.logConfig.Buffer.MaxBytes = 1 << 20
+				h.logConfig.Buffer.FlushInterval = time.Hour
+				produce := func(acks int16, timestamp int64) {
+					t.Helper()
+					req := &kmsg.ProduceRequest{Version: 9, Acks: acks, TimeoutMillis: 1000, Topics: []kmsg.ProduceRequestTopic{{Topic: "orders", Partitions: []kmsg.ProduceRequestTopicPartition{{Records: timestampBatchBytes(timestamp, 0)}}}}}
+					wire, err := h.handleProduce(ctx, &protocol.RequestHeader{APIVersion: 9}, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if acks == 0 {
+						if wire != nil {
+							t.Fatal("acks=0 returned a response")
+						}
+					} else if p := decodeKmsgResponse(t, 9, wire, kmsg.NewPtrProduceResponse).Topics[0].Partitions[0]; p.ErrorCode != 0 {
+						t.Fatal(p)
+					}
+				}
+				produce(-1, 1000)
+				log, err := h.getPartitionLog(ctx, "orders", 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := log.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				produce(0, 2000)
+				if log.BufferedHighWatermark() != 2 {
+					t.Fatal("acks=0 did not leave a buffered record")
+				}
+				visible := int64(1)
+				if !syncFlush && isolation == 0 {
+					visible = 2
+				}
+				fetch := kmsg.NewPtrFetchRequest()
+				fetch.IsolationLevel, fetch.MaxBytes = isolation, 1<<20
+				fetch.Topics = []kmsg.FetchRequestTopic{{Topic: "orders", Partitions: []kmsg.FetchRequestTopicPartition{{PartitionMaxBytes: 1 << 20}}}}
+				fetched, _, err := h.fetchResponseOnce(ctx, &protocol.RequestHeader{APIVersion: 4}, fetch)
+				if err != nil || fetched.Topics[0].Partitions[0].HighWatermark != visible {
+					t.Fatalf("fetch visibility: %+v %v", fetched, err)
+				}
+				lookup := func(target int64) kmsg.ListOffsetsResponseTopicPartition {
+					t.Helper()
+					req := kmsg.NewPtrListOffsetsRequest()
+					req.IsolationLevel = isolation
+					req.Topics = []kmsg.ListOffsetsRequestTopic{{Topic: "orders", Partitions: []kmsg.ListOffsetsRequestTopicPartition{{Timestamp: target}}}}
+					wire, err := h.handleListOffsets(ctx, &protocol.RequestHeader{APIVersion: 4}, req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					part := decodeKmsgResponse(t, 4, wire, kmsg.NewPtrListOffsetsResponse).Topics[0].Partitions[0]
+					if part.ErrorCode != 0 {
+						t.Fatal(part)
+					}
+					return part
+				}
+				if p := lookup(-1); p.Offset != visible {
+					t.Fatalf("latest: %+v, visible %d", p, visible)
+				}
+				part := lookup(1500)
+				if visible == 1 {
+					if part.Offset != -1 || part.Timestamp != -1 {
+						t.Fatalf("exposed acks=0 buffer: %+v", part)
+					}
+				} else if part.Offset != 1 || part.Timestamp != 2000 {
+					t.Fatalf("hidden visible tail: %+v", part)
+				}
+				if err := log.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if p := lookup(1500); p.Offset != 1 || p.Timestamp != 2000 {
+					t.Fatalf("not visible after flush: %+v", p)
+				}
+			})
+		}
+	}
+}
+
+func TestProduceRejectsClientLogAppendTime(t *testing.T) {
+	batch := timestampBatchBytes(1000, 0)
+	binary.BigEndian.PutUint16(batch[21:23], 0x08)
+	binary.BigEndian.PutUint64(batch[35:43], 0)
+	binary.BigEndian.PutUint32(batch[17:21], crc32.Checksum(batch[21:], crc32.MakeTable(crc32.Castagnoli)))
+	if _, code := validateProduceRecordSet(batch); code != protocol.INVALID_TIMESTAMP {
+		t.Fatalf("client LogAppendTime accepted: %d", code)
 	}
 }

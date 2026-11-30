@@ -25,7 +25,7 @@ import (
 )
 
 func TestDescribeConfigsBrokerID(t *testing.T) {
-	h := newTestHandler(metadata.NewInMemoryStore(defaultMetadata())) // broker 1
+	h := newTestHandler(metadata.NewInMemoryStore(defaultMetadata()))
 	req := kmsg.NewPtrDescribeConfigsRequest()
 	req.Version = 4
 	for _, name := range []string{"1", "0", "2", "-1", "invalid", "", "2147483648"} {
@@ -48,7 +48,7 @@ func TestDescribeConfigsBrokerID(t *testing.T) {
 			if resource.ErrorCode != 0 || len(resource.Configs) != 1 || resource.Configs[0].Value == nil || *resource.Configs[0].Value != "1" {
 				t.Fatal(resource)
 			}
-		} else if resource.ResourceType == kmsg.ConfigResourceTypeTopic {
+		} else if resource.ResourceType == kmsg.ConfigResourceTypeTopic || resource.ResourceName == "" {
 			if resource.ErrorCode != 0 {
 				t.Fatal(resource)
 			}

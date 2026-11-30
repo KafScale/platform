@@ -91,7 +91,6 @@ func runProxyProtocolLookups(t *testing.T, memory bool) {
 		start("broker", []string{"KAFSCALE_AUTO_CREATE_TOPICS=false", "KAFSCALE_USE_MEMORY_S3=" + strconv.FormatBool(memory), "KAFSCALE_S3_BUCKET=" + s3Config.Bucket, "KAFSCALE_S3_REGION=" + s3Config.Region, "KAFSCALE_S3_ENDPOINT=" + s3Config.Endpoint, "KAFSCALE_S3_PATH_STYLE=true", "KAFSCALE_S3_ACCESS_KEY=" + s3Config.AccessKeyID, "KAFSCALE_S3_SECRET_KEY=" + s3Config.SecretAccessKey, fmt.Sprintf("KAFSCALE_BROKER_ID=%d", id), "KAFSCALE_BROKER_ADDR=" + addr, "KAFSCALE_BROKER_HOST=127.0.0.1", "KAFSCALE_BROKER_PORT=" + port, "KAFSCALE_METRICS_ADDR=" + freeAddr(t), "KAFSCALE_CONTROL_ADDR=" + freeAddr(t), "KAFSCALE_ETCD_ENDPOINTS=" + strings.Join(endpoints, ",")})
 		waitForPortWithin(t, addr, time.Minute)
 	}
-	// In a deployment the operator publishes this cluster-wide broker list.
 	snapshot := metadata.ClusterMetadata{}
 	for id, addr := range brokers {
 		host, portText, _ := net.SplitHostPort(addr)
@@ -182,8 +181,6 @@ func runProxyProtocolLookups(t *testing.T, memory bool) {
 			}
 		}
 	}
-	// New connections exercise backend selection repeatedly. The resources in
-	// each request also span both physical brokers and a topic.
 	for i := 0; i < 6; i++ {
 		conn, err := net.DialTimeout("tcp", proxyAddr, time.Second)
 		if err != nil {

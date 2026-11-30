@@ -42,29 +42,7 @@ func (l *PartitionLog) restoreSegmentState(ctx context.Context, obj S3Object, ba
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	entries, timeEntries, producers, err := rebuildSegmentState(data, base, last, l.cfg.Segment.IndexIntervalMessages)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	// The S3 sidecar is optional. Verify it against validated segment bytes so
-	// a stale or forged hint can never make timestamp lookup skip valid records.
-	if err := l.acquireS3(ctx); err != nil {
-		return nil, nil, nil, err
-	}
-	started = time.Now()
-	indexBytes, indexErr := l.s3.DownloadIndex(ctx, l.indexKey(base))
-	l.releaseS3()
-	if l.onS3Op != nil {
-		l.onS3Op("download_time_index", time.Since(started), indexErr)
-	}
-	if indexErr == nil {
-		segmentCRC := binary.BigEndian.Uint32(data[len(data)-segmentFooterLen:])
-		persisted, parseErr := parseTimeIndex(indexBytes, segmentCRC)
-		if parseErr == nil && equalTimeIndexes(persisted, timeEntries) {
-			timeEntries = persisted
-		}
-	}
-	return entries, timeEntries, producers, nil
+	return rebuildSegmentStateWithTimeInterval(data, base, last, l.cfg.Segment.IndexIntervalMessages, l.cfg.TimeIndexIntervalBatches)
 }
 
 // rebuildSegmentIndex validates the complete winning segment before using its
@@ -76,6 +54,10 @@ func rebuildSegmentIndex(data []byte, base, last int64, interval int32) ([]*Inde
 }
 
 func rebuildSegmentState(data []byte, base, last int64, interval int32) ([]*IndexEntry, []TimeIndexEntry, producerStates, error) {
+	return rebuildSegmentStateWithTimeInterval(data, base, last, interval, 0)
+}
+
+func rebuildSegmentStateWithTimeInterval(data []byte, base, last int64, interval, timeInterval int32) ([]*IndexEntry, []TimeIndexEntry, producerStates, error) {
 	if len(data) < segmentHeaderLen+segmentFooterLen || base < 0 || last < base || last == math.MaxInt64 {
 		return nil, nil, nil, fmt.Errorf("invalid segment bounds")
 	}
@@ -98,7 +80,7 @@ func rebuildSegmentState(data []byte, base, last int64, interval int32) ([]*Inde
 		return nil, nil, nil, fmt.Errorf("segment checksum mismatch")
 	}
 	index := NewIndexBuilder(interval)
-	var timeEntries []TimeIndexEntry
+	timeIndex := newTimeIndexBuilder(timeInterval)
 	producers := make(producerStates)
 	next := base
 	for position := 0; position < len(body); {
@@ -121,12 +103,12 @@ func rebuildSegmentState(data []byte, base, last int64, interval int32) ([]*Inde
 		}
 		producers.recoverBatch(batch)
 		index.MaybeAdd(batch.BaseOffset, int32(segmentHeaderLen+position), batch.MessageCount)
-		timeEntries = appendTimeIndexEntry(timeEntries, batch, int32(segmentHeaderLen+position))
+		timeIndex.add(batch, int32(segmentHeaderLen+position))
 		next += int64(batch.LastOffsetDelta) + 1
 		position += int(frameLen)
 	}
 	if next != last+1 {
 		return nil, nil, nil, fmt.Errorf("segment does not contain its advertised last offset")
 	}
-	return index.Entries(), timeEntries, producers, nil
+	return index.Entries(), timeIndex.entries, producers, nil
 }

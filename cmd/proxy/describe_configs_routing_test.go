@@ -18,8 +18,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,7 +44,7 @@ func TestDescribeConfigsRoutesBrokerResources(t *testing.T) {
 		}
 		server, client := net.Pipe()
 		go func() {
-			defer server.Close()
+			defer func() { _ = server.Close() }()
 			for {
 				frame, err := protocol.ReadFrame(server)
 				if err != nil {
@@ -64,7 +66,6 @@ func TestDescribeConfigsRoutesBrokerResources(t *testing.T) {
 				result := kmsg.NewDescribeConfigsResponseResource()
 				result.ResourceType, result.ResourceName = resource.ResourceType, resource.ResourceName
 				if resource.ResourceName == "1" {
-					// Broker authorization errors must pass through unchanged.
 					result.ErrorCode = protocol.CLUSTER_AUTHORIZATION_FAILED
 				} else {
 					result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{{Name: "broker.id", Value: kmsg.StringPtr("0")}}
@@ -79,7 +80,7 @@ func TestDescribeConfigsRoutesBrokerResources(t *testing.T) {
 	}
 	req := kmsg.NewPtrDescribeConfigsRequest()
 	req.Version = 4
-	for _, name := range []string{"0", "1", "0", "2", "99", "invalid", "", "-1"} {
+	for _, name := range []string{"0", "1", "0", "2", "99", "invalid", "-1"} {
 		req.Resources = append(req.Resources, kmsg.DescribeConfigsRequestResource{ResourceType: kmsg.ConfigResourceTypeBroker, ResourceName: name, ConfigNames: []string{"broker.id"}})
 	}
 	header := &protocol.RequestHeader{APIKey: req.Key(), APIVersion: 4, CorrelationID: 71}
@@ -128,5 +129,136 @@ func TestDescribeConfigsRoutesBrokerResources(t *testing.T) {
 	defer mu.Unlock()
 	if len(requests) != 3 || requests[0] != "broker0:0" || requests[1] != "broker1:1" || requests[2] != "broker0:0" {
 		t.Fatalf("misrouted: %v", requests)
+	}
+}
+
+func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	var connections, topicCalls, brokerCalls atomic.Int32
+	backendDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			backendDone <- err
+			return
+		}
+		connections.Add(1)
+		defer func() { _ = conn.Close() }()
+		for call := 0; call < 2; call++ {
+			frame, err := protocol.ReadFrame(conn)
+			if err != nil {
+				backendDone <- err
+				return
+			}
+			header, parsed, err := protocol.ParseRequest(frame.Payload)
+			if err != nil {
+				backendDone <- err
+				return
+			}
+			req := parsed.(*kmsg.DescribeConfigsRequest)
+			if !req.IncludeSynonyms || !req.IncludeDocumentation {
+				backendDone <- fmt.Errorf("request flags lost")
+				return
+			}
+			if len(req.Resources) == 1 {
+				brokerCalls.Add(1)
+			} else if len(req.Resources) == 101 {
+				topicCalls.Add(1)
+			} else {
+				backendDone <- fmt.Errorf("unexpected batch size %d", len(req.Resources))
+				return
+			}
+			response := kmsg.NewPtrDescribeConfigsResponse()
+			response.ThrottleMillis = 17
+			for i := len(req.Resources) - 1; i >= 0; i-- {
+				resource := req.Resources[i]
+				result := kmsg.NewDescribeConfigsResponseResource()
+				result.ResourceName, result.ResourceType = resource.ResourceName, resource.ResourceType
+				if resource.ResourceType == kmsg.ConfigResourceTypeTopic {
+					if len(resource.ConfigNames) != 1 || resource.ConfigNames[0] != "retention.ms" {
+						backendDone <- fmt.Errorf("topic filter lost")
+						return
+					}
+					if resource.ResourceName == "topic-50" {
+						result.ErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
+					} else {
+						result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{{Name: "retention.ms", Value: kmsg.StringPtr("1000")}}
+					}
+				} else if resource.ResourceName != "" {
+					result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{{Name: "advertised.listeners", Value: kmsg.StringPtr("internal-broker:9092")}}
+				}
+				response.Resources = append(response.Resources, result)
+			}
+			if err := protocol.WriteFrame(conn, protocol.EncodeResponse(header.CorrelationID, header.APIVersion, response)); err != nil {
+				backendDone <- err
+				return
+			}
+		}
+		backendDone <- nil
+	}()
+	p := lfsTestProxy(nil, time.Minute)
+	p.backends = []string{listener.Addr().String()}
+	p.brokerAddrs = map[string]string{"0": listener.Addr().String()}
+	p.advertisedHost, p.advertisedPort = "public.example", 19092
+	req := kmsg.NewPtrDescribeConfigsRequest()
+	req.Version, req.IncludeSynonyms, req.IncludeDocumentation = 4, true, true
+	for i := 0; i < 100; i++ {
+		req.Resources = append(req.Resources, kmsg.DescribeConfigsRequestResource{ResourceType: kmsg.ConfigResourceTypeTopic, ResourceName: fmt.Sprintf("topic-%d", i), ConfigNames: []string{"retention.ms"}})
+		if i == 0 {
+			req.Resources = append(req.Resources, kmsg.DescribeConfigsRequestResource{ResourceType: kmsg.ConfigResourceTypeBroker, ResourceName: "0"})
+		}
+	}
+	req.Resources = append(req.Resources, kmsg.DescribeConfigsRequestResource{ResourceType: kmsg.ConfigResourceTypeBroker, ResourceName: ""})
+	pool := newConnPool(time.Second)
+	defer pool.Close()
+	wire, err := p.handleDescribeConfigsRouting(ctx, &protocol.RequestHeader{APIVersion: 4, CorrelationID: 9}, kmsg.NewRequestFormatter().AppendRequest(nil, req, 9)[4:], pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, ok := protocol.SkipResponseHeader(req.Key(), 4, wire)
+	if !ok {
+		t.Fatal("invalid response header")
+	}
+	response := kmsg.NewPtrDescribeConfigsResponse()
+	response.SetVersion(4)
+	if err := response.ReadFrom(body); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Resources) != len(req.Resources) || response.ThrottleMillis != 17 {
+		t.Fatal(response)
+	}
+	for i, result := range response.Resources {
+		if result.ResourceName != req.Resources[i].ResourceName || result.ResourceType != req.Resources[i].ResourceType {
+			t.Fatalf("response order changed: %+v", result)
+		}
+		expected := int16(0)
+		if result.ResourceName == "topic-50" {
+			expected = protocol.TOPIC_AUTHORIZATION_FAILED
+		}
+		if result.ErrorCode != expected {
+			t.Fatal(result)
+		}
+		if result.ResourceType == kmsg.ConfigResourceTypeBroker && result.ResourceName == "0" {
+			if len(result.Configs) != 1 || result.Configs[0].Value == nil || *result.Configs[0].Value != "public.example:19092" {
+				t.Fatalf("backend listener leaked: %+v", result)
+			}
+		}
+	}
+	select {
+	case err := <-backendDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("backend did not complete")
+	}
+	if connections.Load() != 1 || topicCalls.Load() != 1 || brokerCalls.Load() != 1 {
+		t.Fatalf("connections=%d topicCalls=%d brokerCalls=%d", connections.Load(), topicCalls.Load(), brokerCalls.Load())
 	}
 }

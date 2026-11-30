@@ -21,21 +21,23 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// OffsetForTimestamp returns the first available record with timestamp >= target.
-// The scan includes persisted segments and accepted records still in the buffer.
-// A lookup captures the current log end so concurrent appends cannot prolong it.
 func (l *PartitionLog) OffsetForTimestamp(ctx context.Context, target int64) (int64, int64, error) {
+	return l.OffsetForTimestampBefore(ctx, target, l.BufferedHighWatermark())
+}
+
+func (l *PartitionLog) OffsetForTimestampBefore(ctx context.Context, target, end int64) (int64, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return -1, -1, err
 	}
 	if err := l.CheckOwnership(); err != nil {
 		return -1, -1, err
 	}
-	end := l.BufferedHighWatermark()
+	end = min(end, l.BufferedHighWatermark())
 	offset := l.EarliestOffset()
 	decompressor := kgo.DefaultDecompressor()
 	for offset < end {
@@ -46,7 +48,7 @@ func (l *PartitionLog) OffsetForTimestamp(ctx context.Context, target int64) (in
 		if err := ctx.Err(); err != nil {
 			return -1, -1, err
 		}
-		data, err := l.readWithTimeIndex(ctx, offset, 1, true)
+		data, err := l.readWithTimeIndex(ctx, offset, math.MaxInt32, true)
 		if errors.Is(err, ErrOffsetOutOfRange) {
 			return -1, -1, nil
 		}
@@ -95,9 +97,6 @@ func (l *PartitionLog) OffsetForTimestamp(ctx context.Context, target int64) (in
 func batchOffsetForTimestamp(batch []byte, start, end, target int64, decompressor kgo.Decompressor) (int64, int64, error) {
 	attributes := int16(binary.BigEndian.Uint16(batch[21:23]))
 	maxTimestamp := int64(binary.BigEndian.Uint64(batch[35:43]))
-	if maxTimestamp < target {
-		return -1, -1, nil
-	}
 	records, err := decompressor.Decompress(batch[recordBatchHeaderLen:], kgo.CompressionCodecType(attributes&7))
 	if err != nil {
 		return -1, -1, fmt.Errorf("timestamp lookup decompress: %w", err)
@@ -124,4 +123,32 @@ func batchOffsetForTimestamp(batch []byte, start, end, target int64, decompresso
 		}
 	}
 	return -1, -1, nil
+}
+
+func batchRecordMaxTimestamp(batch RecordBatch, decompressor kgo.Decompressor) (int64, error) {
+	data := batch.Bytes
+	attributes := int16(binary.BigEndian.Uint16(data[21:23]))
+	records, err := decompressor.Decompress(data[recordBatchHeaderLen:], kgo.CompressionCodecType(attributes&7))
+	if err != nil {
+		return 0, err
+	}
+	count := int32(binary.BigEndian.Uint32(data[57:61]))
+	if count <= 0 {
+		return 0, fmt.Errorf("invalid record count")
+	}
+	first := int64(binary.BigEndian.Uint64(data[27:35]))
+	reader := bytes.NewReader(records)
+	maximum := int64(math.MinInt64)
+	for i := int32(0); i < count; i++ {
+		delta, _, err := scanRecord(reader)
+		if err != nil {
+			return 0, err
+		}
+		timestamp := first + delta
+		if attributes&8 != 0 {
+			timestamp = int64(binary.BigEndian.Uint64(data[35:43]))
+		}
+		maximum = max(maximum, timestamp)
+	}
+	return maximum, nil
 }

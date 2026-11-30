@@ -183,20 +183,25 @@ ignore the trailer. All integers use big-endian encoding:
 | Field | Bytes | Meaning |
 |---|---:|---|
 | Magic | 4 | `TIDX` |
-| Version / reserved | 2 / 2 | `1` / `0` |
-| Entry count | 4 | One entry per record batch |
+| Version / reserved | 2 / 2 | `2` / `0` |
+| Entry count | 4 | One entry per batch window (128 batches by default) |
 | Segment checksum | 4 | CRC32C from the segment footer |
-| Entries | 20 each | Cumulative max timestamp (8), batch base offset (8), segment byte position (4) |
+| Entries | 20 each | Cumulative window max timestamp (8), window base offset (8), segment byte position (4) |
 | Trailer checksum | 4 | CRC32C of the trailer excluding this field |
 
-Cumulative maxima are monotonic even when producer timestamps are not. A broker
-skips segments whose final maximum precedes the request, binary-searches the
-first candidate batch, and range-reads that batch to locate the exact record.
-Live buffered batches are scanned. Restores read S3 indexes, validate their
-entries against the already-validated segment, and cache them; missing or invalid
-sidecars are rebuilt locally, preserving legacy objects and immutable uploads.
-This adds 20 bytes per batch plus 20 bytes per index object. It does not add S3
-objects or change retention, copying, or point-in-time recovery lifecycles.
+Cumulative maxima are computed from records and remain monotonic for out-of-order
+timestamps. Each entry covers a batch window, starting at its stored offset and
+position and ending before the next entry. A broker skips older segments, searches
+the first candidate window, and scans its records with one range read. The default
+interval is 128 batches, configurable with `KAFSCALE_TIME_INDEX_INTERVAL_BATCHES`.
+This costs 20 bytes per window plus 20 bytes per index object. Live buffered
+records are scanned only up to the Fetch-visible watermark.
+
+Restore derives both indexes during its existing validation of segment bytes,
+without another sidecar GET. Missing, legacy, corrupt, or mismatched sidecars do
+not affect recovery and are never rewritten. The S3 trailer remains available
+for offline readers; the broker caches the rebuilt sparse index. No additional
+S3 objects or retention, copying, or point-in-time recovery lifecycles are added.
 
 ---
 

@@ -35,12 +35,16 @@ var (
 
 // BuildSegment assembles segment + index bytes from buffered batches.
 func BuildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.Time) (*SegmentArtifact, error) {
+	return buildSegment(cfg, batches, created, 0)
+}
+
+func buildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.Time, timeInterval int32) (*SegmentArtifact, error) {
 	if len(batches) == 0 {
 		return nil, fmt.Errorf("no batches to serialize")
 	}
 	body := &bytes.Buffer{}
 	index := NewIndexBuilder(cfg.IndexIntervalMessages)
-	var timeEntries []TimeIndexEntry
+	timeIndex := newTimeIndexBuilder(timeInterval)
 
 	headerLen := 32
 	var totalMessages int32
@@ -52,7 +56,7 @@ func BuildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.T
 		}
 		position := headerLen + body.Len()
 		index.MaybeAdd(batch.BaseOffset, int32(position), batch.MessageCount)
-		timeEntries = appendTimeIndexEntry(timeEntries, batch, int32(position))
+		timeIndex.add(batch, int32(position))
 		if _, err := body.Write(batch.Bytes); err != nil {
 			return nil, err
 		}
@@ -75,7 +79,7 @@ func BuildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.T
 		return nil, err
 	}
 
-	indexBytes = appendTimeIndex(indexBytes, timeEntries, crc)
+	indexBytes = appendTimeIndex(indexBytes, timeIndex.entries, crc)
 	return &SegmentArtifact{
 		BaseOffset:    batches[0].BaseOffset,
 		LastOffset:    lastOffset,
@@ -84,7 +88,7 @@ func BuildSegment(cfg SegmentWriterConfig, batches []RecordBatch, created time.T
 		SegmentBytes:  segment.Bytes(),
 		IndexBytes:    indexBytes,
 		RelativeIndex: index.Entries(),
-		TimeIndex:     timeEntries,
+		TimeIndex:     timeIndex.entries,
 	}, nil
 }
 

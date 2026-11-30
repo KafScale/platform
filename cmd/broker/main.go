@@ -74,6 +74,7 @@ type handler struct {
 	logMu                sync.RWMutex
 	logInit              singleflight.Group
 	logConfig            storage.PartitionLogConfig
+	timeIndexBatches     int32
 	coordinator          *broker.GroupCoordinator
 	leaseManager         *metadata.PartitionLeaseManager
 	groupLeaseManager    *metadata.GroupLeaseManager
@@ -1350,6 +1351,9 @@ func validateProduceRecordSet(records []byte) ([]storage.RecordBatch, int16) {
 		if crc32.Checksum(records[21:int(length)], produceCRC32CTable) != binary.BigEndian.Uint32(records[17:21]) {
 			return nil, protocol.CORRUPT_MESSAGE
 		}
+		if binary.BigEndian.Uint16(records[21:23])&0x08 != 0 {
+			return nil, protocol.INVALID_TIMESTAMP
+		}
 		if binary.BigEndian.Uint16(records[21:23])&0x30 != 0 {
 			// Transactional batches and control/commit markers are unsupported.
 			return nil, protocol.UNSUPPORTED_VERSION
@@ -1644,7 +1648,14 @@ func (h *handler) handleDescribeConfigs(ctx context.Context, header *protocol.Re
 				resources = append(resources, r)
 				continue
 			}
-			// An empty name requests cluster defaults, never this broker's config.
+			if resource.ResourceName == "" {
+				r := kmsg.NewDescribeConfigsResponseResource()
+				r.ResourceType = resource.ResourceType
+				r.ResourceName = resource.ResourceName
+				resources = append(resources, r)
+				continue
+			}
+
 			id, err := strconv.ParseInt(resource.ResourceName, 10, 32)
 			if err != nil || int32(id) != h.brokerInfo.NodeID {
 				r := kmsg.NewDescribeConfigsResponseResource()
@@ -1970,6 +1981,13 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 					}
 					return plog.EarliestOffset(), nil
 				case -1:
+					if !h.flushOnAck && req.IsolationLevel == 0 {
+						plog, err := h.loadPartitionLog(ctx, topic.Topic, part.Partition, false)
+						if err != nil {
+							return 0, err
+						}
+						return h.visibleHighWatermark(plog, nextOffset, req.IsolationLevel), nil
+					}
 					return nextOffset, nil
 				default:
 					if part.Timestamp < 0 {
@@ -1981,7 +1999,7 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 						return 0, err
 					}
 					var offset int64
-					offset, timestamp, err = plog.OffsetForTimestamp(ctx, part.Timestamp)
+					offset, timestamp, err = plog.OffsetForTimestampBefore(ctx, part.Timestamp, h.visibleHighWatermark(plog, nextOffset, req.IsolationLevel))
 					return offset, err
 				}
 			}()
@@ -2168,22 +2186,10 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			if offsetErr != nil {
 				durableOffset = -1
 			}
-			// In flush-disabled / acks=0 mode (KAFSCALE_PRODUCE_SYNC_FLUSH=false)
-			// no flush fires for the buffered tail, so the metadata store's
-			// high-watermark (nextOffset) lags the records already acknowledged to
-			// the producer. The fetch handler bounds reads at the watermark, so a
-			// consumer would otherwise never request those acknowledged offsets.
-			// Raise the effective watermark to include the in-memory buffered tail
-			// so acknowledged records are consumable (read-after-ack). This is a
-			// non-durable visibility raise: those buffered records are lost on a
-			// broker restart (the buffer is in-memory; restore is segment-only). In
-			// the default flushOnAck=true path every acknowledged produce is already
-			// flushed, the buffer is empty at fetch time, and this is a no-op.
-			if req.IsolationLevel == 0 && !h.flushOnAck && offsetErr == nil {
-				if buffered := plog.BufferedHighWatermark(); buffered > nextOffset {
-					nextOffset = buffered
-				}
+			if offsetErr == nil {
+				nextOffset = h.visibleHighWatermark(plog, nextOffset, req.IsolationLevel)
 			}
+
 			errorCode := int16(protocol.NONE)
 			if offsetErr != nil {
 				if errors.Is(offsetErr, metadata.ErrUnknownTopic) {
@@ -2361,7 +2367,7 @@ func (h *handler) loadPartitionLog(ctx context.Context, topic string, partition 
 			if err != nil {
 				return nil, err
 			}
-			cfg := storage.PartitionLogOptions{PartitionLogConfig: h.logConfig}
+			cfg := storage.PartitionLogOptions{PartitionLogConfig: h.logConfig, TimeIndexIntervalBatches: h.timeIndexBatches}
 			if h.leaseManager != nil {
 				cfg.CheckOwnership = func() error {
 					if h.leaseManager.OwnershipToken(topic, partition) != token {
@@ -2539,6 +2545,7 @@ func newHandler(store metadata.Store, s3Client storage.S3Client, brokerInfo prot
 		brokerInfo:           brokerInfo,
 		logger:               logger.With("component", "handler"),
 		autoCreateTopics:     autoCreate,
+		timeIndexBatches:     parseEnvInt32("KAFSCALE_TIME_INDEX_INTERVAL_BATCHES", 128),
 		autoCreatePartitions: autoPartitions,
 		allowAdminAPIs:       allowAdminAPIs,
 		traceKafka:           traceKafka,
@@ -3322,4 +3329,11 @@ func (h *handler) updateLeasedLogOffsets(ctx context.Context, topic, storageTopi
 		}
 	}
 	return h.updateLogOffsets(ctx, topic, storageTopic, partition, lastOffset)
+}
+
+func (h *handler) visibleHighWatermark(log *storage.PartitionLog, durable int64, isolation int8) int64 {
+	if !h.flushOnAck && isolation == 0 {
+		return max(durable, log.BufferedHighWatermark())
+	}
+	return durable
 }

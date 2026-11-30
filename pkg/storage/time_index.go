@@ -18,6 +18,7 @@ package storage
 import (
 	"encoding/binary"
 	"fmt"
+	"github.com/twmb/franz-go/pkg/kgo"
 	"hash/crc32"
 	"sort"
 )
@@ -26,30 +27,57 @@ const timeIndexMagic = "TIDX"
 const timeIndexHeaderLen = 16
 const timeIndexEntryLen = 20
 
-// TimeIndexEntry maps a cumulative maximum timestamp to a batch boundary.
-// MaxTimestamp is nondecreasing even when producer timestamps arrive out of order.
 type TimeIndexEntry struct {
 	MaxTimestamp int64
 	Offset       int64
 	Position     int32
 }
 
-func appendTimeIndexEntry(entries []TimeIndexEntry, batch RecordBatch, position int32) []TimeIndexEntry {
-	timestamp := int64(binary.BigEndian.Uint64(batch.Bytes[35:43]))
-	if len(entries) > 0 {
-		timestamp = max(timestamp, entries[len(entries)-1].MaxTimestamp)
-	}
-	return append(entries, TimeIndexEntry{MaxTimestamp: timestamp, Offset: batch.BaseOffset, Position: position})
+const defaultTimeIndexIntervalBatches int32 = 128
+
+type timeIndexBuilder struct {
+	interval     int32
+	batches      int32
+	invalid      bool
+	entries      []TimeIndexEntry
+	decompressor kgo.Decompressor
 }
 
-// The original v1 offset index remains an unchanged prefix. Older readers ignore
-// this optional trailer; new readers accept legacy indexes without a trailer.
+func newTimeIndexBuilder(interval int32) *timeIndexBuilder {
+	if interval <= 0 {
+		interval = defaultTimeIndexIntervalBatches
+	}
+	return &timeIndexBuilder{interval: interval, decompressor: kgo.DefaultDecompressor()}
+}
+
+func (b *timeIndexBuilder) add(batch RecordBatch, position int32) {
+	if b.invalid {
+		return
+	}
+	timestamp, err := batchRecordMaxTimestamp(batch, b.decompressor)
+	if err != nil {
+		b.invalid = true
+		b.entries = nil
+		return
+	}
+	if len(b.entries) > 0 {
+		timestamp = max(timestamp, b.entries[len(b.entries)-1].MaxTimestamp)
+	}
+	// Each entry starts a window; its cumulative maximum includes the whole window.
+	if b.batches%b.interval == 0 {
+		b.entries = append(b.entries, TimeIndexEntry{MaxTimestamp: timestamp, Offset: batch.BaseOffset, Position: position})
+	} else {
+		b.entries[len(b.entries)-1].MaxTimestamp = timestamp
+	}
+	b.batches++
+}
+
 func appendTimeIndex(data []byte, entries []TimeIndexEntry, segmentCRC uint32) []byte {
 	start := len(data)
 	data = append(data, make([]byte, timeIndexHeaderLen+len(entries)*timeIndexEntryLen+4)...)
 	trailer := data[start:]
 	copy(trailer, timeIndexMagic)
-	binary.BigEndian.PutUint16(trailer[4:6], 1)
+	binary.BigEndian.PutUint16(trailer[4:6], 2)
 	binary.BigEndian.PutUint32(trailer[8:12], uint32(len(entries)))
 	binary.BigEndian.PutUint32(trailer[12:16], segmentCRC)
 	for i, entry := range entries {
@@ -74,7 +102,7 @@ func parseTimeIndex(data []byte, segmentCRC uint32) ([]TimeIndexEntry, error) {
 	if len(trailer) < timeIndexHeaderLen+4 || string(trailer[:4]) != timeIndexMagic {
 		return nil, fmt.Errorf("invalid time index header")
 	}
-	if binary.BigEndian.Uint16(trailer[4:6]) != 1 {
+	if binary.BigEndian.Uint16(trailer[4:6]) != 2 {
 		return nil, fmt.Errorf("unsupported time index version")
 	}
 	count := uint64(binary.BigEndian.Uint32(trailer[8:12]))
@@ -111,12 +139,11 @@ func equalTimeIndexes(a, b []TimeIndexEntry) bool {
 	return true
 }
 
-// timestampReadOffset skips segments whose maxima are too old, then binary
-// searches the first candidate batch. An absent index falls back to a scan.
 func (l *PartitionLog) timestampReadOffset(offset, target int64) int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, segment := range l.segments {
+	start := sort.Search(len(l.segments), func(i int) bool { return l.segments[i].lastOffset >= offset })
+	for _, segment := range l.segments[start:] {
 		if segment.lastOffset < offset {
 			continue
 		}
@@ -133,8 +160,6 @@ func (l *PartitionLog) timestampReadOffset(offset, target int64) int64 {
 	return offset
 }
 
-// Dense batch boundaries allow timestamp reads to fetch one candidate batch,
-// independently of the configured sparse offset-index interval.
 func timeIndexReadEntries(entries []TimeIndexEntry, offset int64) []*IndexEntry {
 	i := sort.Search(len(entries), func(i int) bool { return entries[i].Offset > offset }) - 1
 	if i < 0 {

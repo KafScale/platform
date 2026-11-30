@@ -25,12 +25,15 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-// Broker resources must go to that broker, even though proxy metadata exposes
-// a single node. Never fall back to an arbitrary broker for these resources.
+type describeConfigsGroup struct {
+	addr      string
+	indices   []int
+	resources []kmsg.DescribeConfigsRequestResource
+}
+
 func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protocol.RequestHeader, payload []byte, pool *connPool) ([]byte, error) {
 	ctx, stopWaiting := protocol.ContextUntilClientGone(ctx)
 	defer stopWaiting()
-
 	_, parsed, err := protocol.ParseRequest(payload)
 	if err != nil {
 		return nil, err
@@ -40,55 +43,90 @@ func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protoc
 		return nil, fmt.Errorf("expected DescribeConfigs request")
 	}
 	resp := kmsg.NewPtrDescribeConfigsResponse()
-	for _, resource := range req.Resources {
+	resp.Resources = make([]kmsg.DescribeConfigsResponseResource, len(req.Resources))
+	groups := make([]describeConfigsGroup, 0)
+	shared := -1
+	for i, resource := range req.Resources {
 		result := kmsg.NewDescribeConfigsResponseResource()
 		result.ResourceType, result.ResourceName = resource.ResourceType, resource.ResourceName
-		addr := ""
-		if resource.ResourceType == kmsg.ConfigResourceTypeBroker {
-			id, parseErr := strconv.ParseInt(resource.ResourceName, 10, 32)
-			if parseErr == nil && id >= 0 {
+		result.ErrorCode = protocol.UNKNOWN_SERVER_ERROR
+		resp.Resources[i] = result
+		if resource.ResourceType == kmsg.ConfigResourceTypeBroker && resource.ResourceName != "" {
+			addr := ""
+			id, err := strconv.ParseInt(resource.ResourceName, 10, 32)
+			if err == nil && id >= 0 {
 				addr = p.brokerIDToAddr(ctx, strconv.FormatInt(id, 10))
 			}
 			if addr == "" {
-				result.ErrorCode = protocol.INVALID_REQUEST
-				message := fmt.Sprintf("Unknown or unsupported broker id %q", resource.ResourceName)
-				result.ErrorMessage = &message
-				resp.Resources = append(resp.Resources, result)
+				resp.Resources[i].ErrorCode = protocol.INVALID_REQUEST
+				resp.Resources[i].ErrorMessage = kmsg.StringPtr(fmt.Sprintf("Unknown broker id %q", resource.ResourceName))
 				continue
 			}
+			groups = append(groups, describeConfigsGroup{addr: addr, indices: []int{i}, resources: []kmsg.DescribeConfigsRequestResource{resource}})
+		} else {
+			if shared < 0 {
+				shared = len(groups)
+				groups = append(groups, describeConfigsGroup{})
+			}
+			groups[shared].indices = append(groups[shared].indices, i)
+			groups[shared].resources = append(groups[shared].resources, resource)
 		}
-		var target string
+	}
+	for _, group := range groups {
 		var conn net.Conn
-		var err error
-		if addr == "" {
-			// Topic configs and unsupported resource types are forwarded
-			// so the broker performs authorization.
+		var target string
+		if group.addr == "" {
 			conn, target, err = p.connectBackend(ctx)
 		} else {
-			target = addr
-			conn, err = pool.Borrow(ctx, addr)
+			target = group.addr
+			conn, err = pool.Borrow(ctx, target)
 		}
 		if err != nil {
-			result.ErrorCode = protocol.REQUEST_TIMED_OUT
-		} else {
-			sub := *req
-			sub.Resources = []kmsg.DescribeConfigsRequestResource{resource}
-			reply, sendErr := p.sendToOwner(ctx, header, conn, target, &sub)
-			if sendErr != nil {
-				p.closeConn(conn, target)
-				result.ErrorCode = protocol.REQUEST_TIMED_OUT
-			} else {
-				pool.Return(target, conn)
-				described := reply.(*kmsg.DescribeConfigsResponse)
-				resp.ThrottleMillis = max(resp.ThrottleMillis, described.ThrottleMillis)
-				if len(described.Resources) != 1 || described.Resources[0].ResourceType != resource.ResourceType || described.Resources[0].ResourceName != resource.ResourceName {
-					result.ErrorCode = protocol.UNKNOWN_SERVER_ERROR
-				} else {
-					result = described.Resources[0]
+			for _, i := range group.indices {
+				resp.Resources[i].ErrorCode = protocol.REQUEST_TIMED_OUT
+			}
+			continue
+		}
+		sub := *req
+		sub.Resources = group.resources
+		reply, err := p.sendToOwner(ctx, header, conn, target, &sub)
+		if err != nil {
+			p.closeConn(conn, target)
+			for _, i := range group.indices {
+				resp.Resources[i].ErrorCode = protocol.REQUEST_TIMED_OUT
+			}
+			continue
+		}
+		pool.Return(target, conn)
+		described := reply.(*kmsg.DescribeConfigsResponse)
+		resp.ThrottleMillis = max(resp.ThrottleMillis, described.ThrottleMillis)
+		type resourceKey struct {
+			kind kmsg.ConfigResourceType
+			name string
+		}
+		pending := make(map[resourceKey][]int, len(group.indices))
+		for _, i := range group.indices {
+			key := resourceKey{req.Resources[i].ResourceType, req.Resources[i].ResourceName}
+			pending[key] = append(pending[key], i)
+		}
+		for _, result := range described.Resources {
+			key := resourceKey{result.ResourceType, result.ResourceName}
+			indices := pending[key]
+			if len(indices) == 0 {
+				continue
+			}
+			i := indices[0]
+			pending[key] = indices[1:]
+			if result.ErrorCode == 0 && result.ResourceType == kmsg.ConfigResourceTypeBroker {
+				for j := range result.Configs {
+					if result.Configs[j].Name == "advertised.listeners" {
+						result.Configs[j].Value = kmsg.StringPtr(net.JoinHostPort(p.advertisedHost, strconv.Itoa(int(p.advertisedPort))))
+					}
 				}
 			}
+			resp.Resources[i] = result
 		}
-		resp.Resources = append(resp.Resources, result)
+
 	}
 	return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
 }

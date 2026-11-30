@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ import (
 
 func TestTimeIndexPersistenceAndCompatibility(t *testing.T) {
 	batches := []RecordBatch{buildRecoveryBatch(0, 3000, []int64{0}), buildRecoveryBatch(1, 1000, []int64{0}), buildRecoveryBatch(2, 4000, []int64{0})}
-	artifact, err := BuildSegment(SegmentWriterConfig{IndexIntervalMessages: 1000}, batches, time.Now())
+	artifact, err := buildSegment(SegmentWriterConfig{IndexIntervalMessages: 1000}, batches, time.Now(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +132,7 @@ func TestTimeIndexSkipsS3SegmentsAndBatches(t *testing.T) {
 			ctx := context.Background()
 			s3 := &timestampProbeS3{MemoryS3Client: NewMemoryS3Client()}
 			cfg := PartitionLogConfig{Buffer: WriteBufferConfig{MaxBytes: 1 << 20}, Segment: SegmentWriterConfig{IndexIntervalMessages: 1000}}
-			log := NewPartitionLog("default", "times", 0, 0, s3, nil, cfg, nil, nil, nil)
+			log := NewPartitionLogWithOptions("default", "times", 0, 0, s3, nil, PartitionLogOptions{PartitionLogConfig: cfg, TimeIndexIntervalBatches: 1}, nil, nil, nil)
 			for i := 0; i < 3; i++ {
 				batches := []RecordBatch{buildRecoveryBatch(0, int64(i*1000+100), []int64{0}), buildRecoveryBatch(0, int64(i*1000+500), []int64{0})}
 				if _, err := log.AppendBatches(ctx, batches, true); err != nil {
@@ -139,12 +140,12 @@ func TestTimeIndexSkipsS3SegmentsAndBatches(t *testing.T) {
 				}
 			}
 			if restart {
-				log = NewPartitionLog("default", "times", 0, 0, s3, nil, cfg, nil, nil, nil)
+				log = NewPartitionLogWithOptions("default", "times", 0, 0, s3, nil, PartitionLogOptions{PartitionLogConfig: cfg, TimeIndexIntervalBatches: 1}, nil, nil, nil)
 				if _, err := log.RestoreFromS3(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if s3.indexReads != 3 {
-					t.Fatalf("time indexes not loaded from S3: %d", s3.indexReads)
+				if s3.indexReads != 0 {
+					t.Fatalf("restore unexpectedly downloaded sidecars: %d", s3.indexReads)
 				}
 			}
 			s3.reset()
@@ -171,6 +172,206 @@ func TestTimeIndexSkipsS3SegmentsAndBatches(t *testing.T) {
 			defer s3.mu.Unlock()
 			if len(s3.reads) != 0 {
 				t.Fatalf("future lookup read S3: %+v", s3.reads)
+			}
+		})
+	}
+}
+
+func TestSparseTimeIndexUsesRecordTimestamps(t *testing.T) {
+	for _, interval := range []int32{0, 1, 4} {
+		t.Run(fmt.Sprint(interval), func(t *testing.T) {
+			ctx := context.Background()
+			s3 := &timestampProbeS3{MemoryS3Client: NewMemoryS3Client()}
+			cfg := PartitionLogOptions{PartitionLogConfig: PartitionLogConfig{Buffer: WriteBufferConfig{MaxBytes: 1 << 20}}, TimeIndexIntervalBatches: interval}
+			log := NewPartitionLogWithOptions("default", "times", 0, 41, s3, nil, cfg, nil, nil, nil)
+			var batches []RecordBatch
+			for i := 0; i < 257; i++ {
+				batch := buildRecoveryBatch(0, int64(1000+i), []int64{0})
+				declared := int64(0)
+				if i%2 == 1 {
+					declared = math.MaxInt64
+				}
+				binary.BigEndian.PutUint64(batch.Bytes[35:43], uint64(declared))
+				binary.BigEndian.PutUint32(batch.Bytes[17:21], crc32Checksum(batch.Bytes[21:]))
+				batches = append(batches, batch)
+			}
+			if _, err := log.AppendBatches(ctx, batches, true); err != nil {
+				t.Fatal(err)
+			}
+			density := interval
+			if density == 0 {
+				density = defaultTimeIndexIntervalBatches
+			}
+			if got, want := len(log.timeIndexes[41]), (len(batches)+int(density)-1)/int(density); got != want {
+				t.Fatalf("entries %d, want %d", got, want)
+			}
+			for _, restored := range []bool{false, true} {
+				if restored {
+					log = NewPartitionLogWithOptions("default", "times", 0, 41, s3, nil, cfg, nil, nil, nil)
+					if _, err := log.RestoreFromS3(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				s3.reset()
+				offset, timestamp, err := log.OffsetForTimestamp(ctx, 1200)
+				if err != nil || offset != 241 || timestamp != 1200 {
+					t.Fatalf("sparse match: %d %d %v", offset, timestamp, err)
+				}
+				s3.mu.Lock()
+				reads := len(s3.reads)
+				s3.mu.Unlock()
+				if reads != 1 {
+					t.Fatalf("expected one sparse-window GET, got %d", reads)
+				}
+				s3.reset()
+				offset, timestamp, err = log.OffsetForTimestamp(ctx, 2000)
+				if err != nil || offset != -1 || timestamp != -1 {
+					t.Fatalf("future: %d %d %v", offset, timestamp, err)
+				}
+				s3.mu.Lock()
+				reads = len(s3.reads)
+				s3.mu.Unlock()
+				if reads != 0 {
+					t.Fatalf("untrusted MaxTimestamp caused %d downloads", reads)
+				}
+			}
+		})
+	}
+}
+
+type timestampGateS3 struct {
+	*MemoryS3Client
+	reached chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *timestampGateS3) DownloadSegment(ctx context.Context, key string, rng *ByteRange) ([]byte, error) {
+	blocked := false
+	if rng != nil {
+		s.once.Do(func() { close(s.reached); blocked = true })
+	}
+	if blocked {
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.MemoryS3Client.DownloadSegment(ctx, key, rng)
+}
+
+func TestTimestampLookupRacesFlushAndAppend(t *testing.T) {
+	for _, appendMore := range []bool{false, true} {
+		t.Run(fmt.Sprint(appendMore), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s3 := &timestampGateS3{MemoryS3Client: NewMemoryS3Client(), reached: make(chan struct{}), release: make(chan struct{})}
+			log := NewPartitionLog("default", "times", 0, 7, s3, nil, PartitionLogConfig{Buffer: WriteBufferConfig{MaxBytes: 1 << 20}}, nil, nil, nil)
+			if _, err := log.AppendBatches(ctx, []RecordBatch{buildRecoveryBatch(0, 100, []int64{0, 100})}, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := log.AppendBatch(ctx, buildRecoveryBatch(0, 300, []int64{0})); err != nil {
+				t.Fatal(err)
+			}
+			log.timeIndexes[7] = nil
+			target := int64(250)
+			if appendMore {
+				target = 350
+			}
+			type result struct {
+				offset, timestamp int64
+				err               error
+			}
+			done := make(chan result, 1)
+			go func() {
+				offset, timestamp, err := log.OffsetForTimestamp(ctx, target)
+				done <- result{offset, timestamp, err}
+			}()
+			select {
+			case <-s3.reached:
+			case <-ctx.Done():
+				t.Fatal("lookup did not reach S3")
+			}
+			if appendMore {
+				if _, err := log.AppendBatch(ctx, buildRecoveryBatch(0, 400, []int64{0})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := log.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			close(s3.release)
+			select {
+			case got := <-done:
+				wantOffset, wantTimestamp := int64(9), int64(300)
+				if appendMore {
+					wantOffset, wantTimestamp = -1, -1
+				}
+				if got.err != nil || got.offset != wantOffset || got.timestamp != wantTimestamp {
+					t.Fatalf("lookup raced flush: %+v, want %d %d", got, wantOffset, wantTimestamp)
+				}
+			case <-ctx.Done():
+				t.Fatal("lookup did not complete")
+			}
+			if appendMore {
+				if offset, ts, err := log.OffsetForTimestamp(ctx, 350); err != nil || offset != 10 || ts != 400 {
+					t.Fatalf("subsequent lookup: %d %d %v", offset, ts, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTimestampLookupSkipsMultipleSegments(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprint(restart), func(t *testing.T) {
+			ctx := context.Background()
+			s3 := &timestampProbeS3{MemoryS3Client: NewMemoryS3Client()}
+			cfg := PartitionLogOptions{PartitionLogConfig: PartitionLogConfig{Buffer: WriteBufferConfig{MaxBytes: 1 << 20}}, TimeIndexIntervalBatches: 2}
+			log := NewPartitionLogWithOptions("default", "times", 0, 100, s3, nil, cfg, nil, nil, nil)
+			for segment := 0; segment < 32; segment++ {
+				var batches []RecordBatch
+				for _, delta := range []int64{100, 400, 200, 300} {
+					batches = append(batches, buildRecoveryBatch(0, int64(segment)*1000+delta, []int64{0}))
+				}
+				if _, err := log.AppendBatches(ctx, batches, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if restart {
+				log = NewPartitionLogWithOptions("default", "times", 0, 100, s3, nil, cfg, nil, nil, nil)
+				if _, err := log.RestoreFromS3(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if s3.indexReads != 0 {
+					t.Fatalf("sidecar GETs: %d", s3.indexReads)
+				}
+			}
+			s3.reset()
+			offset, timestamp, err := log.OffsetForTimestamp(ctx, 30150)
+			if err != nil || offset != 221 || timestamp != 30400 {
+				t.Fatalf("multi-segment match: %d %d %v", offset, timestamp, err)
+			}
+			s3.mu.Lock()
+			reads := append([]timestampRangeRead(nil), s3.reads...)
+			s3.mu.Unlock()
+			if len(reads) != 1 || reads[0].key != log.segmentKey(220) || reads[0].rangeRead == nil || reads[0].rangeRead.Start != segmentHeaderLen {
+				t.Fatalf("irrelevant segment reads: %+v", reads)
+			}
+			batch := buildRecoveryBatch(0, 30100, []int64{0})
+			if reads[0].rangeRead.End-reads[0].rangeRead.Start+1 != int64(2*len(batch.Bytes)) {
+				t.Fatal("read beyond the candidate window")
+			}
+			s3.reset()
+			offset, timestamp, err = log.OffsetForTimestamp(ctx, 100000)
+			if err != nil || offset != -1 || timestamp != -1 {
+				t.Fatalf("future match: %d %d %v", offset, timestamp, err)
+			}
+			s3.mu.Lock()
+			defer s3.mu.Unlock()
+			if len(s3.reads) != 0 {
+				t.Fatalf("future lookup read %d segments", len(s3.reads))
 			}
 		})
 	}

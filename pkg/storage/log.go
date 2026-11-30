@@ -46,6 +46,7 @@ type PartitionLogConfig struct {
 // PartitionLogOptions adds lease fencing without changing the published config.
 type PartitionLogOptions struct {
 	PartitionLogConfig
+	TimeIndexIntervalBatches int32
 	// CheckOwnership fences handles retained across a lease handoff.
 	CheckOwnership func() error
 	// CommitOffsets publishes durable offsets while readers wait. It must not call this log.
@@ -382,7 +383,7 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 	if len(stagedBatches) == 0 {
 		return result, false, nil
 	}
-	artifact, err := BuildSegment(l.cfg.Segment, stagedBatches, time.Now())
+	artifact, err := buildSegment(l.cfg.Segment, stagedBatches, time.Now(), l.cfg.TimeIndexIntervalBatches)
 	if err != nil {
 		return nil, false, fmt.Errorf("build segment: %w", err)
 	}
@@ -558,32 +559,18 @@ func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxB
 	l.mu.Lock()
 	var seg segmentRange
 	found := false
-	segIdx := -1
 	var entries []*IndexEntry
-	for i, s := range l.segments {
-		if offset >= s.baseOffset && offset <= s.lastOffset {
-			seg = s
-			found = true
-			segIdx = i
-			entries = l.indexEntries[s.baseOffset]
-			if useTimeIndex && len(l.timeIndexes[s.baseOffset]) > 0 {
-				entries = timeIndexReadEntries(l.timeIndexes[s.baseOffset], offset)
-			}
-			break
-		}
-		// Offset falls in a gap before this segment — snap forward.
-		if s.baseOffset > offset {
-			seg = s
-			found = true
-			segIdx = i
-			offset = s.baseOffset
-			entries = l.indexEntries[s.baseOffset]
-			if useTimeIndex && len(l.timeIndexes[s.baseOffset]) > 0 {
-				entries = timeIndexReadEntries(l.timeIndexes[s.baseOffset], offset)
-			}
-			break
+	segIdx := sort.Search(len(l.segments), func(i int) bool { return l.segments[i].lastOffset >= offset })
+	if segIdx < len(l.segments) {
+		seg = l.segments[segIdx]
+		found = true
+		offset = max(offset, seg.baseOffset)
+		entries = l.indexEntries[seg.baseOffset]
+		if useTimeIndex && len(l.timeIndexes[seg.baseOffset]) > 0 {
+			entries = timeIndexReadEntries(l.timeIndexes[seg.baseOffset], offset)
 		}
 	}
+
 	if !found {
 		// Staged flushes leave accepted data in the live buffer until commit.
 		body := l.buffer.RecordsFrom(offset, maxBytes)
@@ -594,6 +581,10 @@ func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxB
 		return nil, ErrOffsetOutOfRange
 	}
 	l.mu.Unlock()
+	rangeMaxBytes := maxBytes
+	if useTimeIndex {
+		rangeMaxBytes = 1
+	}
 
 	var data []byte
 	ok := false
@@ -605,7 +596,7 @@ func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxB
 		if err := l.acquireS3(ctx); err != nil {
 			return nil, err
 		}
-		if rangeRead, rng := l.segmentRangeForOffset(seg, entries, offset, maxBytes); rangeRead {
+		if rangeRead, rng := l.segmentRangeForOffset(seg, entries, offset, rangeMaxBytes); rangeRead {
 			start := time.Now()
 			bytes, err := l.s3.DownloadSegment(ctx, l.segmentKey(seg.baseOffset), rng)
 			l.releaseS3()
@@ -636,7 +627,7 @@ func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxB
 	l.startPrefetch(ctx, segIdx+1)
 
 	if ok {
-		body, err := l.sliceCachedSegment(seg, entries, offset, maxBytes, data)
+		body, err := l.sliceCachedSegmentWithRange(seg, entries, offset, maxBytes, rangeMaxBytes, data)
 		if err != nil {
 			return nil, err
 		}
@@ -645,7 +636,7 @@ func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxB
 	if rangeReadUsed {
 		return limitRecordBatchesFromOffset(data, offset, maxBytes), nil
 	}
-	body, err := l.sliceCachedSegment(seg, entries, offset, maxBytes, data)
+	body, err := l.sliceCachedSegmentWithRange(seg, entries, offset, maxBytes, rangeMaxBytes, data)
 	if err != nil {
 		return nil, err
 	}
@@ -691,11 +682,11 @@ func (l *PartitionLog) startPrefetch(ctx context.Context, nextIndex int) {
 	}
 }
 
-func (l *PartitionLog) sliceCachedSegment(seg segmentRange, entries []*IndexEntry, offset int64, maxBytes int32, data []byte) ([]byte, error) {
+func (l *PartitionLog) sliceCachedSegmentWithRange(seg segmentRange, entries []*IndexEntry, offset int64, maxBytes, rangeMaxBytes int32, data []byte) ([]byte, error) {
 	if len(entries) == 0 {
 		return append([]byte(nil), limitRecordBatchesFromOffset(segmentBody(data), offset, maxBytes)...), nil
 	}
-	start, end := l.computeSegmentRange(seg, entries, offset, maxBytes)
+	start, end := l.computeSegmentRange(seg, entries, offset, rangeMaxBytes)
 	if start < 0 || end < start {
 		return nil, ErrOffsetOutOfRange
 	}

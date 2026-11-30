@@ -136,9 +136,6 @@ func TestRestoreSegmentIndexIO(t *testing.T) {
 			calls := 0
 			log := NewPartitionLog("default", "orders", 0, 5, s3, nil, PartitionLogConfig{}, nil, func(op string, _ time.Duration, err error) {
 				calls++
-				if op == "download_time_index" {
-					return
-				}
 				if op != "download_segment_rebuild_index" || errors.Is(err, injected) != failure {
 					t.Fatalf("op=%s err=%v", op, err)
 				}
@@ -151,11 +148,7 @@ func TestRestoreSegmentIndexIO(t *testing.T) {
 			} else if err != nil || len(entries) != 2 {
 				t.Fatalf("entries=%+v err=%v", entries, err)
 			}
-			expectedCalls := 2
-			if failure {
-				expectedCalls = 1
-			}
-			if calls != expectedCalls || !sem.TryAcquire(1) {
+			if calls != 1 || !sem.TryAcquire(1) {
 				t.Fatal("metrics missing or semaphore leaked")
 			}
 			sem.Release(1)
@@ -334,8 +327,8 @@ func TestRestoreDoesNotRequireSidecarAccess(t *testing.T) {
 	if last, err := log.RestoreFromS3(ctx); err != nil || last != 7 {
 		t.Fatalf("last=%d err=%v", last, err)
 	}
-	if s3.indexReads != 1 {
-		t.Fatal("restore must tolerate a failed optional time-index read")
+	if s3.indexReads != 0 {
+		t.Fatal("restore still reads an untrusted sidecar")
 	}
 	data, err := log.Read(ctx, 6, 0)
 	if err != nil || len(data) < 8 || binary.BigEndian.Uint64(data[:8]) != 5 {
