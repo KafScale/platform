@@ -32,6 +32,14 @@ KafScale keeps brokers stateless and moves processing into add-on services, so y
 - [Schema registry](/schema-registry/)
 - [Security](/security/)
 
+## Kafka tools
+
+- [How to work with Kafka tools and KafScale](/kafka-tools/): what tools see and which admin APIs work
+- [Kafka CLI](/kafka-tools/kafka-cli/)
+- [kcat](/kafka-tools/kcat/)
+- [Kpow](/kafka-tools/kpow/)
+- [Bento](/bento/)
+
 ## Reference
 
 - [Protocol](/protocol/)

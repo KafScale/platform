@@ -26,6 +26,10 @@ Or request the HTML URL with Accept: text/markdown once the Cloudflare Worker ro
 - [Latency and batching](https://kafscale.io/latency/): KafScale latency is S3 latency. How produce and fetch map to S3 requests, AWS published S3 latency figures with sources, producer batching settings, and the deliberate trade-offs (no compaction or transactions; nontransactional idempotent producers are supported since v2.1.0)
 - [Comparison](https://kafscale.io/comparison/): How KafScale compares with other Kafka-compatible platforms
 - [Migrate from WarpStream](https://kafscale.io/migrate-from-warpstream/): Move topics from WarpStream with a kaf-mirror dual run and cutover, and what KafScale does not support
+- [How to work with Kafka tools and KafScale](https://kafscale.io/kafka-tools/): Use the Kafka CLI, kcat, Kpow and other Kafka tools with KafScale. Why tools see one broker and replication factor 1 behind the proxy, and which admin APIs are supported
+- [How to work with the Kafka CLI and KafScale](https://kafscale.io/kafka-tools/kafka-cli/): kafka-topics, console producer and consumer, consumer groups, configs and offsets, with mTLS in a properties file
+- [How to work with kcat and KafScale](https://kafscale.io/kafka-tools/kcat/): Produce, consume and list metadata with kcat, including keys, headers, groups and mTLS
+- [How to work with Kpow and KafScale](https://kafscale.io/kafka-tools/kpow/): Run the free Kpow Community Edition UI against KafScale with an env file and mTLS, and what works today
 - [Bento with KafScale](https://kafscale.io/bento/): Run Bento pipelines against KafScale with the kafka_franz input and output
 - [Project overview](https://kafscale.io/overview/): What KafScale optimizes for, and what it leaves out
 - [Release notes](https://kafscale.io/releases/): Changes, upgrade notes and fixes for each release. Latest: [v2.1.0](https://kafscale.io/releases/v2.1.0/)

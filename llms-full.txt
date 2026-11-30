@@ -88,6 +88,12 @@ Both keep brokers stateless and put data in object storage. The differences:
 Migration guide (kaf-mirror dual run and cutover): https://kafscale.io/migrate-from-warpstream/
 Comparison with Kafka, Redpanda, WarpStream, AutoMQ and Bufstream: https://kafscale.io/comparison/
 
+## Which Kafka tools work with KafScale?
+
+KafScale speaks the Kafka protocol, so standard tools work through the KafScale proxy. Tested with v2.1.0: the Apache Kafka CLI 4.3.1 (topics, console producer and consumer, consumer groups, get-offsets, config describe), kcat 1.7.1 (produce, consume, metadata, groups) and Kpow Community Edition 97.1 (overview, topics, recent messages, produce, consumer lag). Behind the proxy, tools see one broker (node 0) and replication factor 1, because S3 provides durability. Create topics with an explicit partition count and replication factor 1. Not supported yet: IncrementalAlterConfigs (config edits from current tools), Kafka ACL APIs, CreateTopics v4+, DescribeLogDirs, DeleteRecords, quotas and transactions. Client authentication is mTLS at the proxy; SASL is not supported.
+
+Guides: https://kafscale.io/kafka-tools/
+
 ## Commercial support
 
 Commercial support and an enterprise version of KafScale are available from Scalytics as Lascaris: https://www.scalytics.io/lascaris
@@ -108,6 +114,10 @@ Commercial support and an enterprise version of KafScale are available from Scal
 - Release notes: https://kafscale.io/releases/ (latest: v2.1.0, https://kafscale.io/releases/v2.1.0/)
 - Local quick start: https://kafscale.io/local-quickstart/
 - Install the CLI: https://kafscale.io/cli-install/
+- Kafka tools (Kafka CLI, kcat, Kpow): https://kafscale.io/kafka-tools/
+- Kafka CLI with KafScale: https://kafscale.io/kafka-tools/kafka-cli/
+- kcat with KafScale: https://kafscale.io/kafka-tools/kcat/
+- Kpow with KafScale: https://kafscale.io/kafka-tools/kpow/
 
 ## Author
 
