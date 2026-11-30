@@ -340,14 +340,10 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				"attempt=0\n" +
 				"while [ $attempt -lt 15 ]; do\n" +
 				"  LATEST=\"\"\n" +
-				"  if LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$SNAPSHOT_BUCKET\" --prefix \"$PREFIX\" --query 'sort_by(Contents[?ends_with(Key, `.db`)] || `[]`, &Key)[-1].Key' --output json); then\n" +
-				"    if LATEST=$(printf '%s' \"$LISTING\" | " + snapshotKeyDecodeCommand + "); then\n" +
+				"  if LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$SNAPSHOT_BUCKET\" --prefix \"$PREFIX\" --delimiter / --query 'Contents[].[Key, LastModified]' --output json); then\n" +
+				"    if LATEST=$(printf '%s' \"$LISTING\" | python -c '" + snapshotPickScript + "' \"$PREFIX\" 0); then\n" +
 				"      LISTING_SUCCEEDED=1\n" +
 				"      DECODE_FAILED=0\n" +
-				"      case \"$LATEST\" in\n" +
-				"        *.db) ;;\n" +
-				"        *) LATEST=\"\" ;;\n" +
-				"      esac\n" +
 				"    else\n" +
 				"      DECODE_FAILED=1\n" +
 				"      LATEST=\"\"\n" +
@@ -375,11 +371,8 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				"if [ -z \"$LATEST\" ] && [ -n \"$LEGACY_SNAPSHOT_BUCKET\" ]; then\n" +
 				"  LEGACY_BASE=\"s3://$LEGACY_SNAPSHOT_BUCKET/$LEGACY_SNAPSHOT_PREFIX/\"\n" +
 				"  echo \"no snapshot found in $BASE; checking the location used before this release, $LEGACY_BASE, for snapshots from the last 7 days\"\n" +
-				"  if LEGACY_LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$LEGACY_SNAPSHOT_BUCKET\" --prefix \"$LEGACY_SNAPSHOT_PREFIX/\" --delimiter / --query 'Contents[?ends_with(Key, `.db`)].[Key, LastModified]' --output json) && LATEST=$(printf '%s' \"$LEGACY_LISTING\" | python -c '" + legacySnapshotPickScript + "'); then\n" +
-				"    case \"$LATEST\" in\n" +
-				"      *.db) DOWNLOAD_BUCKET=\"$LEGACY_SNAPSHOT_BUCKET\" ;;\n" +
-				"      *) LATEST=\"\" ;;\n" +
-				"    esac\n" +
+				"  if LEGACY_LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$LEGACY_SNAPSHOT_BUCKET\" --prefix \"$LEGACY_SNAPSHOT_PREFIX/\" --delimiter / --query 'Contents[].[Key, LastModified]' --output json) && LATEST=$(printf '%s' \"$LEGACY_LISTING\" | python -c '" + snapshotPickScript + "' \"$LEGACY_SNAPSHOT_PREFIX/\" 604800); then\n" +
+				"    if [ -n \"$LATEST\" ]; then DOWNLOAD_BUCKET=\"$LEGACY_SNAPSHOT_BUCKET\"; fi\n" +
 				"  else\n" +
 				"    LATEST=\"\"\n" +
 				"    echo \"could not read $LEGACY_BASE\" >&2\n" +
@@ -700,26 +693,33 @@ const snapshotCredentialsSelectScript = "kafscale_trim() {\n" +
 	"if [ -n \"$AWS_SESSION_TOKEN\" ]; then export AWS_SESSION_TOKEN; else unset AWS_SESSION_TOKEN; fi\n" +
 	"unset KS_ACCESS KS_SECRET KS_TOKEN KS_PAIR_TOKEN PAIR_ACCESS PAIR_SECRET PAIR_TOKEN\n"
 
-const legacySnapshotPickScript = `import calendar, json, re, sys, time
+const snapshotPickScript = `import calendar, json, re, sys, time
+prefix = sys.argv[1]
+if sys.version_info[0] == 2:
+    prefix = prefix.decode("utf-8")
+max_age = int(sys.argv[2])
+cutoff = time.time() - max_age
 rows = json.load(sys.stdin)
 assert rows is None or isinstance(rows, list)
-cutoff = time.time() - 7 * 24 * 3600
 latest = ""
 for row in rows or []:
     assert isinstance(row, list) and len(row) == 2
     key, modified = row
-    match = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$", modified)
-    assert match
-    seconds = calendar.timegm(time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S"))
-    zone = match.group(3)
-    if zone and zone != "Z":
-        offset = int(zone[1:3]) * 3600 + int(zone[-2:]) * 60
-        seconds = seconds - offset if zone[0] == "+" else seconds + offset
-    if seconds >= cutoff and key.endswith(".db") and key > latest:
+    if not key.startswith(prefix) or not re.match(r"[0-9]{14}\.db\Z", key[len(prefix):]):
+        continue
+    if max_age:
+        match = re.match(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})?\Z", modified)
+        assert match
+        seconds = calendar.timegm(time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S"))
+        zone = match.group(3)
+        if zone and zone != "Z":
+            offset = int(zone[1:3]) * 3600 + int(zone[-2:]) * 60
+            seconds = seconds - offset if zone[0] == "+" else seconds + offset
+        if seconds < cutoff:
+            continue
+    if key > latest:
         latest = key
 sys.stdout.write(latest.encode("utf-8") if sys.version_info[0] == 2 else latest)`
-
-const snapshotKeyDecodeCommand = "python -c 'import json,sys; key=json.load(sys.stdin); assert key is None or isinstance(key, type(u\"\")); sys.stdout.write((key.encode(\"utf-8\") if sys.version_info[0] == 2 else key) if key is not None else \"\")'"
 
 func snapshotCredentialsScript(cluster *kafscalev1.KafscaleCluster) string {
 	if s3env.Trim(cluster.Spec.S3.CredentialsSecretRef) == "" {

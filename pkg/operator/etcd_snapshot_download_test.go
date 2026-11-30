@@ -95,7 +95,26 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 		{name: "failures_then_snapshot", prefix: "snap", raw: `"snap/partial.db"`, failures: 2, exit: 1, objects: objects("snap/", false), want: "snap/" + newer, calls: 3},
 		{name: "multiple_keys", prefix: "snap", raw: "snap/a.db\nsnap/b.db", calls: 15, wantError: "could not decode snapshot listing"},
 		{name: "multiple_json_keys", prefix: "snap", raw: `["snap/a.db","snap/b.db"]`, calls: 15, wantError: "could not decode snapshot listing"},
-		{name: "invalid_suffix", prefix: "snap", raw: `"snap/a.db.sha256"`, calls: 15, legacyCalls: 1},
+		{name: "single_json_key", prefix: "snap", raw: `"snap/20261101000000.db"`, calls: 15, wantError: "could not decode snapshot listing"},
+		{name: "non_string_key", prefix: "snap", raw: `[[20261101000000, "2026-11-07T00:00:00Z"]]`, calls: 15, wantError: "could not decode snapshot listing"},
+		{name: "non_timestamp_keys_ignored", prefix: "snap", want: "snap/" + older, calls: 1, objects: []map[string]string{
+			{"Key": "snap/" + older, "LastModified": "2026-11-01T00:00:00Z"},
+			{"Key": "snap/zzz.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/backup.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/manual/20991231235959.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/20991231235959.db.sha256", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/2099123123595.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/209912312359590.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/x20991231235959.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/20991231235959.DB", "LastModified": "2026-11-07T00:00:00Z"},
+		}},
+		{name: "only_non_timestamp_keys", prefix: "snap", calls: 15, legacyCalls: 1, objects: []map[string]string{
+			{"Key": "snap/zzz.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/manual/20991231235959.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/20261101000000.db.sha256", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/2026110100000.db", "LastModified": "2026-11-07T00:00:00Z"},
+			{"Key": "snap/202611010000000.db", "LastModified": "2026-11-07T00:00:00Z"},
+		}},
 		{name: "missing_python", prefix: "snap", missingPython: true, wantError: "python is required to decode etcd snapshot listings"},
 		{name: "broken_python", prefix: "snap", brokenPython: true, calls: 15, wantError: "could not decode snapshot listing"},
 		{name: "malformed_successful_listing", prefix: "snap", raw: `{broken`, calls: 15, wantError: "could not decode snapshot listing"},
@@ -104,11 +123,24 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 		{name: "empty_bucket", prefix: "snap", calls: 15, legacyCalls: 1},
 		{name: "no_snapshots", prefix: "snap", objects: []map[string]string{{"Key": "snap/health/check.txt", "LastModified": "2026-11-07"}}, calls: 15, legacyCalls: 1},
 		{name: "literal_metacharacters", prefix: "s[nap].*+?$^(x)|'`", objects: objects("s[nap].*+?$^(x)|'`/", false), want: "s[nap].*+?$^(x)|'`/" + newer, calls: 1},
-		{name: "key_whitespace_unicode", prefix: "snap", objects: []map[string]string{{"Key": "snap/sub dir/quote\"tab\tline\né.db", "LastModified": "2026-11-07"}}, want: "snap/sub dir/quote\"tab\tline\né.db", calls: 1},
+		{name: "key_whitespace_unicode", prefix: "snap", calls: 15, legacyCalls: 1, objects: []map[string]string{
+			{"Key": "snap/sub dir/quote\"tab\tline\né.db", "LastModified": "2026-11-07"},
+			{"Key": "snap/quote\"tab\tline\né.db", "LastModified": "2026-11-07"},
+			{"Key": "snap/２０２６１１０１００００００.db", "LastModified": "2026-11-07"},
+		}},
 		{name: "empty_prefix", objects: objects("", false), want: newer, calls: 1},
 		{name: "legacy_newest_key_direct_child", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/20261125000000.db", legacy: append(
 			legacy("20261124000000.db", modified(time.Hour, cliLayout), "20261125000000.db", modified(2*time.Hour, cliLayout), "20261125000000.db.sha256", modified(time.Hour, cliLayout)),
 			map[string]string{"Key": "etcd-snapshots/other/demo/20261129000000.db", "LastModified": modified(time.Hour, cliLayout)})},
+		{name: "legacy_non_timestamp_keys_ignored", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/20261124000000.db", legacy: legacy(
+			"20261124000000.db", modified(time.Hour, cliLayout),
+			"zzz.db", modified(time.Hour, cliLayout),
+			"backup.db", modified(time.Hour, cliLayout),
+			"20991231235959.db.sha256", modified(time.Hour, cliLayout),
+			"2099123123595.db", modified(time.Hour, cliLayout),
+			"209912312359590.db", modified(time.Hour, cliLayout),
+		)},
+		{name: "legacy_non_timestamp_bad_time_ignored", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/20261124000000.db", legacyRaw: `[["etcd-snapshots/20261124000000.db", "` + modified(time.Hour, cliLayout) + `"], ["etcd-snapshots/backup.db", "yesterday"]]`},
 		{name: "legacy_nested_only", prefix: "snap", calls: 15, legacyCalls: 1, legacy: []map[string]string{{"Key": "etcd-snapshots/other/demo/20261129000000.db", "LastModified": modified(time.Hour, cliLayout)}}},
 		{name: "legacy_all_stale", prefix: "snap", calls: 15, legacyCalls: 1, legacy: legacy("20261101000000.db", modified(8*24*time.Hour, cliLayout), "20261102000000.db", modified(7*24*time.Hour+time.Minute, cliLayout))},
 		{name: "legacy_stale_newer_key_ignored", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/20261101000000.db", legacy: legacy("20261101000000.db", modified(6*24*time.Hour, cliLayout), "20261102000000.db", modified(8*24*time.Hour, cliLayout))},
@@ -260,10 +292,15 @@ if "cp" in args:
     (root / "copied.json").write_text(json.dumps(args[args.index("cp")+1:]))
     sys.exit(0)
 assert "list-objects-v2" in args
+assert option("--delimiter") == "/"
+assert option("--query") == "Contents[].[Key, LastModified]"
+assert option("--output") == "json"
+assert "--no-paginate" not in args and "--max-items" not in args
+def direct_children(items, prefix):
+    rows = [[o["Key"], o["LastModified"]] for o in (items or []) if o["Key"].startswith(prefix) and "/" not in o["Key"][len(prefix):]]
+    return rows if rows else None
 if option("--bucket") == "old-backups":
     assert option("--prefix") == "etcd-snapshots/"
-    assert option("--delimiter") == "/"
-    assert option("--output") == "json"
     legacy_counter = root / "legacy_calls"
     legacy_counter.write_text(str(int(legacy_counter.read_text()) + 1 if legacy_counter.exists() else 1))
     if fixture["legacy_exit"]:
@@ -272,9 +309,7 @@ if option("--bucket") == "old-backups":
     if fixture["legacy_raw"]:
         print(fixture["legacy_raw"])
         sys.exit(0)
-    assert option("--query") == "Contents[?ends_with(Key, " + chr(96) + ".db" + chr(96) + ")].[Key, LastModified]"
-    children = [[o["Key"], o["LastModified"]] for o in (fixture["legacy"] or []) if "/" not in o["Key"][len("etcd-snapshots/"):] and o["Key"].endswith(".db")]
-    print(json.dumps(children if children else None))
+    print(json.dumps(direct_children(fixture["legacy"], "etcd-snapshots/")))
     sys.exit(0)
 assert option("--bucket") == "backups"
 prefix = fixture["prefix"] + ("/" if fixture["prefix"] else "")
@@ -284,25 +319,10 @@ count = int(counter.read_text()) + 1 if counter.exists() else 1
 counter.write_text(str(count))
 if count <= fixture["failures"]:
     if fixture["raw"]:
-        print(fixture["raw"] if option("--output") == "json" else prefix + "partial.db")
+        print(fixture["raw"])
     sys.exit(fixture["exit"])
 if fixture["raw"] and not fixture["failures"]:
     print(fixture["raw"])
     sys.exit(0)
-objects = [o for o in (fixture["objects"] or []) if o["Key"].startswith(prefix)]
-query = option("--query")
-def select(items):
-    if query == "Contents[].Key":
-        return [o["Key"] for o in items]
-    assert "ends_with(Key, " + chr(96) + ".db" + chr(96) + ")" in query
-    assert "sort_by(" in query and "&Key)" in query and "[-1].Key" in query
-    snapshots = [o for o in items if o["Key"].endswith(".db")]
-    return sorted(snapshots, key=lambda o:o["Key"])[-1]["Key"] if snapshots else None
-if option("--output") == "json":
-    assert "--no-paginate" not in args and "--max-items" not in args
-    print(json.dumps(select(objects)))
-else:
-    for page in [objects[i:i+1000] for i in range(0, len(objects), 1000)] or [[]]:
-        value = select(page)
-        print("\t".join(value) if isinstance(value,list) else value if value is not None else "None")
+print(json.dumps(direct_children(fixture["objects"], prefix)))
 `
