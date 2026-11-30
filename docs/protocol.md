@@ -86,17 +86,40 @@ Responses include resolved partition counts, replication factor, and the
 configs just written from v5, plus the created topic ID in v7. `validateOnly`
 resolves and validates defaults without creating a topic or allocating an ID.
 A denied config read permission uses the separate topic config error field; a
-successful creation remains successful. Creation accepts `retention.ms`,
-`retention.bytes`, and `segment.bytes` with the same validation as
-`AlterConfigs`. `segment.bytes` must be between 14 and 2147483647, as in Kafka.
-Topic metadata and overrides commit together.
-Unknown configs, invalid values and manual assignments return validation errors.
+successful creation remains successful.
 
-The replication factor may be from 1 up to the number of live brokers, or -1
-for the default from v4. KafScale keeps one copy of each partition in S3, so it
-stores and reports a replication factor of 1. A larger replication factor, or
-any create when no broker is registered, returns `INVALID_REPLICATION_FACTOR`
-with the same message for real and `validateOnly` requests. Every occurrence of
+Topic configs at creation:
+
+- Stored: `retention.ms`, `retention.bytes` and `segment.bytes`, with the same
+  validation as `AlterConfigs`. CreateTopics and `AlterConfigs` both require
+  `segment.bytes` to be between 14 and 2147483647, as in Kafka. Topic metadata and overrides commit
+  together.
+- Accepted and ignored: `cleanup.policy=delete`,
+  `message.timestamp.type=CreateTime` and `min.insync.replicas` set to an
+  integer of at least 1. They match what KafScale already does, so they are
+  not stored and not listed in the response. `AlterConfigs` still rejects them.
+- Rejected with `INVALID_CONFIG`: `cleanup.policy` with `compact`, including
+  `compact,delete`, because KafScale removes data only by retention;
+  `message.timestamp.type=LogAppendTime`; any other config; invalid values;
+  a config set twice. Manual replica assignments return
+  `INVALID_REPLICA_ASSIGNMENT`.
+
+Kafka Streams repartition topics are created with `cleanup.policy=delete`,
+`segment.bytes=52428800`, `retention.ms=-1` and
+`message.timestamp.type=CreateTime`, so Streams can create them. Streams then
+purges them with `DeleteRecords`, which KafScale does not support, so their data
+stays until the topic is deleted. Streams changelog topics, the Kafka Connect
+config, offset and status topics and the Schema Registry `_schemas` topic are
+created with `cleanup.policy=compact`. Those creates still fail, so stateful
+Streams applications, Kafka Connect and Schema Registry cannot create their
+internal topics on KafScale.
+
+The replication factor may be from 1 up to the number of registered brokers,
+or -1 for the default from v4. KafScale keeps one copy of each partition in S3,
+so it stores and reports a replication factor of 1. A larger replication
+factor, or any create when no broker is registered, returns
+`INVALID_REPLICATION_FACTOR` with the same message for real and `validateOnly`
+requests. Every occurrence of
 a duplicated topic name returns `INVALID_REQUEST` without creating that topic.
 
 A positive request timeout bounds metadata operations and returns
@@ -105,12 +128,16 @@ creates the topic without a request deadline.
 
 Proxies intersect CreateTopics support with every available broker during
 ApiVersions negotiation. Mixed v2/v7 broker deployments therefore advertise v2
-until all backends support newer versions. The proxy caches the result for
+until all backends support newer versions. The first ApiVersions request after
+the proxy starts waits for the first probe, up to 5 seconds. Concurrent first
+requests share that probe. The proxy caches the result for
 `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC` (default 60 seconds) and refreshes it in
-the background, so client ApiVersions requests do not wait for the probes. If a
-refresh fails, the proxy keeps the last known version and retries after
-`KAFSCALE_PROXY_BACKEND_BACKOFF_MS`. If no probe has succeeded yet, CreateTopics
-is omitted from the response.
+the background, so later ApiVersions requests do not wait. If any broker cannot
+be probed, the proxy keeps the last version it read and retries after
+`KAFSCALE_PROXY_BACKEND_BACKOFF_MS`. With no successful probe yet, or after five
+cache periods without one, it advertises CreateTopics v0 to v2, which every
+KafScale broker supports. A broker that does not list CreateTopics at all
+removes CreateTopics from the response.
 
 A broker with a fresh metadata store starts with no topics. Application topics,
 including `orders`, must be explicitly created or auto-created through a permitted

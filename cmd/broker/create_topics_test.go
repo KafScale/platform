@@ -487,3 +487,95 @@ func TestCreateTopicsSegmentBytesBounds(t *testing.T) {
 		}
 	}
 }
+
+func createTopicConfigs(pairs ...string) []kmsg.CreateTopicsRequestTopicConfig {
+	configs := make([]kmsg.CreateTopicsRequestTopicConfig, 0, len(pairs)/2)
+	for i := 0; i < len(pairs); i += 2 {
+		configs = append(configs, kmsg.CreateTopicsRequestTopicConfig{Name: pairs[i], Value: kmsg.StringPtr(pairs[i+1])})
+	}
+	return configs
+}
+
+func TestCreateTopicsAcceptsStreamsRepartitionConfigs(t *testing.T) {
+	for _, configs := range [][]kmsg.CreateTopicsRequestTopicConfig{
+		createTopicConfigs("cleanup.policy", "delete", "segment.bytes", "52428800", "retention.ms", "-1", "message.timestamp.type", "CreateTime"),
+		createTopicConfigs("cleanup.policy", "delete", "message.timestamp.type", "CreateTime", "min.insync.replicas", "2"),
+	} {
+		for _, dry := range []bool{false, true} {
+			store := metadata.NewInMemoryStore(defaultMetadata())
+			h := newTestHandler(store)
+			t.Cleanup(h.coordinator.Stop)
+			req := kmsg.NewPtrCreateTopicsRequest()
+			req.ValidateOnly = dry
+			req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "app-repartition", NumPartitions: 3, ReplicationFactor: -1, Configs: configs}}
+			result := createTopicsWireResponse(t, h, 7, req).Topics[0]
+			if result.ErrorCode != 0 || topicExists(t, context.Background(), store, "app-repartition") == dry {
+				t.Fatal(configs, dry, result)
+			}
+			reported := make(map[string]string)
+			for _, config := range result.Configs {
+				reported[config.Name] = *config.Value
+			}
+			if _, ok := reported["cleanup.policy"]; ok || len(reported) != 3 {
+				t.Fatal(reported)
+			}
+		}
+	}
+}
+
+func TestCreateTopicsRejectsUnsupportedCompatibilityConfigs(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, message string
+	}{
+		{"cleanup.policy", "compact", "cleanup.policy=compact is not supported"},
+		{"cleanup.policy", "compact,delete", "cleanup.policy=compact is not supported"},
+		{"cleanup.policy", "delete, compact", "cleanup.policy=compact is not supported"},
+		{"cleanup.policy", "remove", "only delete is accepted"},
+		{"message.timestamp.type", "LogAppendTime", "KafScale stores CreateTime"},
+		{"min.insync.replicas", "0", "at least 1"},
+		{"min.insync.replicas", "two", "at least 1"},
+	} {
+		for _, dry := range []bool{false, true} {
+			store := metadata.NewInMemoryStore(defaultMetadata())
+			h := newTestHandler(store)
+			t.Cleanup(h.coordinator.Stop)
+			req := kmsg.NewPtrCreateTopicsRequest()
+			req.ValidateOnly = dry
+			req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "connect-configs", NumPartitions: 1, ReplicationFactor: 1, Configs: createTopicConfigs(tc.name, tc.value)}}
+			result := createTopicsWireResponse(t, h, 7, req).Topics[0]
+			if result.ErrorCode != kerr.InvalidConfig.Code || result.ErrorMessage == nil || !strings.Contains(*result.ErrorMessage, tc.message) || topicExists(t, context.Background(), store, "connect-configs") {
+				t.Fatal(tc, result)
+			}
+		}
+	}
+}
+
+func TestAlterConfigsSegmentBytesBounds(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		code  int16
+	}{
+		{"13", protocol.INVALID_CONFIG}, {"14", protocol.NONE}, {"2147483647", protocol.NONE}, {"2147483648", protocol.INVALID_CONFIG},
+	} {
+		store := metadata.NewInMemoryStore(defaultMetadata())
+		h := newTestHandler(store)
+		t.Cleanup(h.coordinator.Stop)
+		if _, err := store.CreateTopic(context.Background(), metadata.TopicSpec{Name: "segments", NumPartitions: 1, ReplicationFactor: 1}); err != nil {
+			t.Fatal(err)
+		}
+		req := kmsg.NewPtrAlterConfigsRequest()
+		req.Resources = []kmsg.AlterConfigsRequestResource{{ResourceType: kmsg.ConfigResourceTypeTopic, ResourceName: "segments", Configs: []kmsg.AlterConfigsRequestResourceConfig{{Name: "segment.bytes", Value: kmsg.StringPtr(tc.value)}}}}
+		payload, err := h.Handle(context.Background(), &protocol.RequestHeader{APIKey: protocol.APIKeyAlterConfigs, APIVersion: 1}, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := decodeKmsgResponse(t, 1, payload, kmsg.NewPtrAlterConfigsResponse)
+		cfg, err := store.FetchTopicConfig(context.Background(), "segments")
+		if err != nil || len(resp.Resources) != 1 || resp.Resources[0].ErrorCode != tc.code {
+			t.Fatal(tc.value, resp, err)
+		}
+		if stored := strconv.FormatInt(cfg.SegmentBytes, 10) == tc.value; stored != (tc.code == protocol.NONE) {
+			t.Fatal(tc.value, cfg.SegmentBytes)
+		}
+	}
+}

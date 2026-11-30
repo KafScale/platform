@@ -20,6 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/KafScale/platform/v2/pkg/acl"
 	metadatapb "github.com/KafScale/platform/v2/pkg/gen/metadata"
@@ -76,22 +79,78 @@ func (h *handler) createTopicResponseConfigs(ctx context.Context, header *protoc
 	}
 }
 
-const minSegmentBytes = 14
+const (
+	minSegmentBytes         = 14
+	configCleanupPolicy     = "cleanup.policy"
+	configTimestampType     = "message.timestamp.type"
+	configMinInsyncReplicas = "min.insync.replicas"
+)
 
 type topicConfigCreator interface {
 	CreateTopicWithConfig(context.Context, metadata.TopicSpec, *metadatapb.TopicConfig) (*protocol.MetadataTopic, error)
 }
 
-func createTopicConfig(topic kmsg.CreateTopicsRequestTopic) (*metadatapb.TopicConfig, *kerr.Error) {
+func createTopicConfig(topic kmsg.CreateTopicsRequestTopic) (*metadatapb.TopicConfig, bool, *kerr.Error) {
 	cfg := &metadatapb.TopicConfig{Name: topic.Topic, RetentionMs: -1, RetentionBytes: -1}
 	seen := make(map[string]bool, len(topic.Configs))
+	overrides := false
 	for _, entry := range topic.Configs {
-		if seen[entry.Name] || !applyTopicConfig(cfg, entry.Name, entry.Value) {
-			return nil, &kerr.Error{Code: kerr.InvalidConfig.Code, Message: fmt.Sprintf("invalid or unsupported topic config %q", entry.Name)}
+		if seen[entry.Name] {
+			return nil, false, invalidTopicConfig(fmt.Sprintf("topic config %q is set more than once", entry.Name))
 		}
 		seen[entry.Name] = true
+		if ignored, invalid := checkIgnoredCreateConfig(entry.Name, entry.Value); invalid != nil {
+			return nil, false, invalid
+		} else if ignored {
+			continue
+		}
+		if !applyTopicConfig(cfg, entry.Name, entry.Value) {
+			return nil, false, invalidTopicConfig(fmt.Sprintf("invalid or unsupported topic config %q", entry.Name))
+		}
+		overrides = true
 	}
-	return cfg, nil
+	return cfg, overrides, nil
+}
+
+func invalidTopicConfig(message string) *kerr.Error {
+	return &kerr.Error{Code: kerr.InvalidConfig.Code, Message: message}
+}
+
+func checkIgnoredCreateConfig(name string, input *string) (bool, *kerr.Error) {
+	switch name {
+	case configCleanupPolicy, configTimestampType, configMinInsyncReplicas:
+	default:
+		return false, nil
+	}
+	if input == nil {
+		return true, invalidTopicConfig(fmt.Sprintf("topic config %q has no value", name))
+	}
+	value := *input
+	switch name {
+	case configCleanupPolicy:
+		policies := strings.Split(value, ",")
+		for i := range policies {
+			policies[i] = strings.TrimSpace(policies[i])
+		}
+		if slices.Contains(policies, "compact") {
+			return true, invalidTopicConfig("cleanup.policy=compact is not supported; KafScale removes data only by retention")
+		}
+		for _, policy := range policies {
+			if policy != "delete" {
+				return true, invalidTopicConfig(fmt.Sprintf("cleanup.policy %q is not supported; only delete is accepted", value))
+			}
+		}
+	case configTimestampType:
+		if strings.TrimSpace(value) != "CreateTime" {
+			return true, invalidTopicConfig(fmt.Sprintf("message.timestamp.type %q is not supported; KafScale stores CreateTime", value))
+		}
+	case configMinInsyncReplicas:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 32)
+		if err != nil || parsed < 1 {
+			return true, invalidTopicConfig(fmt.Sprintf("min.insync.replicas %q must be an integer of at least 1", value))
+		}
+	}
+	return true, nil
 }
 
 func applyTopicConfig(cfg *metadatapb.TopicConfig, name string, input *string) bool {
@@ -130,7 +189,7 @@ func (h *handler) createTopicResult(ctx context.Context, header *protocol.Reques
 		result.ErrorCode, result.ErrorMessage = invalid.Code, kmsg.StringPtr(invalid.Error())
 		return
 	}
-	cfg, invalid := createTopicConfig(topic)
+	cfg, overrides, invalid := createTopicConfig(topic)
 	if invalid != nil {
 		result.ErrorCode, result.ErrorMessage = invalid.Code, kmsg.StringPtr(invalid.Error())
 		return
@@ -143,7 +202,7 @@ func (h *handler) createTopicResult(ctx context.Context, header *protocol.Reques
 	case err != nil:
 	case dry:
 		err = h.validateCreateTopic(ctx, topic)
-	case len(topic.Configs) == 0:
+	case !overrides:
 		created, err = h.store.CreateTopic(ctx, spec)
 	default:
 		if creator, ok := h.store.(topicConfigCreator); ok {

@@ -117,8 +117,9 @@ func TestProxyCreateTopicsVersionTracksBackends(t *testing.T) {
 	for _, tc := range []struct {
 		versions []int16
 		want     int16
+		dials    int32
 	}{
-		{[]int16{2, 7}, 2}, {[]int16{7, 7}, 7}, {[]int16{3, 5}, 3}, {[]int16{7, -1}, -1}, {[]int16{7, -2}, -1},
+		{[]int16{2, 7}, 2, 2}, {[]int16{7, 7}, 7, 2}, {[]int16{3, 5}, 3, 2}, {[]int16{7, -1}, -1, 2}, {[]int16{7, -2}, 2, 2}, {[]int16{-2, -2}, 2, 1},
 	} {
 		t.Run(fmt.Sprint(tc.versions), func(t *testing.T) {
 			p, backends := newCreateTopicsVersionProxy(tc.versions...)
@@ -129,8 +130,8 @@ func TestProxyCreateTopicsVersionTracksBackends(t *testing.T) {
 					t.Fatalf("advertised=%d want=%d", got, tc.want)
 				}
 			}
-			if backends.dials.Load() != int32(len(tc.versions)) {
-				t.Fatalf("probed %d times, want one probe per backend", backends.dials.Load())
+			if backends.dials.Load() != tc.dials {
+				t.Fatalf("probed %d times, want %d", backends.dials.Load(), tc.dials)
 			}
 		})
 	}
@@ -231,4 +232,34 @@ func TestProxyCreateTopicsVersionProbesWithClientIdentity(t *testing.T) {
 			t.Fatalf("probe principal=%q want %q", got, want)
 		}
 	}
+}
+
+func TestProxyCreateTopicsVersionFallsBackWhenStale(t *testing.T) {
+	p, backends := newCreateTopicsVersionProxy(-2)
+	now := time.Unix(1000, 0)
+	p.createTopicsCache.now = func() time.Time { return now }
+	spawned := make(chan func(), 1)
+	p.createTopicsCache.spawn = func(fn func()) { spawned <- fn }
+	refreshAfter := func(d time.Duration, want int16) {
+		t.Helper()
+		now = now.Add(d)
+		advertisedCreateTopicsVersion(t, p)
+		(<-spawned)()
+		if got := advertisedCreateTopicsVersion(t, p); got != want {
+			t.Fatalf("advertised=%d want=%d", got, want)
+		}
+	}
+	if got := advertisedCreateTopicsVersion(t, p); got != createTopicsFallbackVersion {
+		t.Fatalf("cold start advertised=%d", got)
+	}
+	backends.set("0", 7)
+	refreshAfter(time.Second, 7)
+	backends.set("0", -2)
+	for elapsed := time.Minute; elapsed < 5*time.Minute; elapsed += time.Minute {
+		refreshAfter(time.Minute, 7)
+	}
+	refreshAfter(time.Minute, createTopicsFallbackVersion)
+	refreshAfter(time.Second, createTopicsFallbackVersion)
+	backends.set("0", 5)
+	refreshAfter(time.Second, 5)
 }

@@ -25,17 +25,23 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
-const createTopicsVersionFlight = "create-topics-version"
+const (
+	createTopicsVersionFlight   = "create-topics-version"
+	createTopicsFallbackVersion = int16(2)
+	createTopicsStaleTTLs       = 5
+)
 
 type createTopicsVersionCache struct {
-	mu         sync.Mutex
-	known      bool
-	version    int16
-	expires    time.Time
-	refreshing bool
-	now        func() time.Time
-	spawn      func(func())
-	dial       func(context.Context, string) (net.Conn, error)
+	mu          sync.Mutex
+	known       bool
+	version     int16
+	succeeded   bool
+	lastSuccess time.Time
+	expires     time.Time
+	refreshing  bool
+	now         func() time.Time
+	spawn       func(func())
+	dial        func(context.Context, string) (net.Conn, error)
 }
 
 func (c *createTopicsVersionCache) clock() time.Time {
@@ -69,7 +75,7 @@ func (p *proxy) createTopicsVersionRetry() time.Duration {
 
 func (p *proxy) createTopicsVersion(ctx context.Context) int16 {
 	if p.store == nil && len(p.backends) == 0 {
-		return 2
+		return protocol.CreateTopicsMaxVersion
 	}
 	c := &p.createTopicsCache
 	c.mu.Lock()
@@ -100,15 +106,18 @@ func (p *proxy) probeAndStoreCreateTopicsVersion(ctx context.Context) int16 {
 	c := &p.createTopicsCache
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.refreshing = false
-	if ok || !c.known {
-		c.version, c.known = version, true
-	}
+	now := c.clock()
+	ttl := p.createTopicsVersionTTL()
+	c.refreshing, c.known = false, true
 	if ok {
-		c.expires = c.clock().Add(p.createTopicsVersionTTL())
-	} else {
-		c.expires = c.clock().Add(p.createTopicsVersionRetry())
+		c.version, c.succeeded, c.lastSuccess = version, true, now
+		c.expires = now.Add(ttl)
+		return c.version
 	}
+	if !c.succeeded || now.Sub(c.lastSuccess) >= createTopicsStaleTTLs*ttl {
+		c.version, c.succeeded = createTopicsFallbackVersion, false
+	}
+	c.expires = now.Add(p.createTopicsVersionRetry())
 	return c.version
 }
 
