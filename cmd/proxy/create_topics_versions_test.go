@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KafScale/platform/v2/pkg/authn"
 	"github.com/KafScale/platform/v2/pkg/protocol"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
@@ -90,7 +91,12 @@ func newCreateTopicsVersionProxy(versions ...int16) (*proxy, *fakeCreateTopicsBa
 
 func advertisedCreateTopicsVersion(t *testing.T, p *proxy) int16 {
 	t.Helper()
-	wire, err := p.handleApiVersions(&protocol.RequestHeader{APIVersion: 3})
+	return advertisedCreateTopicsVersionFor(t, p, context.Background())
+}
+
+func advertisedCreateTopicsVersionFor(t *testing.T, p *proxy, ctx context.Context) int16 {
+	t.Helper()
+	wire, err := p.handleApiVersions(ctx, &protocol.RequestHeader{APIVersion: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,5 +202,33 @@ func TestProxyCreateTopicsVersionRefreshesInBackground(t *testing.T) {
 	expect(5)
 	if backends.dials.Load() != 4 {
 		t.Fatalf("probed %d times, want 4", backends.dials.Load())
+	}
+}
+
+func TestProxyCreateTopicsVersionProbesWithClientIdentity(t *testing.T) {
+	p, backends := newCreateTopicsVersionProxy(7)
+	now := time.Unix(1000, 0)
+	p.createTopicsCache.now = func() time.Time { return now }
+	spawned := make(chan func(), 1)
+	p.createTopicsCache.spawn = func(fn func()) { spawned <- fn }
+	principals := make(chan string, 2)
+	p.createTopicsCache.dial = func(ctx context.Context, addr string) (net.Conn, error) {
+		principals <- authn.Principal(ctx)
+		return backends.dial(ctx, addr)
+	}
+	ctx, cancel := context.WithCancel(authn.WithPrincipal(context.Background(), "client-a"))
+	if got := advertisedCreateTopicsVersionFor(t, p, ctx); got != 7 {
+		t.Fatalf("advertised=%d", got)
+	}
+	now = now.Add(time.Minute)
+	if got := advertisedCreateTopicsVersionFor(t, p, authn.WithPrincipal(context.Background(), "client-b")); got != 7 {
+		t.Fatalf("advertised=%d", got)
+	}
+	cancel()
+	(<-spawned)()
+	for _, want := range []string{"client-a", "client-b"} {
+		if got := <-principals; got != want {
+			t.Fatalf("probe principal=%q want %q", got, want)
+		}
 	}
 }

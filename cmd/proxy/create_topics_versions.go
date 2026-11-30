@@ -67,7 +67,7 @@ func (p *proxy) createTopicsVersionRetry() time.Duration {
 	return min(500*time.Millisecond, p.createTopicsVersionTTL())
 }
 
-func (p *proxy) createTopicsVersion() int16 {
+func (p *proxy) createTopicsVersion(ctx context.Context) int16 {
 	if p.store == nil && len(p.backends) == 0 {
 		return 2
 	}
@@ -77,7 +77,7 @@ func (p *proxy) createTopicsVersion() int16 {
 		version := c.version
 		if !c.refreshing && !c.clock().Before(c.expires) {
 			c.refreshing = true
-			c.background(p.refreshCreateTopicsVersion)
+			c.background(func() { p.probeAndStoreCreateTopicsVersion(ctx) })
 		}
 		c.mu.Unlock()
 		return version
@@ -90,17 +90,13 @@ func (p *proxy) createTopicsVersion() int16 {
 			return c.version, nil
 		}
 		c.mu.Unlock()
-		return p.probeAndStoreCreateTopicsVersion(), nil
+		return p.probeAndStoreCreateTopicsVersion(ctx), nil
 	})
 	return version.(int16)
 }
 
-func (p *proxy) refreshCreateTopicsVersion() {
-	p.probeAndStoreCreateTopicsVersion()
-}
-
-func (p *proxy) probeAndStoreCreateTopicsVersion() int16 {
-	version, ok := p.backendCreateTopicsVersion()
+func (p *proxy) probeAndStoreCreateTopicsVersion(ctx context.Context) int16 {
+	version, ok := p.backendCreateTopicsVersion(ctx)
 	c := &p.createTopicsCache
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -116,12 +112,12 @@ func (p *proxy) probeAndStoreCreateTopicsVersion() int16 {
 	return c.version
 }
 
-func (p *proxy) backendCreateTopicsVersion() (int16, bool) {
+func (p *proxy) backendCreateTopicsVersion(ctx context.Context) (int16, bool) {
 	timeout := p.dialTimeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	backends, err := p.currentBackends(ctx)
 	if err != nil || len(backends) == 0 {
@@ -129,6 +125,9 @@ func (p *proxy) backendCreateTopicsVersion() (int16, bool) {
 	}
 	pool := newConnPool(timeout)
 	pool.dial = p.createTopicsCache.dial
+	if pool.dial == nil {
+		pool.dial = p.dialBackend
+	}
 	defer pool.Close()
 	maximum := protocol.CreateTopicsMaxVersion
 	header := &protocol.RequestHeader{APIKey: protocol.APIKeyApiVersion, ClientID: kmsg.StringPtr("kafscale-proxy")}
