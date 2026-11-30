@@ -402,3 +402,17 @@ func TestAnnotationsFingerprintIsOrderIndependent(t *testing.T) {
 		t.Fatal("no annotations must give an empty fingerprint")
 	}
 }
+
+func TestVerifySnapshotS3AccessUsesClusterKMSKey(t *testing.T) {
+	h := newSnapshotAccessHarness(t)
+	if err := h.verify(t); err != nil {
+		t.Fatal(err)
+	}
+	h.cluster.Spec.S3.KMSKeyARN = " arn:aws:kms:eu-west-1:111122223333:key/abc "
+	if err := h.verify(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.configs) != 2 || h.configs[0].KMSKeyARN != "" || h.configs[1].KMSKeyARN != "arn:aws:kms:eu-west-1:111122223333:key/abc" {
+		t.Fatalf("probe must use the cluster KMS key and recheck when it changes, got %+v", h.configs)
+	}
+}

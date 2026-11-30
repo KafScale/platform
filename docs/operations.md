@@ -499,27 +499,44 @@ Snapshots use the cluster's `spec.s3` target by default: the same bucket, endpoi
 | `operator.etcdSnapshot.prefix` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` | `_kafscale/etcd-snapshots` | Base key prefix. |
 | `operator.etcdSnapshot.endpoint` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT` | `spec.s3.endpoint` | S3 endpoint for snapshots. |
 | `operator.etcdSnapshot.createBucket` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET` | off | Create the snapshot bucket when it is missing. |
-| `operator.etcdSnapshot.protectBucket` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET` | off | Enable bucket versioning and the public access block before each upload. |
+| `operator.etcdSnapshot.protectBucket` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET` | off | Apply the public access block before each upload, and turn on bucket versioning when the snapshot bucket is not `spec.s3.bucket`. |
 | `operator.etcdSnapshot.schedule` | `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE` | `0 * * * *` | Snapshot CronJob schedule. |
 
 With the default shared bucket:
 
-- `protectBucket` turns on versioning for the data bucket too. Versioning keeps every overwritten and deleted segment, index and snapshot as a noncurrent version, so add a lifecycle rule that expires noncurrent versions or leave `protectBucket` off.
+- `protectBucket` does not turn on versioning when the snapshot bucket is the cluster data bucket. Versioning cannot be turned off again once enabled, and it would keep every deleted segment and index as a billed noncurrent version. The Job logs `snapshot bucket is the cluster data bucket; leaving bucket versioning off` and still applies the public access block. Use a separate snapshot bucket if you want versioned snapshots.
 - Bucket lifecycle rules that are not limited to a prefix also expire snapshots. Scope expiry rules for broker data to the broker prefix (`<namespace>/`) and give `_kafscale/etcd-snapshots/` its own retention of at least 7 days.
-- The snapshot Job needs `s3:PutObject` and the etcd restore init container needs `s3:ListBucket` and `s3:GetObject` on the snapshot prefix. The brokers already need these on the bucket.
+- The snapshot Job needs `s3:PutObject` and the etcd restore init container needs `s3:ListBucket` and `s3:GetObject` on the snapshot prefix. The operator access check needs `s3:PutObject` and `s3:DeleteObject` on `<prefix>/<namespace>/<cluster>/health/`. The brokers already need these on the bucket.
 
-When `protectBucket` is on, the Job needs `s3:PutBucketVersioning` and `s3:PutBucketPublicAccessBlock`. If the provider answers `NotImplemented` to bucket versioning, the Job logs `bucket versioning unsupported by endpoint; continuing` and still uploads the snapshot. Any other versioning error, for example `AccessDenied`, fails the Job. The public access block is best effort: any error logs `public access block unsupported by endpoint; continuing`. See [S3 provider support](supported.md#etcd-snapshot-bucket-protection) for which providers support each call.
+When `spec.s3.kmsKeyArn` is set, the snapshot Job uploads with `--sse aws:kms` and that key, and the operator access check writes with the same key, for both the shared and a separate snapshot bucket. The credentials then need `kms:GenerateDataKey` on the key, and the restore init container needs `kms:Decrypt`.
+
+When `protectBucket` is on, the Job needs `s3:PutBucketPublicAccessBlock`, and `s3:PutBucketVersioning` for a separate snapshot bucket. If the provider answers `NotImplemented` to bucket versioning, the Job logs `bucket versioning unsupported by endpoint; continuing` and still uploads the snapshot. Any other versioning error, for example `AccessDenied`, fails the Job. The public access block is best effort: any error logs `public access block unsupported by endpoint; continuing`. See [S3 provider support](supported.md#etcd-snapshot-bucket-protection) for which providers support each call.
 
 The operator checks that it can write the snapshot location on reconcile. It writes `<prefix>/<namespace>/<cluster>/health/access-probe.txt`, deletes it, and sets the `EtcdSnapshotAccess` condition. A successful check is reused for 10 minutes unless the bucket, prefix, endpoint, region, credentials Secret, bucket creation setting, cluster spec or cluster annotations change. A failed check runs again on the next reconcile. To check again right away, change any annotation on the `KafscaleCluster`. If the delete is denied the operator logs it and the next check overwrites the same key, so probe objects do not accumulate.
 
 #### Upgrading from separate snapshot buckets
 
-Earlier releases wrote snapshots to `kafscale-etcd-<namespace>-<cluster>` under `etcd-snapshots/`. After the upgrade the CronJob writes to the new location and the etcd restore init container only looks there. Until the first new snapshot exists, a restore finds no snapshot. Do one of these right after upgrading:
+Earlier releases wrote snapshots to `kafscale-etcd-<namespace>-<cluster>` under `etcd-snapshots/`, or to `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET` and `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` when set. After the upgrade the CronJob writes to the new location. The new snapshot settings change the etcd StatefulSet, so etcd pods restart. With persistent etcd storage the restarted pods keep their data. With in-memory etcd (`operator.etcdStorageMemory`) they restore from S3.
 
-- Take a snapshot now with the manual Job shown above, then check that `_kafscale/etcd-snapshots/<namespace>/<cluster>/` holds a `.db` and a `.sha256` object.
-- Or, when the operator manages a single cluster, keep the old bucket by setting `operator.etcdSnapshot.bucket` to `kafscale-etcd-<namespace>-<cluster>`. The prefix still gains `<namespace>/<cluster>`, so take a manual snapshot in that case too. Copy older snapshots into the new prefix if you need them for a restore.
+For this release only, the etcd restore init container falls back to the old location when the new prefix has no `.db` snapshot. It reads the old default bucket `kafscale-etcd-<namespace>-<cluster>`, or the configured bucket, under `etcd-snapshots/` or the configured prefix, and only takes snapshots directly under that prefix. If the old location cannot be read, the pod starts without a restore, as before. The credentials need `s3:ListBucket` and `s3:GetObject` there. The next release drops the fallback.
 
-The same applies if you set `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` before: the operator now appends `<namespace>/<cluster>` to it.
+Before upgrading, copy the existing snapshots to the new location so a restore never depends on the fallback. Run this with credentials that can read the old bucket and write the cluster bucket, for example from an AWS profile or environment, add `--endpoint-url` for a non-AWS provider, and add `--sse aws:kms --sse-kms-key-id <key>` when `spec.s3.kmsKeyArn` is set:
+
+```bash
+namespace='<namespace>'
+cluster='<cluster>'
+data_bucket='<spec.s3.bucket>'
+aws s3 cp --recursive \
+  --exclude '*' --include '*.db' --include '*.db.sha256' --exclude '*/*' \
+  "s3://kafscale-etcd-$namespace-$cluster/etcd-snapshots/" \
+  "s3://$data_bucket/_kafscale/etcd-snapshots/$namespace/$cluster/"
+```
+
+After the upgrade, take a snapshot with the manual Job shown above and check that `_kafscale/etcd-snapshots/<namespace>/<cluster>/` holds a `.db` and a `.sha256` object.
+
+To keep using the old bucket, set `operator.etcdSnapshot.bucket` to it. The prefix still gains `<namespace>/<cluster>`, so copy or take a snapshot in that case too. If you set `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` before, the operator now appends `<namespace>/<cluster>` to it.
+
+If you enabled `protectBucket` on a separate snapshot bucket, versioning stays on there. If you move to the shared data bucket, versioning is not turned on for it.
 
 Override schedules and thresholds via the operator etcd env vars listed below.
 
@@ -963,7 +980,7 @@ advertised address.
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT`: Snapshot S3 endpoint (default: the cluster `spec.s3.endpoint`). Helm `operator.etcdSnapshot.endpoint`.
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_STALE_AFTER_SEC`: Staleness threshold seconds (default `7200`).
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET`: Create the snapshot bucket when it is missing (`1` to enable). Helm `operator.etcdSnapshot.createBucket`.
-- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET`: Enable bucket versioning and the public access block, continuing when the provider answers `NotImplemented` (`1` to enable). Helm `operator.etcdSnapshot.protectBucket`.
+- `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET`: Apply the public access block, and enable bucket versioning when the snapshot bucket is not `spec.s3.bucket`, continuing when the provider answers `NotImplemented` (`1` to enable). Helm `operator.etcdSnapshot.protectBucket`.
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SKIP_PREFLIGHT`: Skip the S3 write preflight (`1` to enable).
 - `KAFSCALE_OPERATOR_ETCD_DEFRAG_SCHEDULE`: Deprecated alias for `KAFSCALE_OPERATOR_ETCD_MAINTENANCE_SCHEDULE`. Used only when the new variable is unset.
 - `KAFSCALE_OPERATOR_ETCD_DEFRAG_ENABLED`: Deprecated alias for `KAFSCALE_OPERATOR_ETCD_MAINTENANCE_ENABLED`. Setting either one to `0`/`false`/`no`/`off` disables maintenance.

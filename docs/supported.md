@@ -222,7 +222,8 @@ Operator-managed etcd snapshots go to the same R2 bucket, endpoint and token
 under `_kafscale/etcd-snapshots/<namespace>/<cluster>/`, so R2 needs no extra
 operator settings. R2 answers `NotImplemented` to bucket versioning and to the
 public access block, so `operator.etcdSnapshot.protectBucket` has no effect on
-R2. The snapshot Job logs that and still uploads. See
+R2. The snapshot Job logs that and still uploads. R2 does not support SSE-KMS,
+so leave `spec.s3.kmsKeyArn` empty. See
 [Etcd snapshot bucket protection](#etcd-snapshot-bucket-protection).
 
 ---
@@ -442,9 +443,10 @@ whole bucket also apply to snapshots. See
 ### Etcd Snapshot Bucket Protection
 
 `operator.etcdSnapshot.protectBucket` (`KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET=1`)
-asks the provider to enable bucket versioning and the public access block
-before each snapshot upload. With the default shared bucket this applies to the
-data bucket too.
+asks the provider to apply the public access block before each snapshot
+upload. It also enables bucket versioning, but only for a separate snapshot
+bucket. With the default shared bucket, versioning stays off so deleted
+segments do not pile up as billed noncurrent versions.
 
 | Provider | Bucket versioning | Public access block |
 |----------|-------------------|---------------------|

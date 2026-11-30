@@ -56,7 +56,7 @@ operator:
     endpoint: ""
     # Creates the snapshot bucket when it is missing. Needs s3:CreateBucket.
     createBucket: false
-    # Enables bucket versioning and the public access block, where the provider supports them.
+    # Applies the public access block, and enables versioning for a separate snapshot bucket only.
     protectBucket: false
     # Cron schedule for the snapshot CronJob. Empty uses "0 * * * *".
     schedule: ""

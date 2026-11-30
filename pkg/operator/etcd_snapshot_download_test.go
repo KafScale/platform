@@ -60,6 +60,10 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 		missingPython, brokenPython bool
 		wantError                   string
 		failures, exit, calls       int
+		legacy                      []map[string]string
+		legacyRaw                   string
+		legacyExit, legacyCalls     int
+		wantBucket                  string
 	}{
 		{name: "newest_on_last_page", prefix: "snap", objects: objects("snap/", false), want: "snap/z.db", calls: 1},
 		{name: "newest_on_first_page", prefix: "snap", objects: objects("snap/", true), want: "snap/a.db", calls: 1},
@@ -68,21 +72,32 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 		{name: "partial_stdout_timeout", prefix: "snap", objects: objects("snap/", false), raw: `"snap/partial.db"`, failures: 1, exit: 124, want: "snap/z.db", calls: 2},
 		{name: "persistent_partial_failure", prefix: "snap", raw: `"snap/partial.db"`, failures: 15, exit: 1, calls: 15, wantError: "could not list snapshots successfully"},
 		{name: "persistent_no_output_failure", prefix: "snap", failures: 15, exit: 1, calls: 15, wantError: "could not list snapshots successfully"},
-		{name: "failures_then_empty", prefix: "snap", failures: 2, exit: 1, calls: 15},
+		{name: "failures_then_empty", prefix: "snap", failures: 2, exit: 1, calls: 15, legacyCalls: 1},
 		{name: "failures_then_snapshot", prefix: "snap", raw: `"snap/partial.db"`, failures: 2, exit: 1, objects: objects("snap/", false), want: "snap/z.db", calls: 3},
 		{name: "multiple_keys", prefix: "snap", raw: "snap/a.db\nsnap/b.db", calls: 15, wantError: "could not decode snapshot listing"},
 		{name: "multiple_json_keys", prefix: "snap", raw: `["snap/a.db","snap/b.db"]`, calls: 15, wantError: "could not decode snapshot listing"},
-		{name: "invalid_suffix", prefix: "snap", raw: `"snap/a.db.sha256"`, calls: 15},
+		{name: "invalid_suffix", prefix: "snap", raw: `"snap/a.db.sha256"`, calls: 15, legacyCalls: 1},
 		{name: "missing_python", prefix: "snap", missingPython: true, wantError: "python is required to decode etcd snapshot listings"},
 		{name: "broken_python", prefix: "snap", brokenPython: true, calls: 15, wantError: "could not decode snapshot listing"},
 		{name: "malformed_successful_listing", prefix: "snap", raw: `{broken`, calls: 15, wantError: "could not decode snapshot listing"},
-		{name: "invalid_then_empty", prefix: "snap", raw: `{broken`, failures: 1, calls: 15},
+		{name: "invalid_then_empty", prefix: "snap", raw: `{broken`, failures: 1, calls: 15, legacyCalls: 1},
 		{name: "invalid_then_snapshot", prefix: "snap", raw: `{broken`, failures: 1, objects: objects("snap/", false), want: "snap/z.db", calls: 2},
-		{name: "empty_bucket", prefix: "snap", calls: 15},
-		{name: "no_snapshots", prefix: "snap", objects: []map[string]string{{"Key": "snap/health/check.txt", "LastModified": "2026-11-07"}}, calls: 15},
+		{name: "empty_bucket", prefix: "snap", calls: 15, legacyCalls: 1},
+		{name: "no_snapshots", prefix: "snap", objects: []map[string]string{{"Key": "snap/health/check.txt", "LastModified": "2026-11-07"}}, calls: 15, legacyCalls: 1},
 		{name: "literal_metacharacters", prefix: "s[nap].*+?$^(x)|'`", objects: objects("s[nap].*+?$^(x)|'`/", false), want: "s[nap].*+?$^(x)|'`/z.db", calls: 1},
 		{name: "key_whitespace_unicode", prefix: "snap", objects: []map[string]string{{"Key": "snap/sub dir/quote\"tab\tline\né.db", "LastModified": "2026-11-07"}}, want: "snap/sub dir/quote\"tab\tline\né.db", calls: 1},
 		{name: "empty_prefix", objects: objects("", false), want: "z.db", calls: 1},
+		{name: "legacy_newest_direct_child", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/2.db", legacy: []map[string]string{
+			{"Key": "etcd-snapshots/1.db", "LastModified": "2026-10-01T00:00:00Z"},
+			{"Key": "etcd-snapshots/2.db", "LastModified": "2026-10-02T00:00:00Z"},
+			{"Key": "etcd-snapshots/2.db.sha256", "LastModified": "2026-10-03T00:00:00Z"},
+			{"Key": "etcd-snapshots/other/demo/9.db", "LastModified": "2026-10-09T00:00:00Z"},
+		}},
+		{name: "legacy_nested_only", prefix: "snap", calls: 15, legacyCalls: 1, legacy: []map[string]string{{"Key": "etcd-snapshots/other/demo/9.db", "LastModified": "2026-10-09T00:00:00Z"}}},
+		{name: "legacy_empty", prefix: "snap", calls: 15, legacyCalls: 1},
+		{name: "legacy_missing_bucket", prefix: "snap", calls: 15, legacyCalls: 1, legacyExit: 254},
+		{name: "legacy_undecodable", prefix: "snap", calls: 15, legacyCalls: 1, legacyRaw: "{broken"},
+		{name: "legacy_not_read_when_new_exists", prefix: "snap", objects: objects("snap/", false), want: "snap/z.db", calls: 1, legacy: []map[string]string{{"Key": "etcd-snapshots/2.db", "LastModified": "2026-12-01T00:00:00Z"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -107,7 +122,7 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 			dir := t.TempDir()
 			script = strings.ReplaceAll(script, "/var/lib/etcd", filepath.Join(dir, "data"))
 			script = strings.ReplaceAll(script, "/snapshots/etcd-snapshot.db", filepath.Join(dir, "snapshot.db"))
-			fixture := map[string]interface{}{"objects": tt.objects, "raw": tt.raw, "failures": tt.failures, "exit": tt.exit, "prefix": tt.prefix}
+			fixture := map[string]interface{}{"objects": tt.objects, "raw": tt.raw, "failures": tt.failures, "exit": tt.exit, "prefix": tt.prefix, "legacy": tt.legacy, "legacy_raw": tt.legacyRaw, "legacy_exit": tt.legacyExit}
 			data, err := json.Marshal(fixture)
 			if err != nil {
 				t.Fatal(err)
@@ -137,6 +152,8 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 			t.Setenv("SNAPSHOT_STUB_DIR", dir)
 			t.Setenv("SNAPSHOT_BUCKET", "backups")
 			t.Setenv("SNAPSHOT_PREFIX", tt.prefix)
+			t.Setenv("LEGACY_SNAPSHOT_BUCKET", "old-backups")
+			t.Setenv("LEGACY_SNAPSHOT_PREFIX", "etcd-snapshots")
 			t.Setenv("AWS_MAX_ATTEMPTS", "1")
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -167,9 +184,21 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 				if err = json.Unmarshal(copied, &args); err != nil {
 					t.Fatal(err)
 				}
-				if len(args) != 2 || args[0] != "s3://backups/"+tt.want || args[1] != filepath.Join(dir, "snapshot.db") {
+				bucket := tt.wantBucket
+				if bucket == "" {
+					bucket = "backups"
+				}
+				if len(args) != 2 || args[0] != "s3://"+bucket+"/"+tt.want || args[1] != filepath.Join(dir, "snapshot.db") {
 					t.Fatalf("copy args %q, want key %q", args, tt.want)
 				}
+			}
+			legacyCount, err := os.ReadFile(filepath.Join(dir, "legacy_calls"))
+			if tt.legacyCalls == 0 {
+				if !os.IsNotExist(err) {
+					t.Fatalf("legacy location read %s times, want 0\n%s", legacyCount, out)
+				}
+			} else if string(legacyCount) != fmt.Sprint(tt.legacyCalls) {
+				t.Fatalf("legacy listing calls %s, want %d\n%s", legacyCount, tt.legacyCalls, out)
 			}
 			count, err := os.ReadFile(filepath.Join(dir, "calls"))
 			if tt.calls == 0 && os.IsNotExist(err) {
@@ -199,6 +228,21 @@ if "cp" in args:
     (root / "copied.json").write_text(json.dumps(args[args.index("cp")+1:]))
     sys.exit(0)
 assert "list-objects-v2" in args
+if option("--bucket") == "old-backups":
+    assert option("--prefix") == "etcd-snapshots/"
+    assert option("--delimiter") == "/"
+    assert option("--output") == "json"
+    legacy_counter = root / "legacy_calls"
+    legacy_counter.write_text(str(int(legacy_counter.read_text()) + 1 if legacy_counter.exists() else 1))
+    if fixture["legacy_exit"]:
+        print("An error occurred (NoSuchBucket) when calling the ListObjectsV2 operation", file=sys.stderr)
+        sys.exit(fixture["legacy_exit"])
+    if fixture["legacy_raw"]:
+        print(fixture["legacy_raw"])
+        sys.exit(0)
+    children = [o for o in (fixture["legacy"] or []) if "/" not in o["Key"][len("etcd-snapshots/"):] and o["Key"].endswith(".db")]
+    print(json.dumps(sorted(children, key=lambda o:o["LastModified"])[-1]["Key"] if children else None))
+    sys.exit(0)
 assert option("--bucket") == "backups"
 prefix = fixture["prefix"] + ("/" if fixture["prefix"] else "")
 assert option("--prefix") == prefix

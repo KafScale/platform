@@ -1748,3 +1748,22 @@ func TestBrokerContainerOffsetsRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacySnapshotLocation(t *testing.T) {
+	cluster := &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: "Prod.Cluster_1", Namespace: "team-a"}}
+	for _, tc := range []struct {
+		name, bucketEnv, prefixEnv, wantBucket, wantPrefix string
+	}{
+		{name: "defaults", wantBucket: "kafscale-etcd-team-a-prod-cluster-1", wantPrefix: "etcd-snapshots"},
+		{name: "env overrides", bucketEnv: " shared ", prefixEnv: " /snaps/ ", wantBucket: "shared", wantPrefix: "snaps"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(operatorEtcdSnapshotBucketEnv, tc.bucketEnv)
+			t.Setenv(operatorEtcdSnapshotPrefixEnv, tc.prefixEnv)
+			bucket, prefix := legacySnapshotLocation(cluster)
+			if bucket != tc.wantBucket || prefix != tc.wantPrefix {
+				t.Fatalf("legacy location = %q %q, want %q %q", bucket, prefix, tc.wantBucket, tc.wantPrefix)
+			}
+		})
+	}
+}

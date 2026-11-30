@@ -153,6 +153,7 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 		Region:         cluster.Spec.S3.Region,
 		Endpoint:       endpoint,
 		ForcePathStyle: endpoint != "",
+		KMSKeyARN:      s3env.Trim(cluster.Spec.S3.KMSKeyARN),
 	}
 	secretVersion, err := r.loadS3CredentialsVersion(ctx, cluster, &cfg)
 	if err != nil {
@@ -161,7 +162,7 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 	createBucket := parseBoolEnv(operatorEtcdSnapshotCreateBucketEnv)
 	probeKey := snapshotAccessProbeKey(cluster)
 	fingerprint := strings.Join([]string{
-		bucket, probeKey, endpoint, cfg.Region, cluster.Spec.S3.CredentialsSecretRef, secretVersion, boolToString(createBucket),
+		bucket, probeKey, endpoint, cfg.Region, cfg.KMSKeyARN, cluster.Spec.S3.CredentialsSecretRef, secretVersion, boolToString(createBucket),
 		strconv.FormatInt(cluster.Generation, 10), annotationsFingerprint(cluster.Annotations),
 	}, "\x00")
 	if r.snapshotAccess.fresh(clusterKey, fingerprint, now) {

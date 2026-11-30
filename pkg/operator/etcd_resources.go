@@ -76,6 +76,8 @@ const (
 	defaultEtcdStorageSize           = "10Gi"
 	defaultEtcdReplicas              = 3
 	defaultSnapshotPrefix            = "_kafscale/etcd-snapshots"
+	legacySnapshotBucketPrefix       = "kafscale-etcd"
+	legacySnapshotPrefix             = "etcd-snapshots"
 	defaultSnapshotSchedule          = "0 * * * *"
 	defaultSnapshotImage             = "amazon/aws-cli:2.15.0"
 	defaultSnapshotStaleAfterSeconds = 2 * 60 * 60
@@ -268,6 +270,7 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 		if bucket != "" {
 			sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, snapshotTempVolume())
 			prefix := snapshotPrefix(cluster)
+			legacyBucket, legacyPrefix := legacySnapshotLocation(cluster)
 			endpoint := s3env.Trim(os.Getenv(operatorEtcdSnapshotEndpointEnv))
 			if endpoint == "" {
 				endpoint = s3env.Trim(cluster.Spec.S3.Endpoint)
@@ -283,6 +286,8 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				{Name: "AWS_MAX_ATTEMPTS", Value: "1"},
 				{Name: "SNAPSHOT_BUCKET", Value: bucket},
 				{Name: "SNAPSHOT_PREFIX", Value: prefix},
+				{Name: "LEGACY_SNAPSHOT_BUCKET", Value: legacyBucket},
+				{Name: "LEGACY_SNAPSHOT_PREFIX", Value: legacyPrefix},
 			}
 			restoreEnv = append(restoreEnv, corev1.EnvVar{Name: "AWS_ENDPOINT_URL", Value: endpoint})
 			peerSvc := fmt.Sprintf("%s-etcd", cluster.Name)
@@ -336,7 +341,7 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				"while [ $attempt -lt 15 ]; do\n" +
 				"  LATEST=\"\"\n" +
 				"  if LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$SNAPSHOT_BUCKET\" --prefix \"$PREFIX\" --query 'sort_by(Contents[?ends_with(Key, `.db`)] || `[]`, &LastModified)[-1].Key' --output json); then\n" +
-				"    if LATEST=$(printf '%s' \"$LISTING\" | python -c 'import json,sys; key=json.load(sys.stdin); assert key is None or isinstance(key, type(u\"\")); sys.stdout.write((key.encode(\"utf-8\") if sys.version_info[0] == 2 else key) if key is not None else \"\")'); then\n" +
+				"    if LATEST=$(printf '%s' \"$LISTING\" | " + snapshotKeyDecodeCommand + "); then\n" +
 				"      LISTING_SUCCEEDED=1\n" +
 				"      DECODE_FAILED=0\n" +
 				"      case \"$LATEST\" in\n" +
@@ -366,11 +371,26 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				"  echo \"could not list snapshots successfully in $BASE after $attempt attempts\" >&2\n" +
 				"  exit 1\n" +
 				"fi\n" +
+				"DOWNLOAD_BUCKET=\"$SNAPSHOT_BUCKET\"\n" +
+				"if [ -z \"$LATEST\" ]; then\n" +
+				"  LEGACY_BASE=\"s3://$LEGACY_SNAPSHOT_BUCKET/$LEGACY_SNAPSHOT_PREFIX/\"\n" +
+				"  echo \"no snapshot found in $BASE; checking the location used before this release, $LEGACY_BASE\"\n" +
+				"  if LEGACY_LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$LEGACY_SNAPSHOT_BUCKET\" --prefix \"$LEGACY_SNAPSHOT_PREFIX/\" --delimiter / --query 'sort_by(Contents[?ends_with(Key, `.db`)] || `[]`, &LastModified)[-1].Key' --output json) && LATEST=$(printf '%s' \"$LEGACY_LISTING\" | " + snapshotKeyDecodeCommand + "); then\n" +
+				"    case \"$LATEST\" in\n" +
+				"      *.db) DOWNLOAD_BUCKET=\"$LEGACY_SNAPSHOT_BUCKET\" ;;\n" +
+				"      *) LATEST=\"\" ;;\n" +
+				"    esac\n" +
+				"  else\n" +
+				"    LATEST=\"\"\n" +
+				"    echo \"could not read $LEGACY_BASE\" >&2\n" +
+				"  fi\n" +
+				"fi\n" +
 				"if [ -z \"$LATEST\" ]; then\n" +
 				"  echo \"no snapshot found in $BASE\"\n" +
 				"  exit 0\n" +
 				"fi\n" +
-				"aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3 cp \"s3://$SNAPSHOT_BUCKET/$LATEST\" /snapshots/etcd-snapshot.db\n"
+				"echo \"restoring s3://$DOWNLOAD_BUCKET/$LATEST\"\n" +
+				"aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3 cp \"s3://$DOWNLOAD_BUCKET/$LATEST\" /snapshots/etcd-snapshot.db\n"
 
 			sts.Spec.Template.Spec.InitContainers = []corev1.Container{
 				{
@@ -532,6 +552,7 @@ func reconcileEtcdSnapshotCronJob(ctx context.Context, c client.Client, scheme *
 	backupImage := getEnv(operatorEtcdSnapshotImageEnv, defaultSnapshotImage)
 	createBucket := parseBoolEnv(operatorEtcdSnapshotCreateBucketEnv)
 	protectBucket := parseBoolEnv(operatorEtcdSnapshotProtectBucketEnv)
+	versionBucket := protectBucket && bucket != strings.TrimSpace(cluster.Spec.S3.Bucket)
 
 	cron := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{
 		Name:      fmt.Sprintf("%s-etcd-snapshot", cluster.Name),
@@ -591,6 +612,8 @@ func reconcileEtcdSnapshotCronJob(ctx context.Context, c client.Client, scheme *
 			{Name: "SNAPSHOT_PREFIX", Value: strings.Trim(prefix, "/")},
 			{Name: "CREATE_BUCKET", Value: boolToString(createBucket)},
 			{Name: "PROTECT_BUCKET", Value: boolToString(protectBucket)},
+			{Name: "VERSION_BUCKET", Value: boolToString(versionBucket)},
+			{Name: "SNAPSHOT_KMS_KEY_ID", Value: s3env.Trim(cluster.Spec.S3.KMSKeyARN)},
 		}
 		uploadEnv = append(uploadEnv, corev1.EnvVar{Name: "AWS_ENDPOINT_URL", Value: endpoint})
 		cron.Spec.JobTemplate.Spec.Template.Spec.Containers = []corev1.Container{
@@ -619,19 +642,25 @@ func reconcileEtcdSnapshotCronJob(ctx context.Context, c client.Client, scheme *
 						"fi\n" +
 						"if [ \"$PROTECT_BUCKET\" = \"1\" ]; then\n" +
 						"  aws $ENDPOINT_OPT s3api head-bucket --bucket \"$SNAPSHOT_BUCKET\" >/dev/null\n" +
-						"  if ! VERSIONING_OUT=$(aws $ENDPOINT_OPT s3api put-bucket-versioning --bucket \"$SNAPSHOT_BUCKET\" --versioning-configuration Status=Enabled 2>&1); then\n" +
-						"    case \"$VERSIONING_OUT\" in\n" +
-						"      *NotImplemented*) echo \"bucket versioning unsupported by endpoint; continuing\" ;;\n" +
-						"      *) echo \"$VERSIONING_OUT\" >&2; exit 1 ;;\n" +
-						"    esac\n" +
+						"  if [ \"$VERSION_BUCKET\" = \"1\" ]; then\n" +
+						"    if ! VERSIONING_OUT=$(aws $ENDPOINT_OPT s3api put-bucket-versioning --bucket \"$SNAPSHOT_BUCKET\" --versioning-configuration Status=Enabled 2>&1); then\n" +
+						"      case \"$VERSIONING_OUT\" in\n" +
+						"        *NotImplemented*) echo \"bucket versioning unsupported by endpoint; continuing\" ;;\n" +
+						"        *) echo \"$VERSIONING_OUT\" >&2; exit 1 ;;\n" +
+						"      esac\n" +
+						"    fi\n" +
+						"  else\n" +
+						"    echo \"snapshot bucket is the cluster data bucket; leaving bucket versioning off\"\n" +
 						"  fi\n" +
 						"  if ! aws $ENDPOINT_OPT s3api put-public-access-block --bucket \"$SNAPSHOT_BUCKET\" --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true >/dev/null 2>&1; then\n" +
 						"    echo \"public access block unsupported by endpoint; continuing\"\n" +
 						"  fi\n" +
 						"fi\n" +
+						"SSE_OPT=\"\"\n" +
+						"if [ -n \"${SNAPSHOT_KMS_KEY_ID:-}\" ]; then SSE_OPT=\"--sse aws:kms --sse-kms-key-id $SNAPSHOT_KMS_KEY_ID\"; fi\n" +
 						"sha256sum \"$SNAPSHOT\" > \"$CHECKSUM\"\n" +
-						"aws $ENDPOINT_OPT s3 cp \"$SNAPSHOT\" \"s3://$SNAPSHOT_BUCKET/$SNAPSHOT_PREFIX/$TS.db\"\n" +
-						"aws $ENDPOINT_OPT s3 cp \"$CHECKSUM\" \"s3://$SNAPSHOT_BUCKET/$SNAPSHOT_PREFIX/$TS.db.sha256\"",
+						"aws $ENDPOINT_OPT s3 cp $SSE_OPT \"$SNAPSHOT\" \"s3://$SNAPSHOT_BUCKET/$SNAPSHOT_PREFIX/$TS.db\"\n" +
+						"aws $ENDPOINT_OPT s3 cp $SSE_OPT \"$CHECKSUM\" \"s3://$SNAPSHOT_BUCKET/$SNAPSHOT_PREFIX/$TS.db.sha256\"",
 				},
 				Env:        uploadEnv,
 				WorkingDir: "/tmp",
@@ -670,6 +699,8 @@ const snapshotCredentialsSelectScript = "kafscale_trim() {\n" +
 	"if [ -n \"$AWS_SECRET_ACCESS_KEY\" ]; then export AWS_SECRET_ACCESS_KEY; else unset AWS_SECRET_ACCESS_KEY; fi\n" +
 	"if [ -n \"$AWS_SESSION_TOKEN\" ]; then export AWS_SESSION_TOKEN; else unset AWS_SESSION_TOKEN; fi\n" +
 	"unset KS_ACCESS KS_SECRET KS_TOKEN KS_PAIR_TOKEN PAIR_ACCESS PAIR_SECRET PAIR_TOKEN\n"
+
+const snapshotKeyDecodeCommand = "python -c 'import json,sys; key=json.load(sys.stdin); assert key is None or isinstance(key, type(u\"\")); sys.stdout.write((key.encode(\"utf-8\") if sys.version_info[0] == 2 else key) if key is not None else \"\")'"
 
 func snapshotCredentialsScript(cluster *kafscalev1.KafscaleCluster) string {
 	if s3env.Trim(cluster.Spec.S3.CredentialsSecretRef) == "" {
@@ -850,6 +881,34 @@ func snapshotPrefix(cluster *kafscalev1.KafscaleCluster) string {
 		base = defaultSnapshotPrefix
 	}
 	return path.Join(base, cluster.Namespace, cluster.Name)
+}
+
+func legacySnapshotLocation(cluster *kafscalev1.KafscaleCluster) (string, string) {
+	bucket := strings.TrimSpace(os.Getenv(operatorEtcdSnapshotBucketEnv))
+	if bucket == "" {
+		bucket = legacySnapshotBucket(cluster)
+	}
+	prefix := strings.Trim(strings.TrimSpace(os.Getenv(operatorEtcdSnapshotPrefixEnv)), "/")
+	if prefix == "" {
+		prefix = legacySnapshotPrefix
+	}
+	return bucket, prefix
+}
+
+func legacySnapshotBucket(cluster *kafscalev1.KafscaleCluster) string {
+	raw := strings.ToLower(strings.Join([]string{legacySnapshotBucketPrefix, cluster.Namespace, cluster.Name}, "-"))
+	var b strings.Builder
+	lastDash := false
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
 }
 
 func etcdLabels(cluster *kafscalev1.KafscaleCluster) map[string]string {

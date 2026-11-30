@@ -29,12 +29,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func snapshotWorkloads(t *testing.T) (corev1.Container, []corev1.Container) {
+func snapshotWorkloads(t *testing.T, kmsKeyARN string) (corev1.Container, []corev1.Container) {
 	t.Helper()
 	t.Setenv(operatorEtcdEndpointsEnv, "")
 	cluster := testCluster("demo", nil)
 	cluster.Spec.S3.Bucket = "data-bucket"
 	cluster.Spec.S3.Endpoint = "https://account.r2.cloudflarestorage.com"
+	cluster.Spec.S3.KMSKeyARN = kmsKeyARN
 	scheme := testScheme(t)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 	if _, err := EnsureEtcd(context.Background(), c, scheme, cluster); err != nil {
@@ -51,11 +52,22 @@ func TestEtcdSnapshotsDefaultToClusterBucket(t *testing.T) {
 	for _, key := range []string{operatorEtcdSnapshotBucketEnv, operatorEtcdSnapshotPrefixEnv, operatorEtcdSnapshotEndpointEnv} {
 		t.Setenv(key, "")
 	}
-	upload, initContainers := snapshotWorkloads(t)
+	upload, initContainers := snapshotWorkloads(t, "")
 	want := map[string]string{
 		"SNAPSHOT_BUCKET":  "data-bucket",
 		"SNAPSHOT_PREFIX":  "_kafscale/etcd-snapshots/default/demo",
 		"AWS_ENDPOINT_URL": "https://account.r2.cloudflarestorage.com",
+	}
+	for _, container := range initContainers {
+		if container.Name != "snapshot-download" {
+			continue
+		}
+		if got := envValue(container.Env, "LEGACY_SNAPSHOT_BUCKET"); got != "kafscale-etcd-default-demo" {
+			t.Errorf("LEGACY_SNAPSHOT_BUCKET = %q", got)
+		}
+		if got := envValue(container.Env, "LEGACY_SNAPSHOT_PREFIX"); got != "etcd-snapshots" {
+			t.Errorf("LEGACY_SNAPSHOT_PREFIX = %q", got)
+		}
 	}
 	containers := append([]corev1.Container{upload}, initContainers...)
 	checked := 0
@@ -75,7 +87,7 @@ func TestEtcdSnapshotsDefaultToClusterBucket(t *testing.T) {
 	}
 }
 
-func TestEtcdSnapshotProtectBucketVersioning(t *testing.T) {
+func TestEtcdSnapshotProtectSharedBucketSkipsVersioning(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash is required to run the snapshot scripts")
@@ -84,7 +96,42 @@ func TestEtcdSnapshotProtectBucketVersioning(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	t.Setenv(operatorEtcdSnapshotProtectBucketEnv, "1")
-	upload, _ := snapshotWorkloads(t)
+	for _, bucket := range []string{"", " data-bucket "} {
+		t.Setenv(operatorEtcdSnapshotBucketEnv, bucket)
+		upload, _ := snapshotWorkloads(t, "")
+		if got := envValue(upload.Env, "VERSION_BUCKET"); got != "0" {
+			t.Fatalf("VERSION_BUCKET = %q for the data bucket", got)
+		}
+		out, calls, err := runUploadScript(t, bash, upload, "AccessDenied", "")
+		if err != nil {
+			t.Fatalf("upload: %v\n%s", err, out)
+		}
+		if strings.Contains(calls, "put-bucket-versioning") {
+			t.Fatalf("versioning must stay off on the data bucket:\n%s", calls)
+		}
+		if !strings.Contains(out, "snapshot bucket is the cluster data bucket; leaving bucket versioning off") {
+			t.Fatalf("skip not logged:\n%s", out)
+		}
+		if !strings.Contains(calls, "put-public-access-block --bucket data-bucket") || !strings.Contains(calls, "s3 cp") {
+			t.Fatalf("public access block and upload must still run:\n%s", calls)
+		}
+	}
+}
+
+func TestEtcdSnapshotProtectSeparateBucketVersioning(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required to run the snapshot scripts")
+	}
+	for _, key := range []string{operatorEtcdSnapshotPrefixEnv, operatorEtcdSnapshotEndpointEnv, operatorEtcdSnapshotCreateBucketEnv} {
+		t.Setenv(key, "")
+	}
+	t.Setenv(operatorEtcdSnapshotBucketEnv, "snapshot-bucket")
+	t.Setenv(operatorEtcdSnapshotProtectBucketEnv, "1")
+	upload, _ := snapshotWorkloads(t, "")
+	if got := envValue(upload.Env, "VERSION_BUCKET"); got != "1" {
+		t.Fatalf("VERSION_BUCKET = %q for a separate bucket", got)
+	}
 	cases := []struct {
 		name          string
 		versioning    string
@@ -114,8 +161,49 @@ func TestEtcdSnapshotProtectBucketVersioning(t *testing.T) {
 			if uploaded != tc.wantUploaded {
 				t.Fatalf("snapshot uploaded = %v, want %v\ncalls:\n%s", uploaded, tc.wantUploaded, calls)
 			}
-			if !strings.Contains(calls, "put-bucket-versioning --bucket data-bucket") {
+			if !strings.Contains(calls, "put-bucket-versioning --bucket snapshot-bucket") {
 				t.Fatalf("versioning was not requested:\n%s", calls)
+			}
+		})
+	}
+}
+
+func TestEtcdSnapshotUploadKMS(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required to run the snapshot scripts")
+	}
+	for _, key := range []string{operatorEtcdSnapshotBucketEnv, operatorEtcdSnapshotPrefixEnv, operatorEtcdSnapshotEndpointEnv, operatorEtcdSnapshotCreateBucketEnv, operatorEtcdSnapshotProtectBucketEnv} {
+		t.Setenv(key, "")
+	}
+	key := "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+	for _, tc := range []struct {
+		name, arn, want string
+	}{
+		{name: "set", arn: " " + key + " ", want: "--sse aws:kms --sse-kms-key-id " + key},
+		{name: "unset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upload, _ := snapshotWorkloads(t, tc.arn)
+			out, calls, err := runUploadScript(t, bash, upload, "", "")
+			if err != nil {
+				t.Fatalf("upload: %v\n%s", err, out)
+			}
+			copies := 0
+			for _, line := range strings.Split(calls, "\n") {
+				if !strings.Contains(line, "s3 cp") {
+					continue
+				}
+				copies++
+				if tc.want == "" && strings.Contains(line, "--sse") {
+					t.Fatalf("no SSE without a KMS key: %s", line)
+				}
+				if tc.want != "" && !strings.Contains(line, tc.want) {
+					t.Fatalf("upload missing %q: %s", tc.want, line)
+				}
+			}
+			if copies != 2 {
+				t.Fatalf("expected snapshot and checksum uploads, got %d:\n%s", copies, calls)
 			}
 		})
 	}
