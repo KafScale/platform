@@ -29,7 +29,7 @@ import (
 
 func TestProxyAdvertisesLibrdkafkaFetchCompatibility(t *testing.T) {
 	p := &proxy{apiVersions: generateProxyApiVersions()}
-	wire, err := p.handleApiVersions(&protocol.RequestHeader{APIVersion: 3})
+	wire, err := p.handleApiVersions(context.Background(), &protocol.RequestHeader{APIVersion: 3}, newConnPool(time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

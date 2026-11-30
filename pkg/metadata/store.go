@@ -304,6 +304,14 @@ func consumerKey(group, topic string, partition int32) string {
 
 // CreateTopic implements Store.CreateTopic.
 func (s *InMemoryStore) CreateTopic(ctx context.Context, spec TopicSpec) (*protocol.MetadataTopic, error) {
+	return s.createTopic(ctx, spec, nil)
+}
+
+func (s *InMemoryStore) CreateTopicWithConfig(ctx context.Context, spec TopicSpec, config *metadatapb.TopicConfig) (*protocol.MetadataTopic, error) {
+	return s.createTopic(ctx, spec, config)
+}
+
+func (s *InMemoryStore) createTopic(ctx context.Context, spec TopicSpec, config *metadatapb.TopicConfig) (*protocol.MetadataTopic, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -345,7 +353,12 @@ func (s *InMemoryStore) CreateTopic(ctx context.Context, spec TopicSpec) (*proto
 		Partitions: partitions,
 	}
 	s.state.Topics = append(s.state.Topics, newTopic)
-	s.topicConfigs[spec.Name] = defaultTopicConfigFromTopic(&newTopic, spec.ReplicationFactor)
+	cfg := defaultTopicConfigFromTopic(&newTopic, spec.ReplicationFactor)
+	if config != nil {
+		cfg.RetentionMs, cfg.RetentionBytes, cfg.SegmentBytes = config.RetentionMs, config.RetentionBytes, config.SegmentBytes
+		cfg.Config = maps.Clone(config.Config)
+	}
+	s.topicConfigs[spec.Name] = cfg
 	return &newTopic, nil
 }
 

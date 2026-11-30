@@ -17,6 +17,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/KafScale/platform/v2/pkg/acl"
 	metadatapb "github.com/KafScale/platform/v2/pkg/gen/metadata"
@@ -44,23 +46,19 @@ func (h *handler) normalizeCreateTopic(topic kmsg.CreateTopicsRequestTopic, vers
 	if topic.NumPartitions <= 0 {
 		return topic, kerr.InvalidPartitions
 	}
-	if topic.ReplicationFactor <= 0 {
-		return topic, kerr.InvalidReplicationFactor
-	}
-	if len(topic.Configs) > 0 {
-		return topic, &kerr.Error{Code: kerr.InvalidConfig.Code, Message: "creation-time config overrides are not supported; use AlterConfigs"}
+	if topic.ReplicationFactor != 1 {
+		return topic, &kerr.Error{Code: kerr.InvalidReplicationFactor.Code, Message: fmt.Sprintf("KafScale supports replication factor 1; requested %d", topic.ReplicationFactor)}
 	}
 	return topic, nil
 }
 
-func (h *handler) createTopicResponseConfigs(ctx context.Context, header *protocol.RequestHeader, validateOnly bool, result *kmsg.CreateTopicsResponseTopic) {
+func (h *handler) createTopicResponseConfigs(ctx context.Context, header *protocol.RequestHeader, validateOnly bool, cfg *metadatapb.TopicConfig, result *kmsg.CreateTopicsResponseTopic) {
 	principal := principalFromContext(ctx, header)
 	if !h.allowTopic(principal, result.Topic, acl.ActionFetch) {
 		h.recordAuthzDeniedWithPrincipal(principal, acl.ActionFetch, acl.ResourceTopic, result.Topic)
 		result.ConfigErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
 		return
 	}
-	cfg := &metadatapb.TopicConfig{RetentionMs: -1, RetentionBytes: -1}
 	if !validateOnly {
 		stored, err := h.store.FetchTopicConfig(ctx, result.Topic)
 		if err != nil {
@@ -71,5 +69,103 @@ func (h *handler) createTopicResponseConfigs(ctx context.Context, header *protoc
 	}
 	for _, config := range h.topicConfigEntries(cfg, nil) {
 		result.Configs = append(result.Configs, kmsg.CreateTopicsResponseTopicConfig{Name: config.Name, Value: config.Value, ReadOnly: config.ReadOnly, Source: int8(config.Source), IsSensitive: config.IsSensitive})
+	}
+}
+
+type topicConfigCreator interface {
+	CreateTopicWithConfig(context.Context, metadata.TopicSpec, *metadatapb.TopicConfig) (*protocol.MetadataTopic, error)
+}
+
+func createTopicConfig(topic kmsg.CreateTopicsRequestTopic) (*metadatapb.TopicConfig, *kerr.Error) {
+	cfg := &metadatapb.TopicConfig{Name: topic.Topic, RetentionMs: -1, RetentionBytes: -1}
+	seen := make(map[string]bool, len(topic.Configs))
+	for _, entry := range topic.Configs {
+		if seen[entry.Name] || !applyTopicConfig(cfg, entry.Name, entry.Value) {
+			return nil, &kerr.Error{Code: kerr.InvalidConfig.Code, Message: fmt.Sprintf("invalid or unsupported topic config %q", entry.Name)}
+		}
+		seen[entry.Name] = true
+	}
+	return cfg, nil
+}
+
+func applyTopicConfig(cfg *metadatapb.TopicConfig, name string, input *string) bool {
+	if input == nil {
+		return false
+	}
+	value, err := parseConfigInt64(*input)
+	if err != nil {
+		return false
+	}
+	switch name {
+	case configRetentionMs:
+		if value < -1 {
+			return false
+		}
+		cfg.RetentionMs = value
+	case configRetentionBytes:
+		if value < -1 {
+			return false
+		}
+		cfg.RetentionBytes = value
+	case configSegmentBytes:
+		if value <= 0 {
+			return false
+		}
+		cfg.SegmentBytes = value
+	default:
+		return false
+	}
+	return true
+}
+
+func (h *handler) createTopicResult(ctx context.Context, header *protocol.RequestHeader, dry bool, requested kmsg.CreateTopicsRequestTopic, result *kmsg.CreateTopicsResponseTopic) {
+	topic, invalid := h.normalizeCreateTopic(requested, header.APIVersion)
+	if invalid != nil {
+		result.ErrorCode, result.ErrorMessage = invalid.Code, kmsg.StringPtr(invalid.Error())
+		return
+	}
+	cfg, invalid := createTopicConfig(topic)
+	if invalid != nil {
+		result.ErrorCode, result.ErrorMessage = invalid.Code, kmsg.StringPtr(invalid.Error())
+		return
+	}
+	var created *protocol.MetadataTopic
+	var err error
+	spec := metadata.TopicSpec{Name: topic.Topic, NumPartitions: topic.NumPartitions, ReplicationFactor: topic.ReplicationFactor}
+	switch {
+	case dry:
+		err = h.validateCreateTopic(ctx, topic)
+	case len(topic.Configs) == 0:
+		created, err = h.store.CreateTopic(ctx, spec)
+	default:
+		if creator, ok := h.store.(topicConfigCreator); ok {
+			created, err = creator.CreateTopicWithConfig(ctx, spec, cfg)
+		} else {
+			err = errors.New("metadata store does not support atomic topic config creation")
+		}
+	}
+	if err != nil {
+		var kafkaError *kerr.Error
+		switch {
+		case errors.As(err, &kafkaError):
+			result.ErrorCode = kafkaError.Code
+		case errors.Is(err, metadata.ErrTopicExists):
+			result.ErrorCode = protocol.TOPIC_ALREADY_EXISTS
+		case errors.Is(err, metadata.ErrInvalidTopic):
+			result.ErrorCode = protocol.INVALID_TOPIC_EXCEPTION
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			result.ErrorCode = protocol.REQUEST_TIMED_OUT
+		default:
+			result.ErrorCode = protocol.UNKNOWN_SERVER_ERROR
+		}
+		result.ErrorMessage = kmsg.StringPtr(err.Error())
+		return
+	}
+	if created != nil {
+		result.TopicID = created.TopicID
+	}
+	if header.APIVersion >= 5 {
+		result.NumPartitions, result.ReplicationFactor = topic.NumPartitions, 1
+		h.createTopicResponseConfigs(ctx, header, dry, cfg, result)
 	}
 }

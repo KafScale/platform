@@ -535,18 +535,40 @@ func (s *EtcdStore) CreatePartitions(ctx context.Context, topic string, partitio
 
 // CreateTopic applies only the requested creation to the latest etcd snapshot.
 func (s *EtcdStore) CreateTopic(ctx context.Context, spec TopicSpec) (*protocol.MetadataTopic, error) {
+	return s.createTopic(ctx, spec, nil)
+}
+
+func (s *EtcdStore) CreateTopicWithConfig(ctx context.Context, spec TopicSpec, config *metadatapb.TopicConfig) (*protocol.MetadataTopic, error) {
+	return s.createTopic(ctx, spec, cloneTopicConfig(config))
+}
+
+func (s *EtcdStore) createTopic(ctx context.Context, spec TopicSpec, config *metadatapb.TopicConfig) (*protocol.MetadataTopic, error) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var topic *protocol.MetadataTopic
+	var committed *metadatapb.TopicConfig
 	_, err := s.mutateSnapshot(ctx, func(candidate *InMemoryStore, _ int64) ([]clientv3.Cmp, []clientv3.Op, error) {
 		var err error
-		topic, err = candidate.CreateTopic(ctx, spec)
-		return nil, nil, err
+		topic, err = candidate.CreateTopicWithConfig(ctx, spec, config)
+		if err != nil || config == nil {
+			return nil, nil, err
+		}
+		committed, err = candidate.FetchTopicConfig(ctx, spec.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+		payload, err := EncodeTopicConfig(committed)
+		return nil, []clientv3.Op{clientv3.OpPut(TopicConfigKey(spec.Name), string(payload))}, err
 	})
 	if err != nil {
 		return nil, err
+	}
+	if committed != nil {
+		if err := s.metadata.UpdateTopicConfig(context.WithoutCancel(ctx), committed); err != nil {
+			return nil, err
+		}
 	}
 	return topic, nil
 }

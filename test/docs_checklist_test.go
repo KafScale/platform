@@ -49,6 +49,10 @@ func TestTopicCreateDocsShowSupportedCounts(t *testing.T) {
 			}
 		}
 	}
+	compatibility := readRepoDoc(t, "examples/E50_JS-kafscale-demo/KAFSCALE-COMPATIBILITY.md")
+	if !strings.Contains(compatibility, "CreateTopics v0 to v7") || strings.Contains(compatibility, "CreateTopics v0 to v2") {
+		t.Error("compatibility guide must describe CreateTopics v0 to v7")
+	}
 	doc := readRepoDoc(t, "docs/protocol.md")
 	var defaults, explicit bool
 	for _, command := range create.FindAllString(doc, -1) {
@@ -60,7 +64,7 @@ func TestTopicCreateDocsShowSupportedCounts(t *testing.T) {
 	if !defaults || !explicit {
 		t.Error("docs/protocol.md must show both default and explicit topic creation")
 	}
-	for _, want := range []string{"v4+", "KAFSCALE_AUTO_CREATE_PARTITIONS", "v0–v3"} {
+	for _, want := range []string{"v4+", "KAFSCALE_AUTO_CREATE_PARTITIONS", "v0-v3"} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("docs/protocol.md does not explain %s", want)
 		}

@@ -267,6 +267,19 @@ func TestKafkaCliAdminTopics(t *testing.T) {
 		t.Fatalf("resolved defaults missing from CLI describe:\n%s", described)
 	}
 
+	configured := topic + "-configured"
+	configuredCreate := fmt.Sprintf("%s --bootstrap-server %s --create --topic %s --config retention.ms=60000 --config retention.bytes=10000 --config segment.bytes=1048576", topicsCmd, bootstrap, configured)
+	runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", configuredCreate)...)
+	configuredDescribe := fmt.Sprintf("%s --bootstrap-server %s --describe --topic %s", topicsCmd, bootstrap, configured)
+	configuredOutput := string(runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", configuredDescribe)...))
+	for _, setting := range []string{"retention.ms=60000", "retention.bytes=10000", "segment.bytes=1048576"} {
+		if !strings.Contains(configuredOutput, setting) {
+			t.Fatalf("missing %s in CLI describe: %s", setting, configuredOutput)
+		}
+	}
+	configuredDelete := fmt.Sprintf("%s --bootstrap-server %s --delete --topic %s", topicsCmd, bootstrap, configured)
+	runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", configuredDelete)...)
+
 	listScript := fmt.Sprintf("%s --bootstrap-server %s --list", topicsCmd, bootstrap)
 	listOutput := runCmdGetOutput(t, ctx, "docker", append(runArgs, image, "sh", "-c", listScript)...)
 	if !strings.Contains(string(listOutput), topic) {

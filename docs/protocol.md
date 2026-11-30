@@ -75,7 +75,7 @@ partition.
 kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --create --topic orders
 ```
 
-Explicit counts continue to work, including with legacy v0–v3 clients:
+Explicit counts continue to work, including with legacy v0-v3 clients:
 
 ```bash
 kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --create --topic orders \
@@ -86,9 +86,17 @@ Responses include resolved partition counts, replication factor, and stored
 configs from v5, plus the created topic ID in v7. `validateOnly` resolves and
 validates defaults without creating a topic or allocating an ID. Config-read
 failures or denied config-read permissions use the separate topic config error
-field; a successful creation remains successful. Manual replica assignments and
-creation-time config overrides return validation errors. Runtime config changes
-use the existing `AlterConfigs` allowlist.
+field; a successful creation remains successful. Creation accepts `retention.ms`,
+`retention.bytes`, and `segment.bytes` with the same validation as `AlterConfigs`; topic metadata and overrides commit together.
+Unknown configs, invalid values and manual assignments return validation errors.
+Replication factors other than 1 are rejected explicitly. Every occurrence of
+a duplicated topic name returns `INVALID_REQUEST` without creating that topic.
+The request timeout bounds metadata operations; zero expires immediately.
+
+Proxies intersect CreateTopics support with every available broker during
+ApiVersions negotiation. Mixed v2/v7 broker deployments therefore advertise v2
+until all backends support newer versions. A failed capability probe omits
+CreateTopics from that response.
 
 A broker with a fresh metadata store starts with no topics. Application topics,
 including `orders`, must be explicitly created or auto-created through a permitted

@@ -1375,56 +1375,29 @@ func (h *handler) handleCreateTopics(ctx context.Context, header *protocol.Reque
 	if header.APIVersion < 0 || header.APIVersion > protocol.CreateTopicsMaxVersion {
 		return nil, fmt.Errorf("create topics version %d not supported", header.APIVersion)
 	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(max(req.TimeoutMillis, 0))*time.Millisecond)
+	defer cancel()
 	resp := kmsg.NewPtrCreateTopicsResponse()
 	available := h.allowAdminAPIs && h.etcdAvailable()
+	counts := make(map[string]int, len(req.Topics))
+	for _, topic := range req.Topics {
+		counts[topic.Topic]++
+	}
 	for _, requested := range req.Topics {
 		result := kmsg.NewCreateTopicsResponseTopic()
 		result.Topic = requested.Topic
-		if !h.allowAdminAPIs {
+		switch {
+		case !h.allowAdminAPIs:
 			result.ErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
 			result.ErrorMessage = kmsg.StringPtr("admin APIs disabled")
-		} else if !available {
+		case !available:
 			result.ErrorCode = protocol.REQUEST_TIMED_OUT
 			result.ErrorMessage = kmsg.StringPtr("etcd unavailable")
-		} else {
-			topic, invalid := h.normalizeCreateTopic(requested, header.APIVersion)
-			if invalid != nil {
-				result.ErrorCode = invalid.Code
-				result.ErrorMessage = kmsg.StringPtr(invalid.Error())
-			} else {
-				var created *protocol.MetadataTopic
-				var err error
-				if req.ValidateOnly {
-					err = h.validateCreateTopic(ctx, topic)
-				} else {
-					created, err = h.store.CreateTopic(ctx, metadata.TopicSpec{Name: topic.Topic, NumPartitions: topic.NumPartitions, ReplicationFactor: topic.ReplicationFactor})
-				}
-				if err != nil {
-					switch {
-					case errors.Is(err, metadata.ErrTopicExists):
-						result.ErrorCode = protocol.TOPIC_ALREADY_EXISTS
-					case errors.Is(err, metadata.ErrInvalidTopic):
-						result.ErrorCode = kerr.InvalidReplicationFactor.Code
-					case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-						result.ErrorCode = protocol.REQUEST_TIMED_OUT
-					default:
-						result.ErrorCode = protocol.UNKNOWN_SERVER_ERROR
-					}
-					result.ErrorMessage = kmsg.StringPtr(err.Error())
-				} else {
-					if created != nil {
-						result.TopicID = created.TopicID
-					}
-					if header.APIVersion >= 5 {
-						result.NumPartitions = topic.NumPartitions
-						result.ReplicationFactor = 1
-						if created != nil && len(created.Partitions) > 0 {
-							result.ReplicationFactor = int16(len(created.Partitions[0].Replicas))
-						}
-						h.createTopicResponseConfigs(ctx, header, req.ValidateOnly, &result)
-					}
-				}
-			}
+		case counts[requested.Topic] > 1:
+			result.ErrorCode = protocol.INVALID_REQUEST
+			result.ErrorMessage = kmsg.StringPtr("duplicate topic in request")
+		default:
+			h.createTopicResult(ctx, header, req.ValidateOnly, requested, &result)
 		}
 		resp.Topics = append(resp.Topics, result)
 	}
@@ -1480,16 +1453,6 @@ func (h *handler) handleDeleteTopics(ctx context.Context, header *protocol.Reque
 }
 
 func (h *handler) validateCreateTopic(ctx context.Context, topic kmsg.CreateTopicsRequestTopic) error {
-	if err := metadata.ValidateTopicName(topic.Topic); err != nil {
-		return err
-	}
-	if topic.NumPartitions <= 0 {
-		return metadata.ErrInvalidTopic
-	}
-	replicationFactor := topic.ReplicationFactor
-	if replicationFactor <= 0 {
-		replicationFactor = 1
-	}
 	meta, err := h.store.Metadata(ctx, nil)
 	if err != nil {
 		return err
@@ -1499,8 +1462,8 @@ func (h *handler) validateCreateTopic(ctx context.Context, topic kmsg.CreateTopi
 			return metadata.ErrTopicExists
 		}
 	}
-	if int(replicationFactor) > len(meta.Brokers) {
-		return metadata.ErrInvalidTopic
+	if len(meta.Brokers) == 0 {
+		return &kerr.Error{Code: kerr.InvalidReplicationFactor.Code, Message: "cannot create a topic without a broker"}
 	}
 	return nil
 }
@@ -1718,36 +1681,8 @@ func (h *handler) handleAlterConfigs(ctx context.Context, header *protocol.Reque
 		}
 		errorCode := int16(protocol.NONE)
 		for _, entry := range resource.Configs {
-			if entry.Value == nil {
+			if !applyTopicConfig(updated, entry.Name, entry.Value) {
 				errorCode = protocol.INVALID_CONFIG
-				break
-			}
-			switch entry.Name {
-			case configRetentionMs:
-				value, err := parseConfigInt64(*entry.Value)
-				if err != nil || (value < 0 && value != -1) {
-					errorCode = protocol.INVALID_CONFIG
-					break
-				}
-				updated.RetentionMs = value
-			case configRetentionBytes:
-				value, err := parseConfigInt64(*entry.Value)
-				if err != nil || (value < 0 && value != -1) {
-					errorCode = protocol.INVALID_CONFIG
-					break
-				}
-				updated.RetentionBytes = value
-			case configSegmentBytes:
-				value, err := parseConfigInt64(*entry.Value)
-				if err != nil || value <= 0 {
-					errorCode = protocol.INVALID_CONFIG
-					break
-				}
-				updated.SegmentBytes = value
-			default:
-				errorCode = protocol.INVALID_CONFIG
-			}
-			if errorCode != protocol.NONE {
 				break
 			}
 		}

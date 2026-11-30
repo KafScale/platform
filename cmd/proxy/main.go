@@ -760,7 +760,7 @@ func (p *proxy) handleConnection(ctx context.Context, conn net.Conn) {
 		}
 
 		if header.APIKey == protocol.APIKeyApiVersion {
-			resp, err := p.handleApiVersions(header)
+			resp, err := p.handleApiVersions(ctx, header, pool)
 			if err != nil {
 				p.logger.Warn("api versions handling failed", "error", err)
 				return
@@ -1412,7 +1412,7 @@ func waitBackendRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func (p *proxy) handleApiVersions(header *protocol.RequestHeader) ([]byte, error) {
+func (p *proxy) handleApiVersions(ctx context.Context, header *protocol.RequestHeader, pool *connPool) ([]byte, error) {
 	resp := kmsg.NewPtrApiVersionsResponse()
 	resp.ErrorCode = protocol.NONE
 	responseVersion := header.APIVersion
@@ -1420,7 +1420,21 @@ func (p *proxy) handleApiVersions(header *protocol.RequestHeader) ([]byte, error
 		resp.ErrorCode = protocol.UNSUPPORTED_VERSION
 		responseVersion = 0
 	}
-	resp.ApiKeys = p.apiVersions
+	resp.ApiKeys = append([]kmsg.ApiVersionsResponseApiKey(nil), p.apiVersions...)
+	if resp.ErrorCode == protocol.NONE {
+		maximum := p.backendCreateTopicsVersion(ctx, header, pool)
+		for i, api := range resp.ApiKeys {
+			if api.ApiKey != protocol.APIKeyCreateTopics {
+				continue
+			}
+			if maximum < api.MinVersion {
+				resp.ApiKeys = append(resp.ApiKeys[:i], resp.ApiKeys[i+1:]...)
+			} else {
+				resp.ApiKeys[i].MaxVersion = min(api.MaxVersion, maximum)
+			}
+			break
+		}
+	}
 	return protocol.EncodeResponse(header.CorrelationID, responseVersion, resp), nil
 }
 

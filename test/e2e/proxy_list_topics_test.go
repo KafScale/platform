@@ -124,7 +124,7 @@ func TestProxyListTopicsAfterCreateE2E(t *testing.T) {
 	}{
 		{"default-counts", -1, -1, 3}, {"default-partitions", -1, 1, 3}, {"default-replicas", 2, -1, 2},
 	} {
-		result, err := admin.CreateTopic(ctx, tc.partitions, tc.replicas, nil, tc.name)
+		result, err := admin.CreateTopic(ctx, tc.partitions, tc.replicas, map[string]*string{"retention.ms": kmsg.StringPtr("60000"), "retention.bytes": kmsg.StringPtr("10000"), "segment.bytes": kmsg.StringPtr("1048576")}, tc.name)
 		if err != nil || result.NumPartitions != tc.want || result.ReplicationFactor != 1 || result.ID == (kadm.TopicID{}) || len(result.Configs) != 3 {
 			t.Fatalf("default creation: %+v %v", result, err)
 		}

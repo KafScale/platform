@@ -150,7 +150,7 @@ func TestAuthenticatedPrincipalOverridesClientID(t *testing.T) {
 				t.Fatal(r)
 			}
 		}},
-		{&kmsg.CreateTopicsRequest{Topics: []kmsg.CreateTopicsRequestTopic{{Topic: "forbidden", NumPartitions: 1}}}, func(data []byte) {
+		{&kmsg.CreateTopicsRequest{TimeoutMillis: 15000, Topics: []kmsg.CreateTopicsRequestTopic{{Topic: "forbidden", NumPartitions: 1}}}, func(data []byte) {
 			r := decodeKmsgResponse(t, 0, data, kmsg.NewPtrCreateTopicsResponse)
 			if r.Topics[0].ErrorCode != protocol.TOPIC_AUTHORIZATION_FAILED {
 				t.Fatal(r)

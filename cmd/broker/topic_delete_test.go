@@ -111,7 +111,7 @@ func TestDeleteTopicKeepsDataAndRecreatedTopicStartsEmpty(t *testing.T) {
 	if _, err := time.Parse(time.RFC3339, record.DeletedAt); err != nil {
 		t.Fatalf("deleted_at: %v", err)
 	}
-	create := &kmsg.CreateTopicsRequest{Topics: []kmsg.CreateTopicsRequestTopic{{Topic: "orders", NumPartitions: 1, ReplicationFactor: 1}}}
+	create := &kmsg.CreateTopicsRequest{TimeoutMillis: 15000, Topics: []kmsg.CreateTopicsRequestTopic{{Topic: "orders", NumPartitions: 1, ReplicationFactor: 1}}}
 	payload, err = h.handleCreateTopics(ctx, &protocol.RequestHeader{CorrelationID: 3}, create)
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +232,7 @@ func TestRecreatedTopicRejectsCachedTopicID(t *testing.T) {
 	if resp := decodeKmsgResponse(t, 0, wire, kmsg.NewPtrDeleteTopicsResponse); resp.Topics[0].ErrorCode != 0 {
 		t.Fatal(resp)
 	}
-	wire, err = h.handleCreateTopics(ctx, &protocol.RequestHeader{APIVersion: 0}, &kmsg.CreateTopicsRequest{Topics: []kmsg.CreateTopicsRequestTopic{{Topic: "orders", NumPartitions: 1, ReplicationFactor: 1}}})
+	wire, err = h.handleCreateTopics(ctx, &protocol.RequestHeader{APIVersion: 0}, &kmsg.CreateTopicsRequest{TimeoutMillis: 15000, Topics: []kmsg.CreateTopicsRequestTopic{{Topic: "orders", NumPartitions: 1, ReplicationFactor: 1}}})
 	if err != nil {
 		t.Fatal(err)
 	}
