@@ -27,7 +27,7 @@ limitations under the License.
 
 # Kafka Protocol Support
 
-Kafscale implements a focused subset of the Kafka protocol. Versions below reflect what the broker advertises in ApiVersions today.
+Kafscale implements a focused subset of the Kafka protocol. Versions below reflect what the broker advertises in ApiVersions in the current release, v2.1.0. Behavior that is already on main and ships in the next release is called out in place.
 
 ## Topic identity
 
@@ -86,6 +86,19 @@ kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --create --topic orders \
   --partitions 3 --replication-factor 1
 ```
 
+CreateTopics v0 to v7 is in the next release, pending ([#458](https://github.com/KafScale/platform/issues/458)). Until then, always pass `--partitions` and `--replication-factor 1`.
+
+In the next release (already on main):
+
+A broker with a fresh metadata store starts with no topics. Application topics,
+including `orders`, must be explicitly created or auto-created through a permitted
+Kafka request. Existing persisted topics are loaded on restart.
+
+Metadata v4 and later respect `AllowAutoTopicCreation`: an unknown topic returns
+`UNKNOWN_TOPIC_OR_PARTITION` without creating it when the flag is false. Creation
+requires both the flag and `KAFSCALE_AUTO_CREATE_TOPICS=true`. Metadata v0 to v3
+have no client flag and use the broker setting.
+
 `ListOffsets` does not auto-create topics, regardless of the broker's auto-create
 setting. Earliest and latest lookups return `UNKNOWN_TOPIC_OR_PARTITION` for
 missing topics or partitions. Deadline/cancellation errors return
@@ -93,6 +106,45 @@ missing topics or partitions. Deadline/cancellation errors return
 returns `KAFKA_STORAGE_ERROR` on every version, as Kafka does. Other failures
 return `UNKNOWN_SERVER_ERROR`. Failed lookups
 emit warning logs with topic, partition, requested timestamp, error code, and cause.
+
+In the next release (already on main):
+
+Timestamp lookups (`ListOffsets` timestamp >= 0) return the earliest offset
+whose record timestamp is at least the requested time, with the actual record
+timestamp. No match returns offset and timestamp `-1` (an empty offset array in
+v0). Lookups use the same visibility boundary as Fetch: with the default
+`KAFSCALE_PRODUCE_SYNC_FLUSH=true`, an unflushed acks=0 tail is excluded. When
+sync flush is disabled, read-uncommitted lookups and latest offsets include the
+buffered tail; read-committed requests remain bounded by durable offsets.
+Earliest (`-2`) and latest (`-1`) responses use timestamp `-1`. Other negative
+timestamp selectors return `INVALID_REQUEST`.
+
+A sparse time index is persisted in each S3 `.index` object. Its cumulative
+maxima are computed from record timestamps, including compressed records.
+Producer-supplied timestamp-type flags and maxima are normalized to CreateTime
+using the timestamps encoded in the records.
+`KAFSCALE_TIME_INDEX_INTERVAL_BATCHES` controls density (default 128; nonpositive
+values use that default). A lookup skips older segments, finds a candidate
+window, and scans that window with one range GET. Buffered records are scanned
+locally. New segments persist verified batch timestamp maxima and protect the
+verification flag with a header checksum. Restore rebuilds the sparse index
+from these headers during its existing segment validation pass, without
+another index GET or record decompression. Legacy segments rebuild timestamp
+maxima from records. Recovery never rewrites immutable objects. Interval
+changes affect newly written index objects; existing objects retain their
+original density. In-memory indexes use the current interval when rebuilt on
+restore. Legacy offset-index readers ignore the optional time-index trailer.
+See the
+[storage format](/storage-format/#index-file-format).
+
+`DescribeConfigs` broker resources require a valid ID matching the receiving
+broker; mismatched or malformed IDs return `INVALID_REQUEST` without configs.
+An empty broker name returns the dynamic cluster defaults, currently an empty
+successful result. The proxy routes named broker resources by real broker ID,
+including node 0, without falling back to another broker. Unknown IDs return
+`INVALID_REQUEST`; an unavailable target returns `REQUEST_TIMED_OUT`. Topic and
+default resources are forwarded together. Advertised listeners in proxy responses
+use the proxy's advertised host and port.
 
 ## Explicitly Unsupported
 
@@ -187,6 +239,6 @@ keeping old logs can reuse producer IDs.
 Kafscale rejects SASL handshake/auth requests as unsupported
 API keys and closes the connection (no SASL-specific error payload is returned).
 
-Fetch v4 is advertised for librdkafka MsgVer2 negotiation. Produce accepts magic-2 record batches; legacy magic-0/1 MessageSets return `UNSUPPORTED_VERSION` (35), and truncated record batches return `CORRUPT_MESSAGE` (2).
+Fetch v4 is advertised for librdkafka MsgVer2 negotiation. Produce accepts magic-2 record batches; legacy magic-0/1 MessageSets return `UNSUPPORTED_VERSION` (35), and truncated record batches return `CORRUPT_MESSAGE` (2). In the next release (already on main), batch timestamp metadata is normalized to CreateTime from record timestamps, including producer batches carrying the LogAppendTime flag. Broker-side LogAppendTime policy is not currently configurable.
 
 Classic consumer-group APIs also advertise their older supported versions for librdkafka feature detection: FindCoordinator v0-v3, JoinGroup/SyncGroup/Heartbeat/LeaveGroup v0-v4, OffsetCommit v1-v3, and OffsetFetch v1-v5.

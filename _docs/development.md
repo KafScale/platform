@@ -51,7 +51,7 @@ make commit-check
 - `pkg/gen/`: auto-generated protobuf + gRPC Go code (ignored until `buf generate` runs)
 - `docs/`: specs and this guide
 - `test/`: integration + e2e suites
-- [`docs/storage.md`](/storage/): deeper design notes for the storage subsystem, including S3 client expectations
+- [`docs/architecture.md`](/architecture/): current write path, read path, and cache. Produce flush policy is in the [operations guide](/operations/).
 
 Refer to `kafscale-spec.md` for the detailed package-by-package breakdown.
 
@@ -72,7 +72,9 @@ Refer to `kafscale-spec.md` for the detailed package-by-package breakdown.
 | `make test-operator-kind` | Build required images and run the operator kind suite. Use `KAFSCALE_KIND_KUBE_PROXY_MODE=nftables` on hosts without working iptables. |
 | `make demo` | Local demo with broker + console + embedded etcd. |
 | `make demo-platform` | Kind-based demo (operator HA + managed etcd + console). |
-| `make docker-build` | Build broker/operator/console/sql-processor images locally. |
+| `make iceberg-demo` | Run the Iceberg processor kind demo. See the [user guide](https://github.com/KafScale/platform/blob/main/addons/processors/iceberg-processor/user-guide.md#one-command-demo) for cleanup and image overrides. |
+| `make kafsql-demo` | Run the KAFSQL kind demo and psql checks. See the [user guide](https://github.com/KafScale/platform/blob/main/addons/processors/sql-processor/user-guide.md#one-command-demo) for cleanup and image overrides. |
+| `make docker-build` | Build broker, operator, console, proxy, MCP, schema registry, e2e client, etcd-tools and SQL processor images locally. The Iceberg processor is built by `make iceberg-demo`, not this target. |
 | `make docker-clean` | Remove dev images + Docker caches. |
 | `make stop-containers` | Stop leftover MinIO/kind containers. |
 | `make tidy` | Clean go.mod/go.sum. |
@@ -154,6 +156,27 @@ To add headers to new files, run `python3 hack/license_headers.py`.
 
 ## Test Workflows (Details)
 
+### Local e2e ports
+
+Embedded etcd binds its client and peer listeners directly on port zero. Broker
+fixtures use `startBrokerProcess`, which makes at most three startup attempts
+with fresh Kafka, metrics, and control addresses after bind collisions. Callers
+use the returned addresses. When a retry moves the broker, snapshot repair finds
+its entry by broker ID and updates only its port, preserving the advertised host.
+Metrics readiness requires the child's successful bind log and the broker's HTTP
+metrics payload. Failed children are stopped and reaped before retrying. Other
+startup errors and cancellation are not retried.
+
+`freeAddr` and `pickFreePort` only select addresses; they cannot reserve a port
+for a subprocess. New broker fixtures should use the shared startup helper.
+Reproduce the port and coordinator-restart regressions under repeated startup:
+
+```sh
+KAFSCALE_E2E=1 go test -race -tags=e2e ./test/e2e \
+  -run '^(TestBrokerStartup(RetriesOccupiedPorts|RetryLimits|RepairsSnapshotAfterCollision|RetriesAuxiliaryListeners|CleanupDoesNotRewait|CancellationStopsChild|RejectsUnrelatedMetrics)|TestDeleteConsumerGroupAfterCoordinatorCrash|TestSnapshotPublishAndBrokerConsumption)$' \
+  -count=20 -timeout=15m
+```
+
 ### Local MinIO / S3 setup
 
 `make test-produce-consume` assumes there is an S3 endpoint in front of the broker, so we keep a local MinIO container (`kafscale-minio`) running to exercise a production-like S3 stack.
@@ -178,9 +201,9 @@ Related targets:
 
 ### Demo workflow
 
-Need an interactive run? `make demo` boots embedded etcd plus the broker + console, opens `http://127.0.0.1:48080/ui/`, and keeps everything running until you hit `Ctrl+C`. It is the quickest way to click around the UI while real messages flow through the broker/MinIO stack.
+Need an interactive run? `make demo` boots embedded etcd plus the broker + console, opens `http://127.0.0.1:48080/ui/`, and keeps everything running until you hit `Ctrl+C`. It is the quickest way to click around the UI while real messages flow through the broker/MinIO stack. Topic auto-creation defaults to on; set `KAFSCALE_AUTO_CREATE_TOPICS` before `make demo` if you need a different value.
 
-The demo wires `KAFSCALE_CONSOLE_BROKER_METRICS_URL=http://127.0.0.1:39093/metrics` so the console scrapes broker Prometheus metrics and populates the S3/metrics cards with live data. Any other process starting `cmd/console` can set the same env var (for example, `go run ./cmd/console`) to render broker-reported S3 state/latency instead of the mock placeholders.
+The demo wires `KAFSCALE_CONSOLE_BROKER_METRICS_URL=http://127.0.0.1:39093/metrics` so the console scrapes broker Prometheus metrics and populates the S3/metrics cards with live data. Any other process starting `cmd/console` can set the same env var (for example, `go run ./cmd/console`) to render broker-reported S3 state and latency. Without that scrape, or when it fails, those cards show n/a.
 
 The broker exports live throughput gauges (`kafscale_produce_rps` / `kafscale_fetch_rps`) so the UI can show messages-per-second alongside S3 latency. The sliding window defaults to 60 seconds; override it with `KAFSCALE_THROUGHPUT_WINDOW_SEC` before starting the broker if you want a shorter (spikier) or longer (smoother) view.
 
@@ -217,6 +240,26 @@ The broker reads `KAFSCALE_LOG_LEVEL` at start-up. If the variable is unset we o
 - `KAFSCALE_MINIO_IMAGE`: MinIO image for kind e2e and the Java LFS integration test (default `kafscale-minio:local`, built by `make docker-build-minio`).
 - `KAFSCALE_LOCAL_FRANZ`: Use local franz-go build in tests.
 
+### Build and test variables
+
+These variables are read by the build and release scripts and the browser demo
+test, not by any running component, so they do not appear in the
+[Environment variable index](/operations/#environment-variable-index).
+
+| Variable | Read by | Default | What it does |
+| --- | --- | --- | --- |
+| `REPO_ROOT` | `addons/processors/iceberg-processor/Dockerfile` (build arg), `deploy/docker/docker-bake.json`, iceberg processor `Makefile` | `.` | Path copied into the build as `/src` when building against the local platform source |
+| `MODULE_DIR` | `addons/processors/iceberg-processor/Dockerfile` (build arg), iceberg processor `Makefile` | `.` | Processor directory under `/src` that the build runs in |
+| `USE_LOCAL_PLATFORM` | `addons/processors/iceberg-processor/Dockerfile` (build arg), `addons/processors/iceberg-processor/prepare-platform.sh` | `0` | `1` builds the processor against the local platform checkout; `0` requires a published `PLATFORM_VERSION` instead |
+| `DEMO_TEST_SKIP_BUILD` | `scripts/test_browser_demo.sh` | `0` | `1` skips building the images and uses ones that already exist |
+| `DEMO_BASE_URL` | `lfs-client-sdk/js-browser/demo/playwright.config.mjs` (set by `scripts/test_browser_demo.sh`) | `http://127.0.0.1:3072` | Base URL for the Playwright demo tests when run directly (`npm run test:demo`); `scripts/test_browser_demo.sh` overrides it with the demo container's loopback port |
+| `PUBLISH_IMAGES` | `scripts/build_release_images.sh` | `false` | `true` pushes the release images, `false` only builds; any other value fails |
+| `RELEASE_TAG` | `scripts/build_release_images.sh` | none | Image tag and `org.opencontainers.image.version` label; must match `v*` (a version number after the `v`), and `GITHUB_REF` must be a tag when publishing |
+| `SOURCE_REVISION` | `scripts/build_release_images.sh` | empty | `org.opencontainers.image.revision` label |
+
+`PUBLISH_IMAGES`, `RELEASE_TAG`, and `SOURCE_REVISION` are set by the release
+workflow (`.github/workflows/docker.yml`) and normally are not set by hand.
+
 ### Demo workload tuning
 
 - `KAFSCALE_DEMO_BROKER_ADDR`
@@ -224,30 +267,9 @@ The broker reads `KAFSCALE_LOG_LEVEL` at start-up. If the variable is unset we o
 - `KAFSCALE_DEMO_MESSAGES_PER_SEC`
 - `KAFSCALE_DEMO_GROUP`
 
-### Broker / S3
+### Broker, S3, logging, and operator
 
-- `KAFSCALE_S3_BUCKET`
-- `KAFSCALE_S3_REGION`
-- `KAFSCALE_S3_NAMESPACE`
-- `KAFSCALE_S3_ENDPOINT`
-- `KAFSCALE_S3_PATH_STYLE`
-- `KAFSCALE_S3_KMS_ARN`
-- `KAFSCALE_S3_ACCESS_KEY`
-- `KAFSCALE_S3_SECRET_KEY`
-- `KAFSCALE_S3_SESSION_TOKEN`
-- `KAFSCALE_USE_MEMORY_S3`
-- `KAFSCALE_THROUGHPUT_WINDOW_SEC`
-
-### Broker logging
-
-- `KAFSCALE_LOG_LEVEL`
-- `KAFSCALE_TRACE_KAFKA`
-
-### Operator / etcd
-
-- `KAFSCALE_ETCD_ENDPOINTS`
-- `KAFSCALE_ETCD_USERNAME`
-- `KAFSCALE_ETCD_PASSWORD`
+Production and runtime environment variables, including defaults and behavior, are in the [Environment variable index](/operations/#environment-variable-index).
 
 ## Kafka Compatibility Tracking
 
@@ -277,7 +299,7 @@ To stay Kafka-compatible we track every protocol key + version that upstream exp
 | 19 | CreateTopics | 7 | ✅ Implemented (v0-2) |
 | 20 | DeleteTopics | 6 | ✅ Implemented (v0-2) |
 | 21 | DeleteRecords | 2 | ❌ Rely on S3 lifecycle |
-| 22 | InitProducerId | 4 | ❌ Transactions out of scope |
+| 22 | InitProducerId | 4 | ✅ Implemented (v0-4), nontransactional idempotence only |
 | 23 | OffsetForLeaderEpoch | 3 | ✅ Implemented |
 | 24 | AddPartitionsToTxn | 3 | ❌ Transactions out of scope |
 | 25 | AddOffsetsToTxn | 3 | ❌ Transactions out of scope |
@@ -300,6 +322,8 @@ To stay Kafka-compatible we track every protocol key + version that upstream exp
 | 42 | DeleteGroups | 0-2 | ✅ Implemented |
 
 We revisit this table each milestone. Anything marked 🔜 or ❌ has a pointer in the spec backlog so we can track when to bring it online (e.g., DescribeGroups/ListGroups for Kafka UI parity, OffsetForLeaderEpoch for catch-up tooling).
+
+ListOffsets timestamp lookups and DescribeConfigs routing by broker ID are fixed on main and ship in the next release ([#454](https://github.com/KafScale/platform/issues/454), [#455](https://github.com/KafScale/platform/issues/455)). CreateTopics v0 to v7 is in the next release, pending ([#458](https://github.com/KafScale/platform/issues/458)).
 
 ## Coding Standards
 
