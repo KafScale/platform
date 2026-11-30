@@ -340,7 +340,7 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				"attempt=0\n" +
 				"while [ $attempt -lt 15 ]; do\n" +
 				"  LATEST=\"\"\n" +
-				"  if LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$SNAPSHOT_BUCKET\" --prefix \"$PREFIX\" --query 'sort_by(Contents[?ends_with(Key, `.db`)] || `[]`, &LastModified)[-1].Key' --output json); then\n" +
+				"  if LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$SNAPSHOT_BUCKET\" --prefix \"$PREFIX\" --query 'sort_by(Contents[?ends_with(Key, `.db`)] || `[]`, &Key)[-1].Key' --output json); then\n" +
 				"    if LATEST=$(printf '%s' \"$LISTING\" | " + snapshotKeyDecodeCommand + "); then\n" +
 				"      LISTING_SUCCEEDED=1\n" +
 				"      DECODE_FAILED=0\n" +
@@ -372,10 +372,10 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				"  exit 1\n" +
 				"fi\n" +
 				"DOWNLOAD_BUCKET=\"$SNAPSHOT_BUCKET\"\n" +
-				"if [ -z \"$LATEST\" ]; then\n" +
+				"if [ -z \"$LATEST\" ] && [ -n \"$LEGACY_SNAPSHOT_BUCKET\" ]; then\n" +
 				"  LEGACY_BASE=\"s3://$LEGACY_SNAPSHOT_BUCKET/$LEGACY_SNAPSHOT_PREFIX/\"\n" +
-				"  echo \"no snapshot found in $BASE; checking the location used before this release, $LEGACY_BASE\"\n" +
-				"  if LEGACY_LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$LEGACY_SNAPSHOT_BUCKET\" --prefix \"$LEGACY_SNAPSHOT_PREFIX/\" --delimiter / --query 'sort_by(Contents[?ends_with(Key, `.db`)] || `[]`, &LastModified)[-1].Key' --output json) && LATEST=$(printf '%s' \"$LEGACY_LISTING\" | " + snapshotKeyDecodeCommand + "); then\n" +
+				"  echo \"no snapshot found in $BASE; checking the location used before this release, $LEGACY_BASE, for snapshots from the last 7 days\"\n" +
+				"  if LEGACY_LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$LEGACY_SNAPSHOT_BUCKET\" --prefix \"$LEGACY_SNAPSHOT_PREFIX/\" --delimiter / --query 'Contents[?ends_with(Key, `.db`)].[Key, LastModified]' --output json) && LATEST=$(printf '%s' \"$LEGACY_LISTING\" | python -c '" + legacySnapshotPickScript + "'); then\n" +
 				"    case \"$LATEST\" in\n" +
 				"      *.db) DOWNLOAD_BUCKET=\"$LEGACY_SNAPSHOT_BUCKET\" ;;\n" +
 				"      *) LATEST=\"\" ;;\n" +
@@ -650,7 +650,7 @@ func reconcileEtcdSnapshotCronJob(ctx context.Context, c client.Client, scheme *
 						"      esac\n" +
 						"    fi\n" +
 						"  else\n" +
-						"    echo \"snapshot bucket is the cluster data bucket; leaving bucket versioning off\"\n" +
+						"    echo \"snapshot bucket has the same name as spec.s3.bucket; leaving bucket versioning off\"\n" +
 						"  fi\n" +
 						"  if ! aws $ENDPOINT_OPT s3api put-public-access-block --bucket \"$SNAPSHOT_BUCKET\" --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true >/dev/null 2>&1; then\n" +
 						"    echo \"public access block unsupported by endpoint; continuing\"\n" +
@@ -699,6 +699,25 @@ const snapshotCredentialsSelectScript = "kafscale_trim() {\n" +
 	"if [ -n \"$AWS_SECRET_ACCESS_KEY\" ]; then export AWS_SECRET_ACCESS_KEY; else unset AWS_SECRET_ACCESS_KEY; fi\n" +
 	"if [ -n \"$AWS_SESSION_TOKEN\" ]; then export AWS_SESSION_TOKEN; else unset AWS_SESSION_TOKEN; fi\n" +
 	"unset KS_ACCESS KS_SECRET KS_TOKEN KS_PAIR_TOKEN PAIR_ACCESS PAIR_SECRET PAIR_TOKEN\n"
+
+const legacySnapshotPickScript = `import calendar, json, re, sys, time
+rows = json.load(sys.stdin)
+assert rows is None or isinstance(rows, list)
+cutoff = time.time() - 7 * 24 * 3600
+latest = ""
+for row in rows or []:
+    assert isinstance(row, list) and len(row) == 2
+    key, modified = row
+    match = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$", modified)
+    assert match
+    seconds = calendar.timegm(time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S"))
+    zone = match.group(3)
+    if zone and zone != "Z":
+        offset = int(zone[1:3]) * 3600 + int(zone[-2:]) * 60
+        seconds = seconds - offset if zone[0] == "+" else seconds + offset
+    if seconds >= cutoff and key.endswith(".db") and key > latest:
+        latest = key
+sys.stdout.write(latest.encode("utf-8") if sys.version_info[0] == 2 else latest)`
 
 const snapshotKeyDecodeCommand = "python -c 'import json,sys; key=json.load(sys.stdin); assert key is None or isinstance(key, type(u\"\")); sys.stdout.write((key.encode(\"utf-8\") if sys.version_info[0] == 2 else key) if key is not None else \"\")'"
 
@@ -884,10 +903,10 @@ func snapshotPrefix(cluster *kafscalev1.KafscaleCluster) string {
 }
 
 func legacySnapshotLocation(cluster *kafscalev1.KafscaleCluster) (string, string) {
-	bucket := strings.TrimSpace(os.Getenv(operatorEtcdSnapshotBucketEnv))
-	if bucket == "" {
-		bucket = legacySnapshotBucket(cluster)
+	if strings.TrimSpace(os.Getenv(operatorEtcdSnapshotBucketEnv)) != "" {
+		return "", ""
 	}
+	bucket := legacySnapshotBucket(cluster)
 	prefix := strings.Trim(strings.TrimSpace(os.Getenv(operatorEtcdSnapshotPrefixEnv)), "/")
 	if prefix == "" {
 		prefix = legacySnapshotPrefix

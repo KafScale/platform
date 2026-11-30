@@ -43,14 +43,26 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	objects := func(prefix string, newestFirst bool) []map[string]string {
-		result := []map[string]string{{"Key": prefix + "a.db", "LastModified": "2026-11-01T00:00:00Z"}}
+	const older, newer = "20261101000000.db", "20261102000000.db"
+	objects := func(prefix string, copied bool) []map[string]string {
+		result := []map[string]string{{"Key": prefix + older, "LastModified": "2026-11-01T00:00:00Z"}}
 		for i := 0; i < 1001; i++ {
 			result = append(result, map[string]string{"Key": fmt.Sprintf("%shealth/%04d.txt", prefix, i), "LastModified": "2026-11-07T00:00:00Z"})
 		}
-		result = append(result, map[string]string{"Key": prefix + "z.db", "LastModified": "2026-11-02T00:00:00Z"})
-		if newestFirst {
-			result[0]["LastModified"] = "2026-11-03T00:00:00Z"
+		result = append(result, map[string]string{"Key": prefix + newer, "LastModified": "2026-11-02T00:00:00Z"})
+		if copied {
+			result[0]["LastModified"] = "2026-11-30T00:00:01Z"
+			result[len(result)-1]["LastModified"] = "2026-11-30T00:00:00Z"
+		}
+		return result
+	}
+	now := time.Now().UTC()
+	modified := func(age time.Duration, layout string) string { return now.Add(-age).Format(layout) }
+	const cliLayout = "2006-01-02T15:04:05+00:00"
+	legacy := func(entries ...string) []map[string]string {
+		var result []map[string]string
+		for i := 0; i < len(entries); i += 2 {
+			result = append(result, map[string]string{"Key": "etcd-snapshots/" + entries[i], "LastModified": entries[i+1]})
 		}
 		return result
 	}
@@ -64,16 +76,23 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 		legacyRaw                   string
 		legacyExit, legacyCalls     int
 		wantBucket                  string
+		noLegacyBucket              bool
 	}{
-		{name: "newest_on_last_page", prefix: "snap", objects: objects("snap/", false), want: "snap/z.db", calls: 1},
-		{name: "newest_on_first_page", prefix: "snap", objects: objects("snap/", true), want: "snap/a.db", calls: 1},
-		{name: "health_only_last_page", prefix: "snap", objects: objects("snap/", true)[:1002], want: "snap/a.db", calls: 1},
-		{name: "partial_stdout_nonzero", prefix: "snap", objects: objects("snap/", false), raw: `"snap/partial.db"`, failures: 1, exit: 1, want: "snap/z.db", calls: 2},
-		{name: "partial_stdout_timeout", prefix: "snap", objects: objects("snap/", false), raw: `"snap/partial.db"`, failures: 1, exit: 124, want: "snap/z.db", calls: 2},
+		{name: "newest_on_last_page", prefix: "snap", objects: objects("snap/", false), want: "snap/" + newer, calls: 1},
+		{name: "copied_older_key_has_newer_time", prefix: "snap", objects: objects("snap/", true), want: "snap/" + newer, calls: 1},
+		{name: "health_only_last_page", prefix: "snap", objects: objects("snap/", true)[:1002], want: "snap/" + older, calls: 1},
+		{name: "key_order_across_years", prefix: "snap", want: "snap/20270101000000.db", calls: 1, objects: []map[string]string{
+			{"Key": "snap/20261231235959.db", "LastModified": "2026-12-31T23:59:59Z"},
+			{"Key": "snap/20270101000000.db", "LastModified": "2026-11-01T00:00:00Z"},
+			{"Key": "snap/20260909090909.db", "LastModified": "2027-02-01T00:00:00Z"},
+			{"Key": "snap/20270101000000.db.sha256", "LastModified": "2027-03-01T00:00:00Z"},
+		}},
+		{name: "partial_stdout_nonzero", prefix: "snap", objects: objects("snap/", false), raw: `"snap/partial.db"`, failures: 1, exit: 1, want: "snap/" + newer, calls: 2},
+		{name: "partial_stdout_timeout", prefix: "snap", objects: objects("snap/", false), raw: `"snap/partial.db"`, failures: 1, exit: 124, want: "snap/" + newer, calls: 2},
 		{name: "persistent_partial_failure", prefix: "snap", raw: `"snap/partial.db"`, failures: 15, exit: 1, calls: 15, wantError: "could not list snapshots successfully"},
 		{name: "persistent_no_output_failure", prefix: "snap", failures: 15, exit: 1, calls: 15, wantError: "could not list snapshots successfully"},
 		{name: "failures_then_empty", prefix: "snap", failures: 2, exit: 1, calls: 15, legacyCalls: 1},
-		{name: "failures_then_snapshot", prefix: "snap", raw: `"snap/partial.db"`, failures: 2, exit: 1, objects: objects("snap/", false), want: "snap/z.db", calls: 3},
+		{name: "failures_then_snapshot", prefix: "snap", raw: `"snap/partial.db"`, failures: 2, exit: 1, objects: objects("snap/", false), want: "snap/" + newer, calls: 3},
 		{name: "multiple_keys", prefix: "snap", raw: "snap/a.db\nsnap/b.db", calls: 15, wantError: "could not decode snapshot listing"},
 		{name: "multiple_json_keys", prefix: "snap", raw: `["snap/a.db","snap/b.db"]`, calls: 15, wantError: "could not decode snapshot listing"},
 		{name: "invalid_suffix", prefix: "snap", raw: `"snap/a.db.sha256"`, calls: 15, legacyCalls: 1},
@@ -81,23 +100,31 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 		{name: "broken_python", prefix: "snap", brokenPython: true, calls: 15, wantError: "could not decode snapshot listing"},
 		{name: "malformed_successful_listing", prefix: "snap", raw: `{broken`, calls: 15, wantError: "could not decode snapshot listing"},
 		{name: "invalid_then_empty", prefix: "snap", raw: `{broken`, failures: 1, calls: 15, legacyCalls: 1},
-		{name: "invalid_then_snapshot", prefix: "snap", raw: `{broken`, failures: 1, objects: objects("snap/", false), want: "snap/z.db", calls: 2},
+		{name: "invalid_then_snapshot", prefix: "snap", raw: `{broken`, failures: 1, objects: objects("snap/", false), want: "snap/" + newer, calls: 2},
 		{name: "empty_bucket", prefix: "snap", calls: 15, legacyCalls: 1},
 		{name: "no_snapshots", prefix: "snap", objects: []map[string]string{{"Key": "snap/health/check.txt", "LastModified": "2026-11-07"}}, calls: 15, legacyCalls: 1},
-		{name: "literal_metacharacters", prefix: "s[nap].*+?$^(x)|'`", objects: objects("s[nap].*+?$^(x)|'`/", false), want: "s[nap].*+?$^(x)|'`/z.db", calls: 1},
+		{name: "literal_metacharacters", prefix: "s[nap].*+?$^(x)|'`", objects: objects("s[nap].*+?$^(x)|'`/", false), want: "s[nap].*+?$^(x)|'`/" + newer, calls: 1},
 		{name: "key_whitespace_unicode", prefix: "snap", objects: []map[string]string{{"Key": "snap/sub dir/quote\"tab\tline\né.db", "LastModified": "2026-11-07"}}, want: "snap/sub dir/quote\"tab\tline\né.db", calls: 1},
-		{name: "empty_prefix", objects: objects("", false), want: "z.db", calls: 1},
-		{name: "legacy_newest_direct_child", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/2.db", legacy: []map[string]string{
-			{"Key": "etcd-snapshots/1.db", "LastModified": "2026-10-01T00:00:00Z"},
-			{"Key": "etcd-snapshots/2.db", "LastModified": "2026-10-02T00:00:00Z"},
-			{"Key": "etcd-snapshots/2.db.sha256", "LastModified": "2026-10-03T00:00:00Z"},
-			{"Key": "etcd-snapshots/other/demo/9.db", "LastModified": "2026-10-09T00:00:00Z"},
-		}},
-		{name: "legacy_nested_only", prefix: "snap", calls: 15, legacyCalls: 1, legacy: []map[string]string{{"Key": "etcd-snapshots/other/demo/9.db", "LastModified": "2026-10-09T00:00:00Z"}}},
+		{name: "empty_prefix", objects: objects("", false), want: newer, calls: 1},
+		{name: "legacy_newest_key_direct_child", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/20261125000000.db", legacy: append(
+			legacy("20261124000000.db", modified(time.Hour, cliLayout), "20261125000000.db", modified(2*time.Hour, cliLayout), "20261125000000.db.sha256", modified(time.Hour, cliLayout)),
+			map[string]string{"Key": "etcd-snapshots/other/demo/20261129000000.db", "LastModified": modified(time.Hour, cliLayout)})},
+		{name: "legacy_nested_only", prefix: "snap", calls: 15, legacyCalls: 1, legacy: []map[string]string{{"Key": "etcd-snapshots/other/demo/20261129000000.db", "LastModified": modified(time.Hour, cliLayout)}}},
+		{name: "legacy_all_stale", prefix: "snap", calls: 15, legacyCalls: 1, legacy: legacy("20261101000000.db", modified(8*24*time.Hour, cliLayout), "20261102000000.db", modified(7*24*time.Hour+time.Minute, cliLayout))},
+		{name: "legacy_stale_newer_key_ignored", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/20261101000000.db", legacy: legacy("20261101000000.db", modified(6*24*time.Hour, cliLayout), "20261102000000.db", modified(8*24*time.Hour, cliLayout))},
+		{name: "legacy_time_formats", prefix: "snap", calls: 15, legacyCalls: 1, wantBucket: "old-backups", want: "etcd-snapshots/20261104000000.db", legacy: legacy(
+			"20261101000000.db", modified(time.Hour, "2006-01-02T15:04:05.000000+00:00"),
+			"20261102000000.db", modified(time.Hour, "2006-01-02T15:04:05Z"),
+			"20261103000000.db", now.Add(-7*24*time.Hour+time.Hour).In(time.FixedZone("", 2*3600)).Format("2006-01-02T15:04:05-07:00"),
+			"20261104000000.db", now.Add(-7*24*time.Hour+time.Hour).In(time.FixedZone("", -5*3600)).Format("2006-01-02T15:04:05-0700"),
+			"20261105000000.db", now.Add(-7*24*time.Hour-time.Hour).In(time.FixedZone("", -5*3600)).Format("2006-01-02T15:04:05-07:00"),
+		)},
 		{name: "legacy_empty", prefix: "snap", calls: 15, legacyCalls: 1},
 		{name: "legacy_missing_bucket", prefix: "snap", calls: 15, legacyCalls: 1, legacyExit: 254},
 		{name: "legacy_undecodable", prefix: "snap", calls: 15, legacyCalls: 1, legacyRaw: "{broken"},
-		{name: "legacy_not_read_when_new_exists", prefix: "snap", objects: objects("snap/", false), want: "snap/z.db", calls: 1, legacy: []map[string]string{{"Key": "etcd-snapshots/2.db", "LastModified": "2026-12-01T00:00:00Z"}}},
+		{name: "legacy_bad_timestamp", prefix: "snap", calls: 15, legacyCalls: 1, legacyRaw: `[["etcd-snapshots/20261101000000.db", "yesterday"]]`},
+		{name: "legacy_not_read_when_new_exists", prefix: "snap", objects: objects("snap/", false), want: "snap/" + newer, calls: 1, legacy: legacy("20261201000000.db", modified(time.Hour, cliLayout))},
+		{name: "legacy_disabled_by_bucket_override", prefix: "snap", calls: 15, noLegacyBucket: true, legacy: legacy("20261124000000.db", modified(time.Hour, cliLayout))},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -152,8 +179,13 @@ func TestSnapshotDownloadRenderedScript(t *testing.T) {
 			t.Setenv("SNAPSHOT_STUB_DIR", dir)
 			t.Setenv("SNAPSHOT_BUCKET", "backups")
 			t.Setenv("SNAPSHOT_PREFIX", tt.prefix)
-			t.Setenv("LEGACY_SNAPSHOT_BUCKET", "old-backups")
-			t.Setenv("LEGACY_SNAPSHOT_PREFIX", "etcd-snapshots")
+			if tt.noLegacyBucket {
+				t.Setenv("LEGACY_SNAPSHOT_BUCKET", "")
+				t.Setenv("LEGACY_SNAPSHOT_PREFIX", "")
+			} else {
+				t.Setenv("LEGACY_SNAPSHOT_BUCKET", "old-backups")
+				t.Setenv("LEGACY_SNAPSHOT_PREFIX", "etcd-snapshots")
+			}
 			t.Setenv("AWS_MAX_ATTEMPTS", "1")
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -240,8 +272,9 @@ if option("--bucket") == "old-backups":
     if fixture["legacy_raw"]:
         print(fixture["legacy_raw"])
         sys.exit(0)
-    children = [o for o in (fixture["legacy"] or []) if "/" not in o["Key"][len("etcd-snapshots/"):] and o["Key"].endswith(".db")]
-    print(json.dumps(sorted(children, key=lambda o:o["LastModified"])[-1]["Key"] if children else None))
+    assert option("--query") == "Contents[?ends_with(Key, " + chr(96) + ".db" + chr(96) + ")].[Key, LastModified]"
+    children = [[o["Key"], o["LastModified"]] for o in (fixture["legacy"] or []) if "/" not in o["Key"][len("etcd-snapshots/"):] and o["Key"].endswith(".db")]
+    print(json.dumps(children if children else None))
     sys.exit(0)
 assert option("--bucket") == "backups"
 prefix = fixture["prefix"] + ("/" if fixture["prefix"] else "")
@@ -262,9 +295,9 @@ def select(items):
     if query == "Contents[].Key":
         return [o["Key"] for o in items]
     assert "ends_with(Key, " + chr(96) + ".db" + chr(96) + ")" in query
-    assert "sort_by(" in query and "LastModified" in query and "[-1].Key" in query
+    assert "sort_by(" in query and "&Key)" in query and "[-1].Key" in query
     snapshots = [o for o in items if o["Key"].endswith(".db")]
-    return sorted(snapshots, key=lambda o:o["LastModified"])[-1]["Key"] if snapshots else None
+    return sorted(snapshots, key=lambda o:o["Key"])[-1]["Key"] if snapshots else None
 if option("--output") == "json":
     assert "--no-paginate" not in args and "--max-items" not in args
     print(json.dumps(select(objects)))

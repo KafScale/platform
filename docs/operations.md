@@ -504,7 +504,8 @@ Snapshots use the cluster's `spec.s3` target by default: the same bucket, endpoi
 
 With the default shared bucket:
 
-- `protectBucket` does not turn on versioning when the snapshot bucket is the cluster data bucket. Versioning cannot be turned off again once enabled, and it would keep every deleted segment and index as a billed noncurrent version. The Job logs `snapshot bucket is the cluster data bucket; leaving bucket versioning off` and still applies the public access block. Use a separate snapshot bucket if you want versioned snapshots.
+- `protectBucket` does not turn on versioning when the snapshot bucket has the same name as `spec.s3.bucket`. Versioning cannot be turned off again once enabled, and it would keep every deleted segment and index as a billed noncurrent version. The Job logs `snapshot bucket has the same name as spec.s3.bucket; leaving bucket versioning off` and still applies the public access block. Use a separate snapshot bucket if you want versioned snapshots.
+- With one operator running several clusters, do not point `operator.etcdSnapshot.bucket` at any cluster's data bucket. The check compares names only, so the snapshot Job of every other cluster would turn on versioning for that data bucket.
 - Bucket lifecycle rules that are not limited to a prefix also expire snapshots. Scope expiry rules for broker data to the broker prefix (`<namespace>/`) and give `_kafscale/etcd-snapshots/` its own retention of at least 7 days.
 - The snapshot Job needs `s3:PutObject` and the etcd restore init container needs `s3:ListBucket` and `s3:GetObject` on the snapshot prefix. The operator access check needs `s3:PutObject` and `s3:DeleteObject` on `<prefix>/<namespace>/<cluster>/health/`. The brokers already need these on the bucket.
 
@@ -518,9 +519,13 @@ The operator checks that it can write the snapshot location on reconcile. It wri
 
 Earlier releases wrote snapshots to `kafscale-etcd-<namespace>-<cluster>` under `etcd-snapshots/`, or to `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET` and `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` when set. After the upgrade the CronJob writes to the new location. The new snapshot settings change the etcd StatefulSet, so etcd pods restart. With persistent etcd storage the restarted pods keep their data. With in-memory etcd (`operator.etcdStorageMemory`) they restore from S3.
 
-For this release only, the etcd restore init container falls back to the old location when the new prefix has no `.db` snapshot. It reads the old default bucket `kafscale-etcd-<namespace>-<cluster>`, or the configured bucket, under `etcd-snapshots/` or the configured prefix, and only takes snapshots directly under that prefix. If the old location cannot be read, the pod starts without a restore, as before. The credentials need `s3:ListBucket` and `s3:GetObject` there. The next release drops the fallback.
+The etcd restore init container restores the snapshot with the greatest key name. Snapshot keys are UTC timestamps (`YYYYmmddHHMMSS.db`), so this is the newest snapshot even after a copy resets the object times. Do not store other `.db` objects under the snapshot prefix.
 
-Before upgrading, copy the existing snapshots to the new location so a restore never depends on the fallback. Run this with credentials that can read the old bucket and write the cluster bucket, for example from an AWS profile or environment, add `--endpoint-url` for a non-AWS provider, and add `--sse aws:kms --sse-kms-key-id <key>` when `spec.s3.kmsKeyArn` is set:
+For this release only, when `operator.etcdSnapshot.bucket` is not set and the new prefix has no `.db` snapshot, the restore init container falls back to the old default location: bucket `kafscale-etcd-<namespace>-<cluster>`, under `etcd-snapshots/` or `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` when set. It only takes snapshots directly under that prefix whose last modified time is within the last 7 days, so the fallback stops on its own once the old snapshots age out. If the old location cannot be read, the pod starts without a restore, as before. The credentials need `s3:ListBucket` and `s3:GetObject` there. The next release drops the fallback.
+
+When `operator.etcdSnapshot.bucket` is set there is no fallback, because that bucket can be shared by several clusters and its old flat prefix does not say which cluster a snapshot belongs to. If you used it before, copy the snapshots by hand before upgrading.
+
+Before upgrading, copy the existing snapshots to the new location so a restore never depends on the fallback. The command below uses the old defaults. If you used a custom snapshot bucket or prefix before, change the source path to `s3://<old bucket>/<old prefix>/`, and if you set `operator.etcdSnapshot.bucket` or `operator.etcdSnapshot.prefix` now, change the destination to `s3://<bucket>/<prefix>/<namespace>/<cluster>/`. Run it with credentials that can read the old bucket and write the cluster bucket, for example from an AWS profile or environment, add `--endpoint-url` for a non-AWS provider, and add `--sse aws:kms --sse-kms-key-id <key>` when `spec.s3.kmsKeyArn` is set:
 
 ```bash
 namespace='<namespace>'

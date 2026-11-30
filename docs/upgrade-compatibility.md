@@ -28,14 +28,16 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
   `_kafscale/etcd-snapshots/<namespace>/<cluster>/`. Earlier releases used a
   separate `kafscale-etcd-<namespace>-<cluster>` bucket. The change restarts
   the etcd pods. Copy the old snapshots to the new prefix before upgrading,
-  and take a manual snapshot right after. For this release the etcd restore
-  also falls back to the old location when the new prefix has no snapshot,
-  which matters for in-memory etcd. See
+  and take a manual snapshot right after. For this release, when
+  `operator.etcdSnapshot.bucket` is not set, the etcd restore also falls back
+  to the old default location when the new prefix has no snapshot, using only
+  snapshots from the last 7 days. This matters for in-memory etcd. If you set
+  the snapshot bucket before, copy the snapshots by hand. See
   [Upgrading from separate snapshot buckets](operations.md#upgrading-from-separate-snapshot-buckets).
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` (`operator.etcdSnapshot.prefix`) is
   now a base prefix. The operator appends `<namespace>/<cluster>`.
-- `protectBucket` no longer turns on versioning when snapshots share the
-  cluster data bucket. It still applies the public access block. Versioning is
+- `protectBucket` no longer turns on versioning when the snapshot bucket has
+  the same name as `spec.s3.bucket`. It still applies the public access block. Versioning is
   enabled only for a separate snapshot bucket.
 - When `spec.s3.kmsKeyArn` is set, snapshots are uploaded with SSE-KMS using
   that key.

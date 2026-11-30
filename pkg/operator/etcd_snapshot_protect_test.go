@@ -109,7 +109,7 @@ func TestEtcdSnapshotProtectSharedBucketSkipsVersioning(t *testing.T) {
 		if strings.Contains(calls, "put-bucket-versioning") {
 			t.Fatalf("versioning must stay off on the data bucket:\n%s", calls)
 		}
-		if !strings.Contains(out, "snapshot bucket is the cluster data bucket; leaving bucket versioning off") {
+		if !strings.Contains(out, "snapshot bucket has the same name as spec.s3.bucket; leaving bucket versioning off") {
 			t.Fatalf("skip not logged:\n%s", out)
 		}
 		if !strings.Contains(calls, "put-public-access-block --bucket data-bucket") || !strings.Contains(calls, "s3 cp") {
@@ -128,7 +128,20 @@ func TestEtcdSnapshotProtectSeparateBucketVersioning(t *testing.T) {
 	}
 	t.Setenv(operatorEtcdSnapshotBucketEnv, "snapshot-bucket")
 	t.Setenv(operatorEtcdSnapshotProtectBucketEnv, "1")
-	upload, _ := snapshotWorkloads(t, "")
+	upload, initContainers := snapshotWorkloads(t, "")
+	found := false
+	for _, container := range initContainers {
+		if container.Name != "snapshot-download" {
+			continue
+		}
+		found = true
+		if got := envValue(container.Env, "LEGACY_SNAPSHOT_BUCKET"); got != "" {
+			t.Fatalf("a bucket override must disable the old-location fallback, got %q", got)
+		}
+	}
+	if !found {
+		t.Fatal("snapshot-download init container not found")
+	}
 	if got := envValue(upload.Env, "VERSION_BUCKET"); got != "1" {
 		t.Fatalf("VERSION_BUCKET = %q for a separate bucket", got)
 	}

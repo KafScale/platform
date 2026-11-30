@@ -1755,7 +1755,8 @@ func TestLegacySnapshotLocation(t *testing.T) {
 		name, bucketEnv, prefixEnv, wantBucket, wantPrefix string
 	}{
 		{name: "defaults", wantBucket: "kafscale-etcd-team-a-prod-cluster-1", wantPrefix: "etcd-snapshots"},
-		{name: "env overrides", bucketEnv: " shared ", prefixEnv: " /snaps/ ", wantBucket: "shared", wantPrefix: "snaps"},
+		{name: "prefix override keeps the per-cluster bucket", prefixEnv: " /snaps/ ", wantBucket: "kafscale-etcd-team-a-prod-cluster-1", wantPrefix: "snaps"},
+		{name: "bucket override disables the fallback", bucketEnv: " shared ", prefixEnv: "snaps"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(operatorEtcdSnapshotBucketEnv, tc.bucketEnv)
