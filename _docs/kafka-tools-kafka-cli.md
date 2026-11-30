@@ -34,7 +34,7 @@ The examples call the scripts by name. In the container image, they live in `/op
 
 ## Topics
 
-Create a topic. KafScale needs an explicit partition count and replication factor. Use a replication factor of 1, because S3 provides durability:
+Create a topic. On v2.1.0, pass an explicit partition count and a replication factor of 1, because S3 provides durability:
 
 ```bash
 kafka-topics.sh --bootstrap-server "$BOOTSTRAP" --create --topic orders \
@@ -45,7 +45,25 @@ kafka-topics.sh --bootstrap-server "$BOOTSTRAP" --create --topic orders \
 Created topic orders.
 ```
 
-Without `--replication-factor`, the command fails with `Creating topics with default partitions/replication factor are only supported in CreateTopicRequest version 4+`. Support is planned in [#458](https://github.com/KafScale/platform/issues/458).
+Without `--partitions` or `--replication-factor`, Apache Kafka 3 and later clients fail on v2.1.0 with `Creating topics with default partitions/replication factor are only supported in CreateTopicRequest version 4+`.
+
+In the next release, CreateTopics v0 to v7 is supported, so this is enough:
+
+```bash
+kafka-topics.sh --bootstrap-server "$BOOTSTRAP" --create --topic orders
+```
+
+The partition count comes from `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive). The replication factor is 1. Those defaults apply even when automatic topic creation is off. You can still pass `--partitions` and `--replication-factor` explicitly, including from older clients that speak CreateTopics v0 to v3. v5 and later responses return the resolved counts and configs.
+
+Do not pass `--config` at create time. That request is rejected with `INVALID_CONFIG`. After the topic exists, set `retention.ms`, `retention.bytes` or `segment.bytes` with AlterConfigs:
+
+```bash
+kafka-configs.sh --bootstrap-server "$BOOTSTRAP" --alter \
+  --entity-type topics --entity-name orders \
+  --add-config retention.ms=604800000
+```
+
+Current Kafka CLIs, including 4.3.1, send IncrementalAlterConfigs for `--alter`, which KafScale does not implement yet ([#456](https://github.com/KafScale/platform/issues/456)). The command fails until that ships. AlterConfigs v1 already accepts those three keys.
 
 List, describe, add partitions and delete:
 
@@ -119,7 +137,7 @@ kafka-consumer-groups.sh --bootstrap-server "$BOOTSTRAP" --group orders-reader \
   --topic orders --reset-offsets --to-earliest --execute
 ```
 
-`--to-earliest`, `--to-latest` and `--to-offset` work. Do not use `--to-datetime` or `--by-duration` on v2.1.0: they move the group to the end of the log and skip unread records. The fix is tracked in [#454](https://github.com/KafScale/platform/issues/454).
+`--to-earliest`, `--to-latest` and `--to-offset` work. On v2.1.0, do not use `--to-datetime` or `--by-duration`: they move the group to the end of the log and skip unread records. That is fixed on main and ships in the next release ([#454](https://github.com/KafScale/platform/issues/454)).
 
 Delete a group:
 
@@ -140,7 +158,7 @@ orders:1:2
 orders:2:3
 ```
 
-The output is `topic:partition:offset`. Latest and earliest are correct. On v2.1.0 a timestamp passed to `--time` returns the latest offset ([#454](https://github.com/KafScale/platform/issues/454)).
+The output is `topic:partition:offset`. Latest and earliest are correct. On v2.1.0 a timestamp passed to `--time` returns the latest offset. On main, and in the next release, it returns the earliest offset whose record timestamp is at least the requested time, or no match if nothing qualifies ([#454](https://github.com/KafScale/platform/issues/454)).
 
 ## Configs
 
@@ -160,7 +178,7 @@ All configs for topic orders are:
 
 `kafka-configs.sh --alter` fails with `The INCREMENTAL_ALTER_CONFIGS API is not supported by the cluster`. Current Kafka CLIs only use that API to change configs. Support is planned in [#456](https://github.com/KafScale/platform/issues/456).
 
-On v2.1.0, describing broker configs through the proxy can return the config of a different broker ([#455](https://github.com/KafScale/platform/issues/455)).
+On v2.1.0, describing broker configs through the proxy can return the config of a different broker. That is fixed on main and ships in the next release ([#455](https://github.com/KafScale/platform/issues/455)). The proxy routes by the real broker ID, including node 0, and advertised listeners in the response use the proxy address.
 
 ## Connect with mTLS
 

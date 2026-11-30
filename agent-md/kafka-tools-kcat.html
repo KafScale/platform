@@ -89,7 +89,7 @@ kcat -b "$BOOTSTRAP" -G orders-kcat orders -o beginning -e -q -f '%k=%s\n'
 
 Check the group afterwards with [`kafka-consumer-groups.sh --describe`](/kafka-tools/kafka-cli/#consumer-groups).
 
-On v2.1.0, offset lookups by timestamp return the latest offset instead of the first offset at that time. `-Q -t topic:partition:timestamp` prints the end offset, and `-o s@<timestamp>` starts at the end and reads nothing. The fix is tracked in [#454](https://github.com/KafScale/platform/issues/454).
+On v2.1.0, offset lookups by timestamp return the latest offset instead of the first offset at that time. `-Q -t topic:partition:timestamp` prints the end offset, and `-o s@<timestamp>` starts at the end and reads nothing. That is fixed on main and ships in the next release ([#454](https://github.com/KafScale/platform/issues/454)): the lookup returns the earliest matching offset, or none if nothing matches.
 
 ## Connect with mTLS
 

@@ -109,7 +109,7 @@ Checked in the Kpow UI:
 - Produce records from Kpow.
 - Consumer groups: list, state, per-partition offsets and lag.
 
-Topic create and delete, adding partitions, resetting group offsets to earliest or to an offset, and deleting a group use Kafka admin APIs that KafScale supports. We checked those calls with the [Kafka CLI](/kafka-tools/kafka-cli/). When you create a topic in Kpow, enter the partition count and a replication factor of 1.
+Topic create and delete, adding partitions, resetting group offsets to earliest or to an offset, and deleting a group use Kafka admin APIs that KafScale supports. We checked those calls with the [Kafka CLI](/kafka-tools/kafka-cli/). When you create a topic in Kpow on v2.1.0, enter the partition count and a replication factor of 1. In the next release you can leave both blank: KafScale uses `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive) and replication factor 1. Do not set topic configs on the create form; that is rejected with `INVALID_CONFIG`. Set `retention.ms`, `retention.bytes` or `segment.bytes` afterwards with AlterConfigs. Current UIs call IncrementalAlterConfigs, which is still planned in [#456](https://github.com/KafScale/platform/issues/456).
 
 <!-- SCREENSHOT: Kpow data inspect showing recent records from a KafScale topic -->
 *Screenshot coming soon: browsing recent records in Kpow.*
@@ -119,15 +119,16 @@ Topic create and delete, adding partitions, resetting group offsets to earliest 
 
 ## Needs the next release
 
-These are bugs in KafScale v2.1.0 with fixes on the way:
+These are not in v2.1.0. The first three are already fixed on main. Topic create defaults are in the next release.
 
-| Kpow feature | What happens on v2.1.0 | Tracking |
+| Kpow feature | What happens on v2.1.0 | Status |
 | --- | --- | --- |
-| Data inspect by time ("From earliest", "Last hour", "From timestamp", "From datetime") | No records found | [#454](https://github.com/KafScale/platform/issues/454) |
-| Reset group offsets to a date and time | The group moves to the end of the log | [#454](https://github.com/KafScale/platform/issues/454) |
-| Broker configuration | Can show the config of a different broker | [#455](https://github.com/KafScale/platform/issues/455) |
+| Data inspect by time ("From earliest", "Last hour", "From timestamp", "From datetime") | No records found | Fixed on main ([#454](https://github.com/KafScale/platform/issues/454)). Ships in the next release |
+| Reset group offsets to a date and time | The group moves to the end of the log | Fixed on main ([#454](https://github.com/KafScale/platform/issues/454)). Ships in the next release |
+| Broker configuration | Can show the config of a different broker | Fixed on main ([#455](https://github.com/KafScale/platform/issues/455)). Ships in the next release |
+| Create a topic without entering partition count or replication factor | The create fails | In the next release ([#458](https://github.com/KafScale/platform/issues/458)). Defaults: `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive) and replication factor 1. Topic configs entered at create time are rejected with `INVALID_CONFIG` |
 
-Use "Recent" in data inspect until you upgrade. This page will get screenshots of time-based browsing once the fix is released.
+Use "Recent" in data inspect on v2.1.0. This page will get screenshots of time-based browsing once images are built from main.
 
 <!-- SCREENSHOT: Kpow data inspect "Last hour" on a release with #454 fixed -->
 

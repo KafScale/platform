@@ -186,6 +186,8 @@ printf 'k1:hello\nk2:r2\n' | kcat -b $BOOTSTRAP -P -t orders -K: -X acks=all
 kcat -b $BOOTSTRAP -C -t orders -o beginning -e -f '%k:%s\n'
 ```
 
+The create command above is what was tested with v2.1.0. In the next release you can omit `--partitions` and `--replication-factor`. The defaults are `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive) and replication factor 1.
+
 The segments show up in R2 under `<namespace>/<topic>/<partition>/`:
 
 ```bash
