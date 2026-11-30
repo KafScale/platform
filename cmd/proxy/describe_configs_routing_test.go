@@ -191,7 +191,7 @@ func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
 						result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{{Name: "retention.ms", Value: kmsg.StringPtr("1000")}}
 					}
 				} else if resource.ResourceName != "" {
-					result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{{Name: "advertised.listeners", Value: kmsg.StringPtr("internal-broker:9092")}}
+					result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{{Name: "advertised.listeners", Value: kmsg.StringPtr("INTERNAL://internal-broker:9092,EXTERNAL://internal-broker:9093")}}
 				}
 				response.Resources = append(response.Resources, result)
 			}
@@ -246,7 +246,7 @@ func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
 				t.Fatal(result)
 			}
 			if result.ResourceType == kmsg.ConfigResourceTypeBroker && result.ResourceName == "0" {
-				if len(result.Configs) != 1 || result.Configs[0].Value == nil || *result.Configs[0].Value != "public.example:19092" {
+				if len(result.Configs) != 1 || result.Configs[0].Value == nil || *result.Configs[0].Value != "INTERNAL://public.example:19092,EXTERNAL://public.example:19092" {
 					t.Fatalf("backend listener leaked: %+v", result)
 				}
 			}
@@ -263,5 +263,35 @@ func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
 	}
 	if connections.Load() != 1 || topicCalls.Load() != 2 || brokerCalls.Load() != 2 {
 		t.Fatalf("connections=%d topicCalls=%d brokerCalls=%d", connections.Load(), topicCalls.Load(), brokerCalls.Load())
+	}
+}
+
+func TestRewriteAdvertisedListeners(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, host, want string
+		secure                  bool
+	}{
+		{name: "plaintext", input: "PLAINTEXT://broker:9092", host: "public.example", want: "PLAINTEXT://public.example:19092"},
+		{name: "ssl", input: "SSL://broker:9093", host: "public.example", want: "SSL://public.example:19092", secure: true},
+		{name: "named", input: "INTERNAL://broker:9092, EXTERNAL://broker:9093", host: "public.example", want: "INTERNAL://public.example:19092,EXTERNAL://public.example:19092"},
+		{name: "ipv6", input: "PLAINTEXT://[::1]:9092", host: "2001:db8::1", want: "PLAINTEXT://[2001:db8::1]:19092"},
+		{name: "legacy", input: "broker:9092", host: "public.example", want: "PLAINTEXT://public.example:19092"},
+		{name: "legacy_tls", input: "broker:9092", host: "public.example", want: "SSL://public.example:19092", secure: true},
+		{name: "empty", host: "public.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &proxy{advertisedHost: tc.host, advertisedPort: 19092}
+			if tc.secure {
+				p.security = &proxySecurity{}
+			}
+			input := tc.input
+			got := p.rewriteAdvertisedListeners(&input)
+			if got == nil || *got != tc.want || input != tc.input {
+				t.Fatalf("rewritten=%v input=%q, want %q", got, input, tc.want)
+			}
+		})
+	}
+	if got := (&proxy{}).rewriteAdvertisedListeners(nil); got != nil {
+		t.Fatal("nil listener value changed")
 	}
 }

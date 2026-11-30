@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 
 	"github.com/KafScale/platform/v2/pkg/protocol"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -120,7 +121,7 @@ func (p *proxy) handleDescribeConfigsRouting(ctx context.Context, header *protoc
 			if result.ErrorCode == 0 && result.ResourceType == kmsg.ConfigResourceTypeBroker {
 				for j := range result.Configs {
 					if result.Configs[j].Name == "advertised.listeners" {
-						result.Configs[j].Value = kmsg.StringPtr(net.JoinHostPort(p.advertisedHost, strconv.Itoa(int(p.advertisedPort))))
+						result.Configs[j].Value = p.rewriteAdvertisedListeners(result.Configs[j].Value)
 					}
 				}
 			}
@@ -149,4 +150,24 @@ func (p *proxy) connectDescribeConfigsBackend(ctx context.Context, pool *connPoo
 		}
 	}
 	return p.connectBackend(ctx)
+}
+
+func (p *proxy) rewriteAdvertisedListeners(value *string) *string {
+	if value == nil || strings.TrimSpace(*value) == "" {
+		return value
+	}
+	fallback := "PLAINTEXT"
+	if p.security != nil {
+		fallback = "SSL"
+	}
+	address := net.JoinHostPort(p.advertisedHost, strconv.Itoa(int(p.advertisedPort)))
+	listeners := strings.Split(*value, ",")
+	for i, listener := range listeners {
+		name, _, named := strings.Cut(strings.TrimSpace(listener), "://")
+		if !named || name == "" {
+			name = fallback
+		}
+		listeners[i] = name + "://" + address
+	}
+	return kmsg.StringPtr(strings.Join(listeners, ","))
 }
