@@ -18,6 +18,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/KafScale/platform/v2/pkg/metadata"
 	"github.com/KafScale/platform/v2/pkg/protocol"
+	"github.com/KafScale/platform/v2/pkg/storage"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
@@ -120,7 +122,7 @@ func TestListOffsetsFailureMappingAndLogging(t *testing.T) {
 	for _, version := range []int16{0, 4} {
 		for _, timestamp := range []int64{-2, -1, 1234} {
 			for _, failAt := range []int{1, 2} {
-				if failAt == 2 && timestamp != -2 {
+				if failAt == 2 && timestamp == -1 {
 					continue
 				}
 				for _, tc := range []struct {
@@ -132,6 +134,8 @@ func TestListOffsetsFailureMappingAndLogging(t *testing.T) {
 					{"deadline", fmt.Errorf("wrapped: %w", context.DeadlineExceeded), protocol.REQUEST_TIMED_OUT},
 					{"cancelled", fmt.Errorf("wrapped: %w", context.Canceled), protocol.REQUEST_TIMED_OUT},
 					{"parse", errors.New("invalid stored next_offset"), protocol.UNKNOWN_SERVER_ERROR},
+					{"owner", metadata.ErrNotOwner, protocol.NOT_LEADER_OR_FOLLOWER},
+					{"storage", storage.ErrObjectStorage, protocol.KAFKA_STORAGE_ERROR},
 				} {
 					t.Run(fmt.Sprintf("v%d_timestamp_%d_call_%d_%s", version, timestamp, failAt, tc.name), func(t *testing.T) {
 						memory := metadata.NewInMemoryStore(defaultMetadata())
@@ -259,5 +263,62 @@ func TestListOffsetsMixedPartitions(t *testing.T) {
 	}
 	if store.creates.Load() != 0 {
 		t.Fatal("mixed ListOffsets created a topic")
+	}
+}
+
+func TestListOffsetsTimestampResponse(t *testing.T) {
+	for version := int16(0); version <= 4; version++ {
+		for _, flush := range []bool{false, true} {
+			t.Run(fmt.Sprintf("v%d/flush%t", version, flush), func(t *testing.T) {
+				store := metadata.NewInMemoryStore(defaultMetadata())
+				h := newTestHandler(store)
+				log, err := h.getPartitionLog(context.Background(), "orders", 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var records []byte
+				for i, delta := range []int64{0, 100, 200} {
+					record := kmsg.Record{TimestampDelta64: delta, OffsetDelta: int32(i), Value: []byte("value")}
+					record.Length = int32(len(record.AppendTo(nil)) - 1)
+					records = record.AppendTo(records)
+				}
+				batch := kmsg.RecordBatch{Magic: 2, LastOffsetDelta: 2, FirstTimestamp: 1000, MaxTimestamp: 1200, NumRecords: 3, Records: records}
+				data := batch.AppendTo(nil)
+				binary.BigEndian.PutUint32(data[8:12], uint32(len(data)-12))
+				parsed, err := storage.NewRecordBatchFromBytes(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := log.AppendBatch(context.Background(), parsed); err != nil {
+					t.Fatal(err)
+				}
+				if flush {
+					if err := log.Flush(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, tc := range []struct{ target, offset, timestamp int64 }{{0, 0, 1000}, {1000, 0, 1000}, {1050, 1, 1100}, {1200, 2, 1200}, {1201, -1, -1}} {
+					part := requestListOffset(t, h, version, "orders", 0, tc.target)
+					if part.ErrorCode != protocol.NONE {
+						t.Fatalf("target %d: %+v", tc.target, part)
+					}
+					if version == 0 {
+						if tc.offset == -1 {
+							if len(part.OldStyleOffsets) != 0 {
+								t.Fatalf("no match: %+v", part)
+							}
+						} else if len(part.OldStyleOffsets) != 1 || part.OldStyleOffsets[0] != tc.offset {
+							t.Fatalf("v0: %+v", part)
+						}
+					} else if part.Offset != tc.offset || part.Timestamp != tc.timestamp {
+						t.Fatalf("target %d: %+v", tc.target, part)
+					}
+				}
+				invalid := requestListOffset(t, h, version, "orders", 0, -3)
+				if invalid.ErrorCode != protocol.INVALID_REQUEST {
+					t.Fatalf("invalid timestamp: %+v", invalid)
+				}
+			})
+		}
 	}
 }

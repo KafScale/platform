@@ -176,6 +176,28 @@ Sparse index for offset-to-position lookups:
 └────────────────────────────────────────────────────────────────┘
 ```
 
+New `.index` objects append an optional time-index trailer after the v1 sparse
+entries. The v1 prefix and segment format remain unchanged, so old readers can
+ignore the trailer. All integers use big-endian encoding:
+
+| Field | Bytes | Meaning |
+|---|---:|---|
+| Magic | 4 | `TIDX` |
+| Version / reserved | 2 / 2 | `1` / `0` |
+| Entry count | 4 | One entry per record batch |
+| Segment checksum | 4 | CRC32C from the segment footer |
+| Entries | 20 each | Cumulative max timestamp (8), batch base offset (8), segment byte position (4) |
+| Trailer checksum | 4 | CRC32C of the trailer excluding this field |
+
+Cumulative maxima are monotonic even when producer timestamps are not. A broker
+skips segments whose final maximum precedes the request, binary-searches the
+first candidate batch, and range-reads that batch to locate the exact record.
+Live buffered batches are scanned. Restores read S3 indexes, validate their
+entries against the already-validated segment, and cache them; missing or invalid
+sidecars are rebuilt locally, preserving legacy objects and immutable uploads.
+This adds 20 bytes per batch plus 20 bytes per index object. It does not add S3
+objects or change retention, copying, or point-in-time recovery lifecycles.
+
 ---
 
 ## Kafka Protocol Implementation
@@ -192,7 +214,7 @@ decoding the unsupported body and keep the connection open for a client retry.
 |---------|------|---------|--------|-------|
 | 0 | Produce | 0-9 | ✅ Full | Core produce path |
 | 1 | Fetch | 11-13 | ✅ Full | Core consume path |
-| 2 | ListOffsets | 0-4 | ✅ Full | Required for consumers |
+| 2 | ListOffsets | 0-4 | ✅ Full | Earliest, latest, and record timestamp lookup; see [protocol semantics](docs/protocol.md) |
 | 3 | Metadata | 0-12 | ✅ Full | Topic/broker discovery |
 | 8 | OffsetCommit | 3 | ✅ Full | Consumer group tracking (v3 only) |
 | 9 | OffsetFetch | 5 | ✅ Full | Consumer group tracking (v5 only) |
@@ -208,7 +230,7 @@ decoding the unsupported body and keep the connection open for a client retry.
 | 19 | CreateTopics | 0-2 | ✅ Full | Topic management |
 | 20 | DeleteTopics | 0-2 | ✅ Full | Topic management |
 | 22 | InitProducerId | 0-4 | ✅ Nontransactional | Idempotent producers; transactions unsupported |
-| 32 | DescribeConfigs | 4 | ✅ Full | Read topic/broker config |
+| 32 | DescribeConfigs | 4 | ✅ Full | Read topic/broker config with broker-ID validation and proxy routing; see [protocol semantics](docs/protocol.md) |
 | 33 | AlterConfigs | 1 | ✅ Full | Runtime config changes (whitelist) |
 | 37 | CreatePartitions | 0-3 | ✅ Full | Scale partitions without topic recreation |
 | 42 | DeleteGroups | 0-2 | ✅ Full | Consumer group cleanup |

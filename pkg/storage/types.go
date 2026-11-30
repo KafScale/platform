@@ -39,6 +39,7 @@ type SegmentArtifact struct {
 	SegmentBytes  []byte
 	IndexBytes    []byte
 	RelativeIndex []*IndexEntry
+	TimeIndex     []TimeIndexEntry
 }
 
 // IndexEntry mirrors a sparse index row.

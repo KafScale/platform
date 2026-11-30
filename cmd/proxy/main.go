@@ -807,6 +807,15 @@ func (p *proxy) handleConnection(ctx context.Context, conn net.Conn) {
 			}
 			writeResponse(resp)
 			continue
+		case protocol.APIKeyDescribeConfigs:
+			resp, err := p.handleDescribeConfigsRouting(ctx, header, frame.Payload, pool)
+			if err != nil {
+				p.logger.Warn("describe configs routing failed", "reason", "invalid_request")
+				p.respondBackendError(writeResponse, header, body)
+				return
+			}
+			writeResponse(resp)
+			continue
 		case protocol.APIKeyFindCoordinator:
 			resp, err := p.handleFindCoordinator(header)
 			if err != nil {

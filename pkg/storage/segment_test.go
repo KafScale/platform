@@ -27,13 +27,13 @@ func TestBuildSegment(t *testing.T) {
 			BaseOffset:      0,
 			LastOffsetDelta: 1,
 			MessageCount:    2,
-			Bytes:           []byte("batch-1"),
+			Bytes:           makeBatchBytes(0, 1, 2, 0),
 		},
 		{
 			BaseOffset:      2,
 			LastOffsetDelta: 0,
 			MessageCount:    1,
-			Bytes:           []byte("batch-2"),
+			Bytes:           makeBatchBytes(2, 0, 1, 0),
 		},
 	}
 	cfg := SegmentWriterConfig{IndexIntervalMessages: 2}

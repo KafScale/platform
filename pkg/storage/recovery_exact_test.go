@@ -78,6 +78,11 @@ func TestRecoverTopicToTimestampTruncatesFinalSegmentByRecordTimestamp(t *testin
 	if len(entries) != 1 || entries[0].Offset != 0 {
 		t.Fatalf("unexpected restored index entries: %+v", entries)
 	}
+	timeEntries, err := parseTimeIndex(indexBytes, binary.BigEndian.Uint32(segmentBytes[len(segmentBytes)-segmentFooterLen:]))
+	if err != nil || len(timeEntries) != 1 || timeEntries[0].MaxTimestamp != firstTimestamp+1000 {
+		t.Fatalf("truncated segment time index: %+v %v", timeEntries, err)
+	}
+
 }
 
 func TestRecoverTopicToTimestampSkipsFinalSegmentWhenItsFirstRecordIsAfterCutoff(t *testing.T) {

@@ -66,6 +66,7 @@ type PartitionLog struct {
 	onS3Op       func(string, time.Duration, error)
 	segments     []segmentRange
 	indexEntries map[int64][]*IndexEntry
+	timeIndexes  map[int64][]TimeIndexEntry
 	prefetchMu   sync.Mutex
 	appendMu     sync.Mutex
 	producers    producerStates
@@ -119,6 +120,7 @@ func NewPartitionLogWithOptions(namespace string, topic string, partition int32,
 		onS3Op:       onS3Op,
 		segments:     make([]segmentRange, 0),
 		indexEntries: make(map[int64][]*IndexEntry),
+		timeIndexes:  make(map[int64][]TimeIndexEntry),
 		s3sem:        sem,
 	}
 	return pl
@@ -159,9 +161,10 @@ const (
 )
 
 type restoredSegment struct {
-	producers producerStates
-	segment   segmentRange
-	entries   []*IndexEntry
+	producers   producerStates
+	segment     segmentRange
+	entries     []*IndexEntry
+	timeEntries []TimeIndexEntry
 }
 
 // RestoreFromS3 rebuilds segment ranges from objects already stored in S3.
@@ -234,10 +237,12 @@ waiting:
 	}
 	segments := make([]segmentRange, 0, total)
 	indexByBase := make(map[int64][]*IndexEntry, total)
+	timeByBase := make(map[int64][]TimeIndexEntry, total)
 	for _, result := range results {
 		if result != nil {
 			segments = append(segments, result.segment)
 			indexByBase[result.segment.baseOffset] = result.entries
+			timeByBase[result.segment.baseOffset] = result.timeEntries
 		}
 	}
 	sort.Slice(segments, func(i, j int) bool {
@@ -264,6 +269,7 @@ waiting:
 		l.mu.Lock()
 		l.segments = segments
 		l.indexEntries = indexByBase
+		l.timeIndexes = timeByBase
 		if last >= l.nextOffset {
 			l.nextOffset = last + 1
 		}
@@ -295,11 +301,11 @@ func (l *PartitionLog) restoreSegment(ctx context.Context, obj S3Object) (*resto
 	// Sidecars are untrusted hints: bounds and ordering cannot prove that an
 	// offset/position pair identifies the batch containing that offset.
 	// Derive every read index from validated immutable segment bytes.
-	entries, producers, err := l.restoreSegmentState(ctx, obj, base, lastOffset)
+	entries, timeEntries, producers, err := l.restoreSegmentState(ctx, obj, base, lastOffset)
 	if err != nil {
 		return nil, err
 	}
-	return &restoredSegment{segment: segmentRange{baseOffset: base, lastOffset: lastOffset, size: obj.Size}, entries: entries, producers: producers}, nil
+	return &restoredSegment{segment: segmentRange{baseOffset: base, lastOffset: lastOffset, size: obj.Size}, entries: entries, timeEntries: timeEntries, producers: producers}, nil
 }
 
 // AppendBatch appends one batch through the atomic record-set path.
@@ -415,6 +421,7 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 	}
 	l.segments = append(l.segments, segmentRange{baseOffset: artifact.BaseOffset, lastOffset: artifact.LastOffset, size: int64(len(artifact.SegmentBytes))})
 	l.indexEntries[artifact.BaseOffset] = artifact.RelativeIndex
+	l.timeIndexes[artifact.BaseOffset] = artifact.TimeIndex
 	lastSegIdx := len(l.segments) - 1
 	l.mu.Unlock()
 	if l.cache != nil && l.cfg.CacheEnabled {
@@ -541,6 +548,10 @@ type AppendResult struct {
 // When the requested offset falls in a gap (e.g. after an orphaned segment was
 // skipped during restore), Read snaps forward to the next available segment.
 func (l *PartitionLog) Read(ctx context.Context, offset int64, maxBytes int32) ([]byte, error) {
+	return l.readWithTimeIndex(ctx, offset, maxBytes, false)
+}
+
+func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxBytes int32, useTimeIndex bool) ([]byte, error) {
 	if err := l.CheckOwnership(); err != nil {
 		return nil, err
 	}
@@ -555,6 +566,9 @@ func (l *PartitionLog) Read(ctx context.Context, offset int64, maxBytes int32) (
 			found = true
 			segIdx = i
 			entries = l.indexEntries[s.baseOffset]
+			if useTimeIndex && len(l.timeIndexes[s.baseOffset]) > 0 {
+				entries = timeIndexReadEntries(l.timeIndexes[s.baseOffset], offset)
+			}
 			break
 		}
 		// Offset falls in a gap before this segment — snap forward.
@@ -564,6 +578,9 @@ func (l *PartitionLog) Read(ctx context.Context, offset int64, maxBytes int32) (
 			segIdx = i
 			offset = s.baseOffset
 			entries = l.indexEntries[s.baseOffset]
+			if useTimeIndex && len(l.timeIndexes[s.baseOffset]) > 0 {
+				entries = timeIndexReadEntries(l.timeIndexes[s.baseOffset], offset)
+			}
 			break
 		}
 	}

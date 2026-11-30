@@ -93,6 +93,29 @@ returns `KAFKA_STORAGE_ERROR` on every version, as Kafka does. Other failures
 return `UNKNOWN_SERVER_ERROR`. Failed lookups
 emit warning logs with topic, partition, requested timestamp, error code, and cause.
 
+Timestamp lookups (`ListOffsets` timestamp >= 0) scan available records in offset
+order, including buffered data and compressed batches. They return the earliest
+offset whose record timestamp is at least the requested time, and that record's
+actual timestamp. No match returns offset and timestamp `-1` (an empty offset
+array in v0). Earliest (`-2`) and latest (`-1`) responses use timestamp `-1`.
+Other negative timestamp selectors return `INVALID_REQUEST`. A per-batch time
+index in each S3 `.index` object skips older segments and selects candidate batch
+ranges. Cumulative timestamp maxima preserve offset order for out-of-order
+producer timestamps. Brokers cache these indexes in memory; buffered batches
+are scanned locally. Recovery verifies the S3 index against validated segment
+bytes and rebuilds a missing, legacy, corrupt, or mismatched index locally without
+rewriting immutable objects. Existing v1 offset-index readers ignore the optional
+time-index trailer. See the [storage format](../kafscale-spec.md#index-file-format).
+
+`DescribeConfigs` broker resources require a valid ID matching the receiving
+broker; mismatched or malformed IDs return `INVALID_REQUEST` without config
+entries. The proxy routes each broker resource by its real broker ID, including
+node 0, and never falls back to another broker. Unknown IDs and empty broker
+names (cluster defaults, currently unsupported) return `INVALID_REQUEST`.
+An unavailable target returns `REQUEST_TIMED_OUT`. Topic resources retain their
+normal behavior. Proxy broker config responses contain the requested broker's
+real configuration, including its advertised listener.
+
 ## Explicitly Unsupported
 
 | API Key | Name | Reason |

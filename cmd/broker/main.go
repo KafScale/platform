@@ -1644,6 +1644,18 @@ func (h *handler) handleDescribeConfigs(ctx context.Context, header *protocol.Re
 				resources = append(resources, r)
 				continue
 			}
+			// An empty name requests cluster defaults, never this broker's config.
+			id, err := strconv.ParseInt(resource.ResourceName, 10, 32)
+			if err != nil || int32(id) != h.brokerInfo.NodeID {
+				r := kmsg.NewDescribeConfigsResponseResource()
+				r.ResourceType = resource.ResourceType
+				r.ResourceName = resource.ResourceName
+				r.ErrorCode = protocol.INVALID_REQUEST
+				message := fmt.Sprintf("Unexpected broker id %q; expected %d", resource.ResourceName, h.brokerInfo.NodeID)
+				r.ErrorMessage = &message
+				resources = append(resources, r)
+				continue
+			}
 			configs := h.brokerConfigEntries(resource.ConfigNames)
 			r := kmsg.NewDescribeConfigsResponseResource()
 			r.ErrorCode = protocol.NONE
@@ -1944,6 +1956,7 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 			}
 			p := kmsg.NewListOffsetsResponseTopicPartition()
 			p.Partition = part.Partition
+			timestamp := int64(-1)
 			offset, err := func() (int64, error) {
 				nextOffset, err := h.store.NextOffset(ctx, topic.Topic, part.Partition)
 				if err != nil {
@@ -1956,8 +1969,20 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 						return 0, err
 					}
 					return plog.EarliestOffset(), nil
-				default:
+				case -1:
 					return nextOffset, nil
+				default:
+					if part.Timestamp < 0 {
+						p.ErrorCode = protocol.INVALID_REQUEST
+						return -1, nil
+					}
+					plog, err := h.loadPartitionLog(ctx, topic.Topic, part.Partition, false)
+					if err != nil {
+						return 0, err
+					}
+					var offset int64
+					offset, timestamp, err = plog.OffsetForTimestamp(ctx, part.Timestamp)
+					return offset, err
 				}
 			}()
 			if err != nil {
@@ -1975,9 +2000,9 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 				}
 				h.logger.Warn("list offsets failed", "topic", topic.Topic, "partition", part.Partition, "timestamp", part.Timestamp, "error_code", p.ErrorCode, "error", err)
 			} else {
-				p.Timestamp = part.Timestamp
+				p.Timestamp = timestamp
 				p.Offset = offset
-				if header.APIVersion == 0 {
+				if header.APIVersion == 0 && p.ErrorCode == protocol.NONE && offset >= 0 {
 					max := part.MaxNumOffsets
 					if max <= 0 {
 						max = 1
