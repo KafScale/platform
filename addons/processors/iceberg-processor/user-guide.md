@@ -175,7 +175,7 @@ Registry-driven columns:
 schema:
   mode: "off"
   registry:
-    base_url: https://schemas.example.com
+    base_url: https://schemas.example.com  # your registry, the chart default is empty
     timeout_seconds: 5
     cache_seconds: 300
 
@@ -185,6 +185,13 @@ mappings:
     schema:
       source: registry
 ```
+
+A mapping without `schema.columns` and without `schema.source` uses the
+registry only when `schema.registry.base_url` is set, and no columns otherwise.
+The chart default for `config.schema.registry.base_url` is empty, so such a
+mapping creates its table without registry columns. Set it to your registry,
+for example `https://schemas.example.com`, to use registry columns or
+`schema.mode` validation.
 
 Supported column types:
 `boolean`, `int`, `long`, `float`, `double`, `string`, `binary`, `timestamp`,
@@ -282,7 +289,7 @@ Helm values:
 | `service.type` | `ClusterIP` | Metrics Service type. |
 | `service.port` | `9093` | Metrics Service and declared container port. To change the listener too, set `KAFSCALE_METRICS_ADDR` in `env`. |
 | `service.annotations` | `{}` | Metrics Service annotations. |
-| `config.existingConfigMap` | `""` | Use your own ConfigMap with a `config.yaml` key instead of rendering `config`. |
+| `config.existingConfigMap` | `""` | Use your own ConfigMap with a `config.yaml` key instead of rendering `config`. The chart cannot see that ConfigMap, so a change to it needs `kubectl rollout restart`. |
 | `config.path` | `/config/config.yaml` | Config path passed to `-config`. |
 | `config.s3`, `config.iceberg`, `config.offsets`, `config.processor`, `config.discovery`, `config.etcd`, `config.schema`, `config.mappings` | see `values.yaml` | Rendered into `config.yaml`. See Configuration Overview. |
 
@@ -312,6 +319,27 @@ kubectl -n kafscale rollout status deployment/iceberg-processor-iceberg-processo
 
 `addons/processors/iceberg-processor/deploy/kind/values-kind.yaml` is a full
 working example for the kind walkthrough below.
+
+### Rolling on config and Secret changes
+
+The processor reads its config and Secrets once at startup. The pod template
+carries two annotations so that `helm upgrade` rolls the pods when they change:
+
+- `checksum/config`: a SHA-256 of the rendered ConfigMap. It is left out when
+  `config.existingConfigMap` is set.
+- `checksum/secrets`: a SHA-256 over the names and data of the Secrets named by
+  `catalogToken.secretName`, `s3.credentialsSecretRef` and `envFromSecret`. The
+  chart reads their data with Helm `lookup`. `helm template` and `--dry-run`
+  cannot read Secrets, so there the checksum covers only the names.
+
+A Secret that is changed in place, without a `helm upgrade`, does not roll the
+pods. Restart them after rotating the catalog token or the S3 keys, or after
+changing your own ConfigMap:
+
+```bash
+kubectl -n kafscale rollout restart deployment/iceberg-processor-iceberg-processor
+kubectl -n kafscale rollout status deployment/iceberg-processor-iceberg-processor
+```
 
 ## Metrics and Health
 

@@ -31,6 +31,22 @@ spec:
       labels:
         app.kubernetes.io/name: {{ include "iceberg-processor.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- $secrets := dict }}
+      {{- range $name := list .Values.catalogToken.secretName .Values.s3.credentialsSecretRef .Values.envFromSecret }}
+      {{- if $name }}
+      {{- $found := lookup "v1" "Secret" $.Release.Namespace $name }}
+      {{- $_ := set $secrets $name (ternary $found.data "unavailable" (and (kindIs "map" $found) (hasKey $found "data"))) }}
+      {{- end }}
+      {{- end }}
+      {{- if or (not .Values.config.existingConfigMap) $secrets }}
+      annotations:
+        {{- if not .Values.config.existingConfigMap }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
+        {{- end }}
+        {{- if $secrets }}
+        checksum/secrets: {{ $secrets | toJson | sha256sum | quote }}
+        {{- end }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "iceberg-processor.serviceAccountName" . }}
       containers:

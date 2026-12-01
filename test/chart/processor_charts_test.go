@@ -656,3 +656,88 @@ func TestSQLProcessorNoTLSByDefault(t *testing.T) {
 		}
 	}
 }
+
+func icebergRendered(t *testing.T, args ...string) (appsv1.Deployment, map[string]any) {
+	t.Helper()
+	requireHelm(t)
+	data := helmTemplateProcessor(t, processorCharts()[0].dir, args...)
+	var config map[string]any
+	for _, doc := range splitYAML(data) {
+		var cm corev1.ConfigMap
+		if err := yaml.Unmarshal(doc, &cm); err == nil && cm.Kind == "ConfigMap" {
+			if err := yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &config); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	out := decodeProcessor(t, data)
+	if len(out.deployments) != 1 {
+		t.Fatalf("deployments = %d", len(out.deployments))
+	}
+	return out.deployments[0], config
+}
+
+func TestIcebergProcessorSchemaRegistryURLIsEmptyByDefault(t *testing.T) {
+	_, config := icebergRendered(t)
+	registry, _ := config["schema"].(map[string]any)["registry"].(map[string]any)
+	if url, ok := registry["base_url"]; !ok || url != "" {
+		t.Fatalf("rendered schema.registry.base_url = %v, want an empty default so mappings without columns are not sent to an example registry", url)
+	}
+	raw, err := os.ReadFile(filepath.Join(processorCharts()[0].dir, "config", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file map[string]any
+	if err := yaml.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if url := file["schema"].(map[string]any)["registry"].(map[string]any)["base_url"]; url != "" {
+		t.Fatalf("config/config.yaml schema.registry.base_url = %v, want empty", url)
+	}
+}
+
+func TestIcebergProcessorRollsOnConfigChange(t *testing.T) {
+	d, _ := icebergRendered(t)
+	first := d.Spec.Template.Annotations["checksum/config"]
+	if first == "" {
+		t.Fatal("pod template has no checksum/config annotation")
+	}
+	changed, _ := icebergRendered(t, "--set", "config.processor.poll_interval_seconds=7")
+	if changed.Spec.Template.Annotations["checksum/config"] == first {
+		t.Fatal("checksum/config did not change with the rendered config")
+	}
+	same, _ := icebergRendered(t)
+	if same.Spec.Template.Annotations["checksum/config"] != first {
+		t.Fatal("checksum/config is not stable")
+	}
+	external, _ := icebergRendered(t, "--set", "config.existingConfigMap=mine")
+	if v, ok := external.Spec.Template.Annotations["checksum/config"]; ok {
+		t.Fatalf("checksum/config = %q with config.existingConfigMap, which the chart cannot see", v)
+	}
+}
+
+func TestIcebergProcessorRollsOnReferencedSecretChange(t *testing.T) {
+	plain, _ := icebergRendered(t)
+	if v, ok := plain.Spec.Template.Annotations["checksum/secrets"]; ok {
+		t.Fatalf("checksum/secrets = %q without referenced Secrets", v)
+	}
+	seen := map[string]string{}
+	for name, args := range map[string][]string{
+		"catalog token": {"--set", "catalogToken.secretName=catalog-token"},
+		"s3":            {"--set", "s3.credentialsSecretRef=iceberg-s3"},
+		"envFrom":       {"--set", "envFromSecret=extra"},
+		"rotated s3":    {"--set", "s3.credentialsSecretRef=iceberg-s3-v2"},
+	} {
+		d, _ := icebergRendered(t, args...)
+		sum := d.Spec.Template.Annotations["checksum/secrets"]
+		if sum == "" {
+			t.Fatalf("%s: no checksum/secrets annotation", name)
+		}
+		for other, prev := range seen {
+			if prev == sum {
+				t.Fatalf("%s and %s render the same checksum/secrets", name, other)
+			}
+		}
+		seen[name] = sum
+	}
+}

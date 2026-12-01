@@ -40,7 +40,8 @@ etcd:
 schema:
   mode: "off"
   registry:
-    base_url: https://schemas.example.com
+    # Base URL of a schema registry that serves <topic>.json, for example https://schemas.example.com. Empty turns registry lookups off.
+    base_url: ""
     timeout_seconds: 5
     cache_seconds: 300
 
