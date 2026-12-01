@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/KafScale/platform/v2/internal/testutil"
 	metadatapb "github.com/KafScale/platform/v2/pkg/gen/metadata"
@@ -162,7 +163,7 @@ func TestIncrementalAlterConfigsTopicOperations(t *testing.T) {
 		{name: "segment_above_max", ops: []alterOp{set("segment.bytes", "2147483648")}, code: protocol.INVALID_CONFIG, key: "segment.bytes", want: *defaultSegment, source: kmsg.ConfigSourceDefaultConfig},
 		{name: "retention_below_minus_one", ops: []alterOp{set("retention.ms", "-2")}, code: protocol.INVALID_CONFIG, key: "retention.ms", want: "-1", source: kmsg.ConfigSourceDefaultConfig},
 		{name: "retention_not_a_number", ops: []alterOp{set("retention.bytes", "lots")}, code: protocol.INVALID_CONFIG, key: "retention.bytes", want: "-1", source: kmsg.ConfigSourceDefaultConfig},
-		{name: "set_without_value", ops: []alterOp{{"retention.ms", kmsg.IncrementalAlterConfigOpSet, nil}}, code: protocol.INVALID_CONFIG, key: "retention.ms", want: "-1", source: kmsg.ConfigSourceDefaultConfig},
+		{name: "set_without_value", ops: []alterOp{{"retention.ms", kmsg.IncrementalAlterConfigOpSet, nil}}, code: protocol.INVALID_REQUEST, message: "null value not supported for: retention.ms", key: "retention.ms", want: "-1", source: kmsg.ConfigSourceDefaultConfig},
 		{name: "append_scalar", ops: []alterOp{appendOp("retention.ms", "5")}, code: protocol.INVALID_CONFIG, message: "is not a list", key: "retention.ms", want: "-1", source: kmsg.ConfigSourceDefaultConfig},
 		{name: "subtract_scalar", ops: []alterOp{subtract("segment.bytes", "5")}, code: protocol.INVALID_CONFIG, message: "is not a list", key: "segment.bytes", want: *defaultSegment, source: kmsg.ConfigSourceDefaultConfig},
 		{name: "unknown_key", ops: []alterOp{set("max.message.bytes", "1")}, code: protocol.INVALID_CONFIG, message: `invalid or unsupported topic config "max.message.bytes"`, key: "retention.ms", want: "-1", source: kmsg.ConfigSourceDefaultConfig},
@@ -208,15 +209,15 @@ func TestIncrementalAlterConfigsFixedKeys(t *testing.T) {
 		{"set_cleanup_compact", set("cleanup.policy", "compact"), protocol.INVALID_CONFIG, "no log compaction"},
 		{"set_cleanup_compact_delete", set("cleanup.policy", "compact,delete"), protocol.INVALID_CONFIG, "no log compaction"},
 		{"set_cleanup_unknown", set("cleanup.policy", "archive"), protocol.INVALID_CONFIG, "only delete is accepted"},
-		{"set_cleanup_no_value", alterOp{"cleanup.policy", kmsg.IncrementalAlterConfigOpSet, nil}, protocol.INVALID_CONFIG, "has no value"},
+		{"set_cleanup_no_value", alterOp{"cleanup.policy", kmsg.IncrementalAlterConfigOpSet, nil}, protocol.INVALID_REQUEST, "null value not supported for: cleanup.policy"},
 		{"delete_cleanup", del("cleanup.policy"), protocol.NONE, ""},
 		{"append_cleanup_delete", appendOp("cleanup.policy", "delete"), protocol.NONE, ""},
 		{"append_cleanup_compact", appendOp("cleanup.policy", "compact"), protocol.INVALID_CONFIG, "no log compaction"},
-		{"append_cleanup_no_value", alterOp{"cleanup.policy", kmsg.IncrementalAlterConfigOpAppend, nil}, protocol.INVALID_CONFIG, "has no value"},
+		{"append_cleanup_no_value", alterOp{"cleanup.policy", kmsg.IncrementalAlterConfigOpAppend, nil}, protocol.INVALID_REQUEST, "null value not supported for: cleanup.policy"},
 		{"subtract_cleanup_compact", subtract("cleanup.policy", "compact"), protocol.NONE, ""},
 		{"subtract_cleanup_delete", subtract("cleanup.policy", "delete"), protocol.INVALID_CONFIG, "must keep delete"},
 		{"subtract_cleanup_list_with_delete", subtract("cleanup.policy", "compact, delete"), protocol.INVALID_CONFIG, "must keep delete"},
-		{"subtract_cleanup_no_value", alterOp{"cleanup.policy", kmsg.IncrementalAlterConfigOpSubtract, nil}, protocol.INVALID_CONFIG, "has no value"},
+		{"subtract_cleanup_no_value", alterOp{"cleanup.policy", kmsg.IncrementalAlterConfigOpSubtract, nil}, protocol.INVALID_REQUEST, "null value not supported for: cleanup.policy"},
 		{"set_timestamp_create", set("message.timestamp.type", "CreateTime"), protocol.NONE, ""},
 		{"set_timestamp_log_append", set("message.timestamp.type", "LogAppendTime"), protocol.INVALID_CONFIG, "KafScale stores CreateTime"},
 		{"delete_timestamp", del("message.timestamp.type"), protocol.NONE, ""},
@@ -283,18 +284,90 @@ func TestIncrementalAlterConfigsWritesOnlyChanges(t *testing.T) {
 
 func TestIncrementalAlterConfigsStoreErrors(t *testing.T) {
 	for _, tc := range []struct {
-		err  error
-		code int16
+		err     error
+		code    int16
+		message string
 	}{
-		{metadata.ErrUnknownTopic, protocol.UNKNOWN_TOPIC_OR_PARTITION},
-		{context.DeadlineExceeded, protocol.REQUEST_TIMED_OUT},
-		{errors.New("etcd write failed"), protocol.UNKNOWN_SERVER_ERROR},
+		{metadata.ErrUnknownTopic, protocol.UNKNOWN_TOPIC_OR_PARTITION, ""},
+		{context.DeadlineExceeded, protocol.REQUEST_TIMED_OUT, ""},
+		{errors.New("etcd write failed"), protocol.UNKNOWN_SERVER_ERROR, ""},
+		{metadata.ErrTopicGenerationChanged, protocol.REQUEST_TIMED_OUT, "topic was deleted and created again during the change; retry the request"},
+		{metadata.ErrTopicConfigConflict, protocol.REQUEST_TIMED_OUT, "topic metadata changed concurrently 5 times; retry the request"},
 	} {
 		h, store := newAlterHandler(t)
 		store.updateErr = tc.err
-		if result := incrementalAlter(t, h, 1, false, nil, topicResource(set("retention.ms", "100")))[0]; result.ErrorCode != tc.code {
-			t.Fatalf("%v: %+v", tc.err, result)
+		results := []kmsg.IncrementalAlterConfigsResponseResource{incrementalAlter(t, h, 1, false, nil, topicResource(set("retention.ms", "100")))[0]}
+		legacy := legacyAlter(t, h, "retention.ms", "100")
+		results = append(results, kmsg.IncrementalAlterConfigsResponseResource{ErrorCode: legacy.ErrorCode, ErrorMessage: legacy.ErrorMessage})
+		for _, result := range results {
+			message := ""
+			if result.ErrorMessage != nil {
+				message = *result.ErrorMessage
+			}
+			if result.ErrorCode != tc.code || message != tc.message || (tc.message == "" && result.ErrorMessage != nil) {
+				t.Fatalf("%v: code %d message %q, want %d %q", tc.err, result.ErrorCode, message, tc.code, tc.message)
+			}
 		}
+	}
+}
+
+func TestConfigErrorsNameTheKey(t *testing.T) {
+	h, store := newAlterHandler(t)
+	legacy := func(kind kmsg.ConfigResourceType, name string, configs ...kmsg.AlterConfigsRequestResourceConfig) kmsg.AlterConfigsResponseResource {
+		req := kmsg.NewPtrAlterConfigsRequest()
+		req.Resources = []kmsg.AlterConfigsRequestResource{{ResourceType: kind, ResourceName: name, Configs: configs}}
+		payload, err := h.Handle(context.Background(), &protocol.RequestHeader{APIKey: protocol.APIKeyAlterConfigs, APIVersion: 1}, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodeKmsgResponse(t, 1, payload, kmsg.NewPtrAlterConfigsResponse).Resources[0]
+	}
+	entry := func(name string, value *string) kmsg.AlterConfigsRequestResourceConfig {
+		return kmsg.AlterConfigsRequestResourceConfig{Name: name, Value: value}
+	}
+	for _, tc := range []struct {
+		name    string
+		got     kmsg.AlterConfigsResponseResource
+		code    int16
+		message string
+	}{
+		{"legacy_bad_value", legacy(kmsg.ConfigResourceTypeTopic, "orders", entry("retention.ms", kmsg.StringPtr("abc"))), protocol.INVALID_CONFIG, `invalid value for topic config "retention.ms"`},
+		{"legacy_fixed_key", legacy(kmsg.ConfigResourceTypeTopic, "orders", entry("cleanup.policy", kmsg.StringPtr("delete"))), protocol.INVALID_CONFIG, `invalid or unsupported topic config "cleanup.policy"`},
+		{"legacy_unknown_key", legacy(kmsg.ConfigResourceTypeTopic, "orders", entry("max.message.bytes", kmsg.StringPtr("1"))), protocol.INVALID_CONFIG, `invalid or unsupported topic config "max.message.bytes"`},
+		{"legacy_unknown_topic", legacy(kmsg.ConfigResourceTypeTopic, "missing", entry("retention.ms", kmsg.StringPtr("1"))), protocol.UNKNOWN_TOPIC_OR_PARTITION, ""},
+		{"legacy_null_values", legacy(kmsg.ConfigResourceTypeTopic, "orders", entry("retention.ms", nil), entry("segment.bytes", nil)), protocol.INVALID_REQUEST, "null value not supported for: retention.ms, segment.bytes"},
+		{"legacy_null_broker", legacy(kmsg.ConfigResourceTypeBroker, "0", entry("kafscale.s3.bucket", nil)), protocol.INVALID_REQUEST, "null value not supported for: kafscale.s3.bucket"},
+	} {
+		message := ""
+		if tc.got.ErrorMessage != nil {
+			message = *tc.got.ErrorMessage
+		}
+		if tc.got.ErrorCode != tc.code || message != tc.message || (tc.message == "" && tc.got.ErrorMessage != nil) {
+			t.Fatalf("%s: code %d message %q, want %d %q", tc.name, tc.got.ErrorCode, message, tc.code, tc.message)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		resource kmsg.IncrementalAlterConfigsRequestResource
+		code     int16
+		message  string
+	}{
+		{"incremental_bad_value", topicResource(set("segment.bytes", "13")), protocol.INVALID_CONFIG, `invalid value for topic config "segment.bytes"`},
+		{"incremental_unknown_topic", alterResource(kmsg.ConfigResourceTypeTopic, "missing", set("retention.ms", "1")), protocol.UNKNOWN_TOPIC_OR_PARTITION, ""},
+		{"incremental_null_values", topicResource(alterOp{"retention.ms", kmsg.IncrementalAlterConfigOpSet, nil}, del("segment.bytes"), alterOp{"cleanup.policy", kmsg.IncrementalAlterConfigOpAppend, nil}), protocol.INVALID_REQUEST, "null value not supported for: retention.ms, cleanup.policy"},
+		{"incremental_null_broker", alterResource(kmsg.ConfigResourceTypeBroker, "0", alterOp{"kafscale.s3.bucket", kmsg.IncrementalAlterConfigOpSet, nil}), protocol.INVALID_REQUEST, "null value not supported for: kafscale.s3.bucket"},
+	} {
+		result := incrementalAlter(t, h, 1, false, nil, tc.resource)[0]
+		message := ""
+		if result.ErrorMessage != nil {
+			message = *result.ErrorMessage
+		}
+		if result.ErrorCode != tc.code || message != tc.message || (tc.message == "" && result.ErrorMessage != nil) {
+			t.Fatalf("%s: code %d message %q, want %d %q", tc.name, result.ErrorCode, message, tc.code, tc.message)
+		}
+	}
+	if store.updates != 0 {
+		t.Fatalf("rejected changes wrote %d times", store.updates)
 	}
 }
 
@@ -457,7 +530,7 @@ func newSharedEtcdStores(t *testing.T, count int) []*metadata.EtcdStore {
 	endpoints := testutil.StartEmbeddedEtcd(t)
 	stores := make([]*metadata.EtcdStore, count)
 	for i := range stores {
-		store, err := metadata.NewEtcdStore(ctx, defaultMetadata(), metadata.EtcdStoreConfig{Endpoints: endpoints})
+		store, err := metadata.NewEtcdStore(ctx, defaultMetadata(), metadata.EtcdStoreConfig{Endpoints: endpoints, ConflictBackoff: func(int) time.Duration { return 0 }})
 		if err != nil {
 			t.Fatal(err)
 		}

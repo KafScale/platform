@@ -84,7 +84,7 @@ error code supported by the request version).
 |------------|---------|-------|
 | `retention.ms` | `TopicConfig.retention_ms` | `-1` for unlimited, otherwise `>= 0`. |
 | `retention.bytes` | `TopicConfig.retention_bytes` | `-1` for unlimited, otherwise `>= 0`. |
-| `segment.bytes` | `TopicConfig.segment_bytes` | Must be `> 0`. |
+| `segment.bytes` | `TopicConfig.segment_bytes` | Must be between 14 and 2147483647. |
 
 AlterConfigs will accept only the topic keys above. IncrementalAlterConfigs changes
 the same keys and accepts the fixed topic values that CreateTopics accepts. Broker-level
@@ -184,7 +184,9 @@ Request-specific notes:
 - DescribeConfigs returns only keys from the whitelist and ignores unknown keys.
 - AlterConfigs and IncrementalAlterConfigs reject any broker resource mutation with `INVALID_CONFIG`.
 - AlterConfigs and IncrementalAlterConfigs apply each topic change to the latest stored config, so concurrent alters of different keys both survive.
-  - The etcd and in-memory stores do this atomically through `metadata.TopicConfigChanger`. The etcd store retries a conflicting change up to 5 times, then returns `REQUEST_TIMED_OUT` with the message `topic config changed concurrently 5 times; retry the request`.
+  - The etcd and in-memory stores do this atomically through `metadata.TopicConfigChanger`. The etcd store retries when the topic metadata changed concurrently, including creates and deletes of other topics, and waits a short random time before each retry. After 5 conflicts it returns `REQUEST_TIMED_OUT` with the message `topic metadata changed concurrently 5 times; retry the request`.
+  - A topic deleted and created again during the change returns `REQUEST_TIMED_OUT`.
+  - A null config value returns `INVALID_REQUEST`, except for an `IncrementalAlterConfigs` `DELETE`. `INVALID_CONFIG` errors name the key.
   - A custom store that does not implement `metadata.TopicConfigChanger` falls back to `FetchTopicConfig` and `UpdateTopicConfig`, which is not atomic, and the broker logs one warning per process with the store type and topic.
 
 ## Ops Examples

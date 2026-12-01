@@ -262,6 +262,13 @@ The rules follow the seven keys above and the CreateTopics rules:
   `INVALID_CONFIG`.
 - Any other key returns `INVALID_CONFIG`.
 
+An `INVALID_CONFIG` error names the key, for example
+`invalid value for topic config "retention.ms"`. A config with a null value
+returns `INVALID_REQUEST` with `null value not supported for: <keys>`, as in
+Kafka, unless the operation is `DELETE`. `AlterConfigs` returns the same
+errors, and rejects a null value for any operation, because it has no
+`DELETE`. Errors without extra detail leave the error message empty.
+
 Each topic is changed as a whole: one invalid config leaves every config of
 that topic unchanged, and the other topics in the request still apply. A config
 named twice for one topic, a resource listed twice, and an empty topic name
@@ -271,12 +278,17 @@ return `INVALID_REQUEST`. An unknown topic returns
 change that leaves the stored values as they were is not written.
 
 Each change is applied to the latest stored config in an etcd transaction that
-fails when the config changed after it was read, and is then retried against
-the new config. Two alters of the same topic, through the same broker or
-different brokers, both keep their changes. A change that conflicts 5 times in
-a row returns `REQUEST_TIMED_OUT` with the message
-`topic config changed concurrently 5 times; retry the request`. `AlterConfigs`
-works the same way.
+fails when the topic metadata changed after it was read, and is then retried
+against the new config. The check covers the whole metadata snapshot, so a
+create or delete of any topic also counts as a conflict. Two alters of the same
+topic, through the same broker or different brokers, both keep their changes.
+The broker waits a short random time, up to 10 ms times the attempt number,
+before each retry. A change that conflicts 5 times in a row returns
+`REQUEST_TIMED_OUT` with the message
+`topic metadata changed concurrently 5 times; retry the request`. A topic that
+is deleted and created again during the change returns `REQUEST_TIMED_OUT`
+with `topic was deleted and created again during the change; retry the request`.
+`AlterConfigs` works the same way.
 
 Broker configs are read-only. In `IncrementalAlterConfigs` and `AlterConfigs`,
 which `kafka-configs.sh` from Kafka 3.x uses for brokers, a broker resource

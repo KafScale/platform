@@ -1662,41 +1662,11 @@ func (h *handler) handleAlterConfigs(ctx context.Context, header *protocol.Reque
 		return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
 	}
 	for _, resource := range req.Resources {
-		names := make([]string, 0, len(resource.Configs))
-		for _, entry := range resource.Configs {
-			names = append(names, entry.Name)
-		}
-		if invalid := readOnlyConfigResource(resource.ResourceType, names); invalid != nil {
-			r := kmsg.NewAlterConfigsResponseResource()
-			r.ErrorCode = invalid.Code
-			r.ErrorMessage = kmsg.StringPtr(invalid.Message)
-			r.ResourceType = resource.ResourceType
-			r.ResourceName = resource.ResourceName
-			resources = append(resources, r)
-			continue
-		}
-		if resource.ResourceType != kmsg.ConfigResourceTypeTopic || resource.ResourceName == "" {
-			r := kmsg.NewAlterConfigsResponseResource()
-			r.ErrorCode = protocol.INVALID_REQUEST
-			r.ResourceType = resource.ResourceType
-			r.ResourceName = resource.ResourceName
-			resources = append(resources, r)
-			continue
-		}
-		failed := h.changeTopicConfig(ctx, resource.ResourceName, req.ValidateOnly, func(cfg *metadatapb.TopicConfig) *kerr.Error {
-			for _, entry := range resource.Configs {
-				if !applyTopicConfig(cfg, entry.Name, entry.Value) {
-					return kerr.InvalidConfig
-				}
-			}
-			return nil
-		})
 		r := kmsg.NewAlterConfigsResponseResource()
-		if failed != nil {
-			r.ErrorCode, r.ErrorMessage = failed.Code, kmsg.StringPtr(failed.Message)
+		r.ResourceType, r.ResourceName = resource.ResourceType, resource.ResourceName
+		if failed := h.alterConfigsResource(ctx, resource, req.ValidateOnly); failed != nil {
+			r.ErrorCode, r.ErrorMessage = failed.Code, configErrorMessage(failed)
 		}
-		r.ResourceType = resource.ResourceType
-		r.ResourceName = resource.ResourceName
 		resources = append(resources, r)
 	}
 	resp := kmsg.NewPtrAlterConfigsResponse()
@@ -1769,6 +1739,34 @@ func (h *handler) handleCreatePartitions(ctx context.Context, header *protocol.R
 	resp := kmsg.NewPtrCreatePartitionsResponse()
 	resp.Topics = results
 	return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
+}
+
+func (h *handler) alterConfigsResource(ctx context.Context, resource kmsg.AlterConfigsRequestResource, validateOnly bool) *kerr.Error {
+	names := make([]string, 0, len(resource.Configs))
+	var nulls []string
+	for _, entry := range resource.Configs {
+		names = append(names, entry.Name)
+		if entry.Value == nil {
+			nulls = append(nulls, entry.Name)
+		}
+	}
+	if len(nulls) > 0 {
+		return nullConfigValues(nulls)
+	}
+	if invalid := readOnlyConfigResource(resource.ResourceType, names); invalid != nil {
+		return invalid
+	}
+	if resource.ResourceType != kmsg.ConfigResourceTypeTopic || resource.ResourceName == "" {
+		return kerr.InvalidRequest
+	}
+	return h.changeTopicConfig(ctx, resource.ResourceName, validateOnly, func(cfg *metadatapb.TopicConfig) *kerr.Error {
+		for _, entry := range resource.Configs {
+			if !applyTopicConfig(cfg, entry.Name, entry.Value) {
+				return topicConfigValueError(entry.Name)
+			}
+		}
+		return nil
+	})
 }
 
 func (h *handler) validateCreatePartitions(ctx context.Context, topic string, count int32) error {

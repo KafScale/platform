@@ -32,9 +32,14 @@ type TopicConfigChanger interface {
 	ChangeTopicConfig(ctx context.Context, topic string, change func(*metadatapb.TopicConfig) error) error
 }
 
+var (
+	_ TopicConfigChanger = (*EtcdStore)(nil)
+	_ TopicConfigChanger = (*InMemoryStore)(nil)
+)
+
 const TopicConfigChangeAttempts = 5
 
-var ErrTopicConfigConflict = fmt.Errorf("topic config changed concurrently %d times; retry the request", TopicConfigChangeAttempts)
+var ErrTopicConfigConflict = fmt.Errorf("topic metadata changed concurrently %d times; retry the request", TopicConfigChangeAttempts)
 
 var errTopicConfigUnchanged = errors.New("topic config unchanged")
 

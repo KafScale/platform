@@ -40,6 +40,7 @@ type EtcdStoreConfig struct {
 	Password         string
 	DialTimeout      time.Duration
 	StorageNamespace string
+	ConflictBackoff  func(attempt int) time.Duration
 }
 
 // etcdError wraps an error for storage in an atomic.Value, which requires a
@@ -59,6 +60,7 @@ type EtcdStore struct {
 	cacheConfig  func(context.Context, *metadatapb.TopicConfig) error
 
 	storageNamespace string
+	conflictBackoff  func(attempt int) time.Duration
 }
 
 func (s *EtcdStore) EtcdClient() *clientv3.Client {
@@ -94,6 +96,7 @@ func NewEtcdStore(ctx context.Context, snapshot ClusterMetadata, cfg EtcdStoreCo
 		available: 1,
 
 		storageNamespace: cfg.StorageNamespace,
+		conflictBackoff:  cfg.ConflictBackoff,
 	}
 	if store.storageNamespace == "" {
 		store.storageNamespace = "default"

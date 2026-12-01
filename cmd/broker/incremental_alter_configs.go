@@ -59,9 +59,28 @@ func incrementalAlterResult(resource kmsg.IncrementalAlterConfigsRequestResource
 	result := kmsg.NewIncrementalAlterConfigsResponseResource()
 	result.ResourceType, result.ResourceName, result.ErrorCode = resource.ResourceType, resource.ResourceName, code
 	if err != nil {
-		result.ErrorCode, result.ErrorMessage = err.Code, kmsg.StringPtr(err.Message)
+		result.ErrorCode, result.ErrorMessage = err.Code, configErrorMessage(err)
 	}
 	return result
+}
+
+func configErrorMessage(err *kerr.Error) *string {
+	if err == kerr.ErrorForCode(err.Code) {
+		return nil
+	}
+	return kmsg.StringPtr(err.Message)
+}
+
+func nullConfigValues(names []string) *kerr.Error {
+	return &kerr.Error{Code: kerr.InvalidRequest.Code, Message: "null value not supported for: " + strings.Join(names, ", ")}
+}
+
+func topicConfigValueError(name string) *kerr.Error {
+	switch name {
+	case configRetentionMs, configRetentionBytes, configSegmentBytes:
+		return invalidConfig(fmt.Sprintf("invalid value for topic config %q", name))
+	}
+	return invalidConfig(fmt.Sprintf("invalid or unsupported topic config %q", name))
 }
 
 func (h *handler) handleIncrementalAlterConfigs(ctx context.Context, header *protocol.RequestHeader, req *kmsg.IncrementalAlterConfigsRequest) ([]byte, error) {
@@ -91,6 +110,15 @@ func (h *handler) handleIncrementalAlterConfigs(ctx context.Context, header *pro
 }
 
 func (h *handler) incrementalAlterResource(ctx context.Context, resource kmsg.IncrementalAlterConfigsRequestResource, validateOnly bool) *kerr.Error {
+	var nulls []string
+	for _, entry := range resource.Configs {
+		if entry.Op != kmsg.IncrementalAlterConfigOpDelete && entry.Value == nil {
+			nulls = append(nulls, entry.Name)
+		}
+	}
+	if len(nulls) > 0 {
+		return nullConfigValues(nulls)
+	}
 	switch resource.ResourceType {
 	case kmsg.ConfigResourceTypeTopic:
 	case kmsg.ConfigResourceTypeBroker, kmsg.ConfigResourceTypeBrokerLogger:
@@ -151,6 +179,8 @@ func topicConfigStoreError(err error) *kerr.Error {
 		return invalid
 	case errors.Is(err, metadata.ErrTopicConfigConflict):
 		return &kerr.Error{Code: kerr.RequestTimedOut.Code, Message: err.Error()}
+	case errors.Is(err, metadata.ErrTopicGenerationChanged):
+		return &kerr.Error{Code: kerr.RequestTimedOut.Code, Message: "topic was deleted and created again during the change; retry the request"}
 	case errors.Is(err, metadata.ErrUnknownTopic):
 		return kerr.UnknownTopicOrPartition
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -191,7 +221,7 @@ func applyIncrementalTopicConfig(cfg *metadatapb.TopicConfig, entry kmsg.Increme
 		switch entry.Op {
 		case kmsg.IncrementalAlterConfigOpSet:
 			if !applyTopicConfig(cfg, entry.Name, entry.Value) {
-				return invalidConfig(fmt.Sprintf("invalid value for topic config %q", entry.Name))
+				return topicConfigValueError(entry.Name)
 			}
 		case kmsg.IncrementalAlterConfigOpDelete:
 			resetTopicConfig(cfg, entry.Name)
@@ -211,9 +241,6 @@ func applyIncrementalTopicConfig(cfg *metadatapb.TopicConfig, entry kmsg.Increme
 			if entry.Op == kmsg.IncrementalAlterConfigOpAppend {
 				_, invalid := checkIgnoredCreateConfig(entry.Name, entry.Value)
 				return invalid
-			}
-			if entry.Value == nil {
-				return invalidConfig(fmt.Sprintf("topic config %q has no value", entry.Name))
 			}
 			for _, policy := range strings.Split(*entry.Value, ",") {
 				if strings.TrimSpace(policy) == "delete" {
