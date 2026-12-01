@@ -165,9 +165,11 @@ func (p *Processor) poll(ctx context.Context, ownerID string) error {
 			continue
 		}
 		leaseLost := make(chan error, 1)
-		stopRenew := p.startLeaseRenewal(ctx, lease, leaseLost)
-		err = p.processPartition(ctx, work, lease, leaseLost)
+		partCtx, cancelPart := context.WithCancel(ctx)
+		stopRenew := p.startLeaseRenewal(partCtx, lease, leaseLost, cancelPart)
+		err = p.processPartition(partCtx, work, lease, leaseLost)
 		stopRenew()
+		cancelPart()
 		p.releaseLease(ctx, lease)
 		if err != nil {
 			return err
@@ -391,7 +393,7 @@ func validateRecords(ctx context.Context, records []sink.Record, validator schem
 	return valid, invalid, nil
 }
 
-func (p *Processor) startLeaseRenewal(ctx context.Context, lease checkpoint.Lease, leaseLost chan<- error) func() {
+func (p *Processor) startLeaseRenewal(ctx context.Context, lease checkpoint.Lease, leaseLost chan<- error, onLost func()) func() {
 	renewCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 
@@ -409,6 +411,7 @@ func (p *Processor) startLeaseRenewal(ctx context.Context, lease checkpoint.Leas
 					case leaseLost <- err:
 					default:
 					}
+					onLost()
 					return
 				}
 			}

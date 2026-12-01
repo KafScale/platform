@@ -174,7 +174,7 @@ func TestStartLeaseRenewal(t *testing.T) {
 	p := &Processor{store: store}
 
 	leaseLost := make(chan error, 1)
-	stop := p.startLeaseRenewal(context.Background(), checkpoint.Lease{Topic: "orders", Partition: 0}, leaseLost)
+	stop := p.startLeaseRenewal(context.Background(), checkpoint.Lease{Topic: "orders", Partition: 0}, leaseLost, func() {})
 	time.Sleep(35 * time.Millisecond)
 	stop()
 
