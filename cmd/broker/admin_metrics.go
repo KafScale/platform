@@ -95,6 +95,8 @@ func adminAPIName(apiKey int16) string {
 		return "DescribeConfigs"
 	case protocol.APIKeyAlterConfigs:
 		return "AlterConfigs"
+	case protocol.APIKeyIncrementalAlterConfigs:
+		return "IncrementalAlterConfigs"
 	case protocol.APIKeyDescribeAcls:
 		return "DescribeAcls"
 	default:

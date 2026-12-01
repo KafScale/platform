@@ -1738,6 +1738,17 @@ func (p *proxy) buildNotReadyResponse(header *protocol.RequestHeader, body []byt
 			resp.Resources = append(resp.Resources, rr)
 		}
 		return encode(resp)
+	case protocol.APIKeyIncrementalAlterConfigs:
+		alterReq := req.(*kmsg.IncrementalAlterConfigsRequest)
+		resp := kmsg.NewPtrIncrementalAlterConfigsResponse()
+		for _, res := range alterReq.Resources {
+			rr := kmsg.NewIncrementalAlterConfigsResponseResource()
+			rr.ErrorCode = protocol.REQUEST_TIMED_OUT
+			rr.ResourceType = res.ResourceType
+			rr.ResourceName = res.ResourceName
+			resp.Resources = append(resp.Resources, rr)
+		}
+		return encode(resp)
 	case protocol.APIKeyDescribeAcls:
 		resp := kmsg.NewPtrDescribeACLsResponse()
 		resp.ErrorCode = protocol.REQUEST_TIMED_OUT
@@ -1813,6 +1824,7 @@ func generateProxyApiVersions() []kmsg.ApiVersionsResponseApiKey {
 		{key: protocol.APIKeyOffsetForLeaderEpoch, min: 3, max: 3},
 		{key: protocol.APIKeyDescribeConfigs, min: 4, max: 4},
 		{key: protocol.APIKeyAlterConfigs, min: 1, max: 1},
+		{key: protocol.APIKeyIncrementalAlterConfigs, min: 0, max: 1},
 		{key: protocol.APIKeyDescribeAcls, min: 0, max: 3},
 		{key: protocol.APIKeyCreatePartitions, min: 0, max: 3},
 		{key: protocol.APIKeyCreateTopics, min: 0, max: protocol.CreateTopicsMaxVersion},

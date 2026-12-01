@@ -532,6 +532,13 @@ func (h *handler) Handle(ctx context.Context, header *protocol.RequestHeader, re
 			}
 			return h.handleAlterConfigs(ctx, header, alterReq)
 		})
+	case *kmsg.IncrementalAlterConfigsRequest:
+		return h.withAdminMetrics(header.APIKey, func() ([]byte, error) {
+			if !h.allowAdmin(principal) {
+				return h.unauthorizedIncrementalAlterConfigs(principal, header, req)
+			}
+			return h.handleIncrementalAlterConfigs(ctx, header, req)
+		})
 	case *kmsg.CreatePartitionsRequest:
 		return h.withAdminMetrics(header.APIKey, func() ([]byte, error) {
 			createReq := req
@@ -915,12 +922,8 @@ func (h *handler) unauthorizedAlterConfigs(principal string, header *protocol.Re
 	h.recordAuthzDeniedWithPrincipal(principal, acl.ActionAdmin, acl.ResourceCluster, "cluster")
 	resources := make([]kmsg.AlterConfigsResponseResource, 0, len(req.Resources))
 	for _, resource := range req.Resources {
-		errorCode := int16(protocol.CLUSTER_AUTHORIZATION_FAILED)
-		if resource.ResourceType == kmsg.ConfigResourceTypeTopic {
-			errorCode = protocol.TOPIC_AUTHORIZATION_FAILED
-		}
 		r := kmsg.NewAlterConfigsResponseResource()
-		r.ErrorCode = errorCode
+		r.ErrorCode = alterConfigsDeniedCode(resource.ResourceType)
 		r.ResourceType = resource.ResourceType
 		r.ResourceName = resource.ResourceName
 		resources = append(resources, r)
@@ -1660,6 +1663,19 @@ func (h *handler) handleAlterConfigs(ctx context.Context, header *protocol.Reque
 		return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
 	}
 	for _, resource := range req.Resources {
+		names := make([]string, 0, len(resource.Configs))
+		for _, entry := range resource.Configs {
+			names = append(names, entry.Name)
+		}
+		if invalid := readOnlyConfigResource(resource.ResourceType, names); invalid != nil {
+			r := kmsg.NewAlterConfigsResponseResource()
+			r.ErrorCode = invalid.Code
+			r.ErrorMessage = kmsg.StringPtr(invalid.Message)
+			r.ResourceType = resource.ResourceType
+			r.ResourceName = resource.ResourceName
+			resources = append(resources, r)
+			continue
+		}
 		if resource.ResourceType != kmsg.ConfigResourceTypeTopic || resource.ResourceName == "" {
 			r := kmsg.NewAlterConfigsResponseResource()
 			r.ErrorCode = protocol.INVALID_REQUEST
@@ -3169,6 +3185,7 @@ func generateApiVersions() []kmsg.ApiVersionsResponseApiKey {
 		{key: protocol.APIKeyOffsetForLeaderEpoch, minVersion: 3, maxVersion: 3},
 		{key: protocol.APIKeyDescribeConfigs, minVersion: 4, maxVersion: 4},
 		{key: protocol.APIKeyAlterConfigs, minVersion: 1, maxVersion: 1},
+		{key: protocol.APIKeyIncrementalAlterConfigs, minVersion: 0, maxVersion: 1},
 		{key: protocol.APIKeyDescribeAcls, minVersion: 0, maxVersion: 3},
 		{key: protocol.APIKeyCreatePartitions, minVersion: 0, maxVersion: 3},
 		{key: protocol.APIKeyCreateTopics, minVersion: 0, maxVersion: protocol.CreateTopicsMaxVersion},

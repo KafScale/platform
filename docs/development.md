@@ -311,6 +311,7 @@ To stay Kafka-compatible we track every protocol key + version that upstream exp
 | 40 | ExpireDelegationToken | 2 | ❌ Not supported |
 | 41 | DescribeDelegationToken | 2 | ❌ Not supported |
 | 42 | DeleteGroups | 0-2 | ✅ Implemented |
+| 44 | IncrementalAlterConfigs | 0-1 | ✅ Implemented, topic configs only |
 
 We revisit this table each milestone. Anything marked 🔜 or ❌ has a pointer in the spec backlog so we can track when to bring it online (e.g., DescribeGroups/ListGroups for Kafka UI parity, OffsetForLeaderEpoch for catch-up tooling).
 

@@ -50,6 +50,10 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
 - Produce responses now return `LogAppendTime` `-1` and, from v5, the real log
   start offset of the partition. Fetch returns the same log start offset. See
   [Produce and Fetch responses](protocol.md#produce-and-fetch-responses).
+- Brokers and proxies support `IncrementalAlterConfigs` for topic configs.
+  Upgrade every broker before you run `kafka-configs.sh --alter` through a
+  proxy, because the proxy advertises the API and an older broker does not
+  support it. See [Changing topic configs](protocol.md#changing-topic-configs).
 
 ## Upgrading from v2.0.1 to v2.1.0
 
