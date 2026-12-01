@@ -186,7 +186,7 @@ Request-specific notes:
 - AlterConfigs and IncrementalAlterConfigs apply each topic change to the latest stored config, so concurrent alters of different keys both survive.
   - The etcd and in-memory stores do this atomically through `metadata.TopicConfigChanger`. The etcd store retries when the topic metadata changed concurrently, including creates and deletes of other topics, and waits a short random time before each retry. After 5 conflicts it returns `REQUEST_TIMED_OUT` with the message `topic metadata changed concurrently 5 times; retry the request`.
   - A topic deleted and created again during the change returns `REQUEST_TIMED_OUT`.
-  - A null config value returns `INVALID_REQUEST`, except for an `IncrementalAlterConfigs` `DELETE`. `INVALID_CONFIG` errors name the key.
+  - A null config value returns `INVALID_REQUEST`, except for an `IncrementalAlterConfigs` `DELETE`. `INVALID_CONFIG` errors for topic configs name the key.
   - A custom store that does not implement `metadata.TopicConfigChanger` falls back to `FetchTopicConfig` and `UpdateTopicConfig`, which is not atomic, and the broker logs one warning per process with the store type and topic.
 
 ## Ops Examples

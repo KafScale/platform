@@ -262,7 +262,7 @@ The rules follow the seven keys above and the CreateTopics rules:
   `INVALID_CONFIG`.
 - Any other key returns `INVALID_CONFIG`.
 
-An `INVALID_CONFIG` error names the key, for example
+`INVALID_CONFIG` errors for topic configs name the key, for example
 `invalid value for topic config "retention.ms"`. A config with a null value
 returns `INVALID_REQUEST` with `null value not supported for: <keys>`, as in
 Kafka, unless the operation is `DELETE`. `AlterConfigs` returns the same

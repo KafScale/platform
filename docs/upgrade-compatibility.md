@@ -56,6 +56,11 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
   - The credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key.
     Objects written before the upgrade keep their old encryption and stay
     readable.
+  - The console LFS credentials (`KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY` and
+    `KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY`) sign presigned LFS download links.
+    When `spec.s3.kmsKeyArn` is set, these credentials need `kms:Decrypt` on
+    the key. The same applies to the credentials of consumers that read LFS
+    objects from S3 with the Node, Python or Java SDK resolver.
   - Cloudflare R2 and other S3 providers without SSE-KMS reject these writes.
     If such a cluster has `spec.s3.kmsKeyArn` set, remove it before
     upgrading, or broker writes, LFS uploads and snapshots fail.

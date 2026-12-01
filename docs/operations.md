@@ -1125,7 +1125,7 @@ See [Schema Registry](schema-registry.md) for what the registry does.
 - `KAFSCALE_CONSOLE_KAFKA_BROKERS`: Comma-separated brokers used to consume the LFS tracker topic.
 - `KAFSCALE_LFS_TRACKER_TOPIC`: Tracker topic to read (default `__lfs_ops_state`).
 - `KAFSCALE_CONSOLE_LFS_S3_BUCKET`, `KAFSCALE_CONSOLE_LFS_S3_REGION`, `KAFSCALE_CONSOLE_LFS_S3_ENDPOINT`: S3 location for browsing LFS objects. Path-style addressing is used when an endpoint is set.
-- `KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY`, `KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY`: S3 credentials for the console.
+- `KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY`, `KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY`: S3 credentials for the console. The console also signs presigned LFS download links with them. When `spec.s3.kmsKeyArn` is set, these credentials need `kms:Decrypt` on the key.
 - `KAFSCALE_CONSOLE_LFS_S3_PRESIGN_TTL`: Presigned URL lifetime in seconds (default `300`).
 
 These topic endpoints require a console session cookie, not HTTP basic auth. A request with basic auth, or with no session, returns `401` `unauthorized`. The Helm release name `kafscale` creates the console Service `kafscale-console` on port 80. In a second terminal, forward that Service, then sign in with `POST /ui/api/auth/login`:
@@ -1176,7 +1176,7 @@ S3 storage:
 - `KAFSCALE_LFS_PROXY_S3_ENDPOINT`: Endpoint override (MinIO or other S3-compatible stores).
 - `KAFSCALE_LFS_PROXY_S3_PUBLIC_ENDPOINT`: Endpoint used in URLs handed to clients.
 - `KAFSCALE_LFS_PROXY_S3_ACCESS_KEY`, `KAFSCALE_LFS_PROXY_S3_SECRET_KEY`, `KAFSCALE_LFS_PROXY_S3_SESSION_TOKEN`: S3 credentials.
-- `KAFSCALE_LFS_PROXY_S3_KMS_ARN`: KMS key ARN for SSE-KMS on LFS uploads. Leading and trailing whitespace is ignored. The operator sets it from `spec.s3.kmsKeyArn`. The credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key. No default.
+- `KAFSCALE_LFS_PROXY_S3_KMS_ARN`: KMS key ARN for SSE-KMS on LFS uploads. Leading and trailing whitespace is ignored. The operator sets it from `spec.s3.kmsKeyArn`. The credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key. No default. Consumers that read LFS objects from S3 with the Node, Python or Java SDK resolver need `kms:Decrypt` on the key for their own credentials.
 - `KAFSCALE_LFS_PROXY_S3_FORCE_PATH_STYLE`: Path-style addressing (default `true` when an endpoint is set, otherwise `false`).
 - `KAFSCALE_LFS_PROXY_S3_ENSURE_BUCKET`: Create the bucket at startup (default `false`).
 - `KAFSCALE_LFS_PROXY_S3_HEALTH_INTERVAL_SEC`: S3 health check interval (default `30`).
