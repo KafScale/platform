@@ -318,11 +318,28 @@ The executor and the proxy speak the Postgres wire protocol.
   at startup. The proxy logs a similar line once, the first time it relays a
   password request without `proxy.tls`.
 
-The proxy connects to the executor without TLS, so the password travels in
-plain text between them. Keep that hop inside the cluster and use
-`proxy.networkPolicy` to limit it.
+To encrypt the hop from the proxy to the executor, set
+`KAFSQL_PROXY_UPSTREAM_TLS=true` and `KAFSQL_PROXY_UPSTREAM_CA_FILE` to a PEM
+file with the CA that signed the executor certificate. In the chart, set
+`proxy.upstreamTLS.enabled` and `proxy.upstreamTLS.caSecret`. The proxy then
+sends an `SSLRequest` to the executor. On `S` it runs a TLS 1.2 or newer
+handshake and checks the executor certificate against that CA file and against
+the host name of the upstream address. Any other answer, including `N`, or a
+failed check, closes the client connection and logs the error in the proxy. The
+proxy never falls back to plain text. The executor must serve TLS, so set
+`tls.existingSecret` too; the chart refuses to render without it. The chart
+upstream address is `<fullname>-executor`, so the executor certificate needs
+that DNS name. The proxy reads the CA file at startup and fails to start when
+it is missing or holds no certificate, so a rotated CA Secret needs
+`kubectl rollout restart` of the proxy, like the executor TLS Secret.
 
-The proxy connects to the executor without TLS. An executor that has both TLS and a password refuses that connection with `FATAL 28000`, so every login through the proxy fails. When you use the proxy with a password, leave `tls.existingSecret` empty on the executor and turn on `proxy.tls.existingSecret` for clients. Use executor TLS only for direct access (`service.enabled: true`).
+Without upstream TLS the proxy connects to the executor in plain text, so the
+password travels in plain text between them. Keep that hop inside the cluster
+and use `proxy.networkPolicy` to limit it. In that setup the executor must not
+serve TLS together with a password, because an executor that has both refuses
+the plain connection with `FATAL 28000` and every login through the proxy
+fails. Leave `tls.existingSecret` empty and use `proxy.tls.existingSecret` for
+clients, or turn on upstream TLS.
 
 The password is sent as is, so turn on TLS on the hop that crosses an untrusted
 network. Keep the password in a Secret loaded with `envFromSecret` as
@@ -421,7 +438,7 @@ Helm values:
 | `rbac.rules` | `[]` | Rules for that Role. |
 | `env` | `[]` | Executor env vars, for example `KAFSQL_*` overrides. |
 | `envFromSecret` | `""` | Secret loaded into the executor with `envFrom`, for example `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `KAFSQL_SERVER_AUTH_PASSWORD`. |
-| `tls.existingSecret` | `""` | `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`. Mounted read-only at `/etc/kafsql/tls` in the executor, which then serves TLS. The proxy connects to the executor without TLS. An executor that has both TLS and a password refuses that connection with `FATAL 28000`, so every login through the proxy fails. When you use the proxy with a password, leave `tls.existingSecret` empty on the executor and turn on `proxy.tls.existingSecret` for clients. Use executor TLS only for direct access (`service.enabled: true`). |
+| `tls.existingSecret` | `""` | `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`. Mounted read-only at `/etc/kafsql/tls` in the executor, which then serves TLS. Without `proxy.upstreamTLS.enabled` the proxy connects in plain text, and an executor with both TLS and a password refuses that connection with `FATAL 28000`, so leave this empty when you use the proxy with a password and no upstream TLS. |
 | `resources` | `{}` | Executor resources. |
 | `service.enabled` | `false` | Create the direct executor Service `<fullname>` for Postgres clients. Rendering fails if `proxy.enabled` is also `true`. |
 | `service.type` | `ClusterIP` | Executor Service type. |
@@ -437,6 +454,9 @@ Helm values:
 | `proxy.env` | `[]` | Proxy env vars. |
 | `proxy.envFromSecret` | `""` | Secret loaded into the proxy with `envFrom`. |
 | `proxy.tls.existingSecret` | `""` | `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`. Mounted read-only at `/etc/kafsql/tls` in the proxy, which then serves TLS. |
+| `proxy.upstreamTLS.enabled` | `false` | Make the proxy connect to the executor with TLS and check its certificate. Sets `KAFSQL_PROXY_UPSTREAM_TLS`. Needs `tls.existingSecret` and `proxy.upstreamTLS.caSecret.name`. |
+| `proxy.upstreamTLS.caSecret.name` | `""` | Secret with the CA that signed the executor certificate. Required when `proxy.upstreamTLS.enabled` is true. Only the key below is mounted, read-only, at `/etc/kafsql/upstream-ca` in the proxy. |
+| `proxy.upstreamTLS.caSecret.key` | `ca.crt` | Key in that Secret that holds the PEM CA. Sets `KAFSQL_PROXY_UPSTREAM_CA_FILE` to `/etc/kafsql/upstream-ca/<key>`. |
 | `proxy.resources` | `{}` | Proxy resources. |
 | `config.existingConfigMap` | `""` | Use your own ConfigMap with a `config.yaml` key instead of the chart file. |
 | `config.path` | `/config/config.yaml` | Config path passed to `-config`. |

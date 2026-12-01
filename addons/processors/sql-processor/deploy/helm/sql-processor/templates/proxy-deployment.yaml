@@ -14,6 +14,17 @@
 # limitations under the License.
 
 {{- if .Values.proxy.enabled }}
+{{- if .Values.proxy.upstreamTLS.enabled }}
+{{- if not .Values.proxy.upstreamTLS.caSecret.name }}
+{{- fail "proxy.upstreamTLS.caSecret.name is required when proxy.upstreamTLS.enabled is true" }}
+{{- end }}
+{{- if not .Values.proxy.upstreamTLS.caSecret.key }}
+{{- fail "proxy.upstreamTLS.caSecret.key is required when proxy.upstreamTLS.enabled is true" }}
+{{- end }}
+{{- if not .Values.tls.existingSecret }}
+{{- fail "proxy.upstreamTLS.enabled needs tls.existingSecret so the executor serves TLS" }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -55,6 +66,12 @@ spec:
             - name: KAFSQL_PROXY_TLS_KEY_FILE
               value: /etc/kafsql/tls/tls.key
           {{- end }}
+          {{- if .Values.proxy.upstreamTLS.enabled }}
+            - name: KAFSQL_PROXY_UPSTREAM_TLS
+              value: "true"
+            - name: KAFSQL_PROXY_UPSTREAM_CA_FILE
+              value: /etc/kafsql/upstream-ca/{{ .Values.proxy.upstreamTLS.caSecret.key }}
+          {{- end }}
           {{- with .Values.proxy.env }}
 {{ toYaml . | indent 12 }}
           {{- end }}
@@ -70,6 +87,11 @@ spec:
               mountPath: /etc/kafsql/tls
               readOnly: true
           {{- end }}
+          {{- if .Values.proxy.upstreamTLS.enabled }}
+            - name: upstream-ca
+              mountPath: /etc/kafsql/upstream-ca
+              readOnly: true
+          {{- end }}
       volumes:
         - name: config
           configMap:
@@ -78,5 +100,13 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.proxy.tls.existingSecret | quote }}
+      {{- end }}
+      {{- if .Values.proxy.upstreamTLS.enabled }}
+        - name: upstream-ca
+          secret:
+            secretName: {{ .Values.proxy.upstreamTLS.caSecret.name | quote }}
+            items:
+              - key: {{ .Values.proxy.upstreamTLS.caSecret.key | quote }}
+                path: {{ .Values.proxy.upstreamTLS.caSecret.key | quote }}
       {{- end }}
 {{- end }}

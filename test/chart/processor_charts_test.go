@@ -657,6 +657,130 @@ func TestSQLProcessorNoTLSByDefault(t *testing.T) {
 	}
 }
 
+func TestSQLProcessorUpstreamTLSMountsTheCASecretForTheProxyOnly(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	r := decodeProcessor(t, helmTemplateProcessor(t, c.dir,
+		"--set", "tls.existingSecret=exec-tls",
+		"--set", "proxy.enabled=true",
+		"--set", "proxy.upstreamTLS.enabled=true",
+		"--set", "proxy.upstreamTLS.caSecret.name=executor-ca",
+		"--set", "proxy.upstreamTLS.caSecret.key=root.pem"))
+	seen := map[string]bool{}
+	for _, d := range r.deployments {
+		spec := d.Spec.Template.Spec
+		ctr := spec.Containers[0]
+		env := map[string]string{}
+		for _, e := range ctr.Env {
+			env[e.Name] = e.Value
+		}
+		var volume *corev1.Volume
+		for i := range spec.Volumes {
+			if spec.Volumes[i].Name == "upstream-ca" {
+				volume = &spec.Volumes[i]
+			}
+		}
+		mounted := false
+		for _, m := range ctr.VolumeMounts {
+			if m.Name == "upstream-ca" && m.MountPath == "/etc/kafsql/upstream-ca" && m.ReadOnly {
+				mounted = true
+			}
+		}
+		if d.Name != "demo-sql-processor-proxy" {
+			if volume != nil || mounted || env["KAFSQL_PROXY_UPSTREAM_TLS"] != "" || env["KAFSQL_PROXY_UPSTREAM_CA_FILE"] != "" {
+				t.Errorf("%s must not get the upstream CA wiring", d.Name)
+			}
+			continue
+		}
+		seen[d.Name] = true
+		if env["KAFSQL_PROXY_UPSTREAM_TLS"] != "true" {
+			t.Errorf("proxy KAFSQL_PROXY_UPSTREAM_TLS = %q", env["KAFSQL_PROXY_UPSTREAM_TLS"])
+		}
+		if env["KAFSQL_PROXY_UPSTREAM_CA_FILE"] != "/etc/kafsql/upstream-ca/root.pem" {
+			t.Errorf("proxy KAFSQL_PROXY_UPSTREAM_CA_FILE = %q", env["KAFSQL_PROXY_UPSTREAM_CA_FILE"])
+		}
+		if !mounted {
+			t.Error("proxy does not mount the upstream CA read-only at /etc/kafsql/upstream-ca")
+		}
+		if volume == nil || volume.Secret == nil || volume.Secret.SecretName != "executor-ca" {
+			t.Fatalf("proxy upstream-ca volume = %+v", volume)
+		}
+		if len(volume.Secret.Items) != 1 || volume.Secret.Items[0].Key != "root.pem" || volume.Secret.Items[0].Path != "root.pem" {
+			t.Errorf("proxy upstream-ca items = %+v, want only the CA key", volume.Secret.Items)
+		}
+	}
+	if !seen["demo-sql-processor-proxy"] {
+		t.Fatal("proxy Deployment not rendered")
+	}
+}
+
+func TestSQLProcessorUpstreamTLSDefaultsToTheCrtKeyAndIsOffByDefault(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	off := decodeProcessor(t, helmTemplateProcessor(t, c.dir, "--set", "proxy.enabled=true"))
+	for _, d := range off.deployments {
+		for _, v := range d.Spec.Template.Spec.Volumes {
+			if v.Name == "upstream-ca" {
+				t.Errorf("%s mounts an upstream CA without proxy.upstreamTLS.enabled", d.Name)
+			}
+		}
+		for _, e := range d.Spec.Template.Spec.Containers[0].Env {
+			if strings.HasPrefix(e.Name, "KAFSQL_PROXY_UPSTREAM_") {
+				t.Errorf("%s sets %s without proxy.upstreamTLS.enabled", d.Name, e.Name)
+			}
+		}
+	}
+	on := decodeProcessor(t, helmTemplateProcessor(t, c.dir,
+		"--set", "tls.existingSecret=exec-tls",
+		"--set", "proxy.enabled=true",
+		"--set", "proxy.upstreamTLS.enabled=true",
+		"--set", "proxy.upstreamTLS.caSecret.name=executor-ca"))
+	for _, d := range on.deployments {
+		if d.Name != "demo-sql-processor-proxy" {
+			continue
+		}
+		for _, e := range d.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "KAFSQL_PROXY_UPSTREAM_CA_FILE" && e.Value != "/etc/kafsql/upstream-ca/ca.crt" {
+				t.Errorf("default CA file = %q, want /etc/kafsql/upstream-ca/ca.crt", e.Value)
+			}
+		}
+	}
+}
+
+func TestSQLProcessorUpstreamTLSNeedsItsInputs(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	cases := map[string]struct {
+		args []string
+		want string
+	}{
+		"no CA Secret name": {
+			args: []string{"--set", "tls.existingSecret=exec-tls"},
+			want: "proxy.upstreamTLS.caSecret.name is required",
+		},
+		"empty CA key": {
+			args: []string{"--set", "tls.existingSecret=exec-tls", "--set", "proxy.upstreamTLS.caSecret.name=executor-ca", "--set", "proxy.upstreamTLS.caSecret.key="},
+			want: "proxy.upstreamTLS.caSecret.key is required",
+		},
+		"executor without TLS": {
+			args: []string{"--set", "proxy.upstreamTLS.caSecret.name=executor-ca"},
+			want: "needs tls.existingSecret",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"template", "demo", c.dir, "--set", "proxy.enabled=true", "--set", "proxy.upstreamTLS.enabled=true"}, tc.args...)
+			out, err := exec.Command("helm", args...).CombinedOutput()
+			if err == nil {
+				t.Fatalf("helm template must fail:\n%s", out)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Fatalf("helm output = %s, want %q", out, tc.want)
+			}
+		})
+	}
+}
+
 func icebergRendered(t *testing.T, args ...string) (appsv1.Deployment, map[string]any) {
 	t.Helper()
 	requireHelm(t)

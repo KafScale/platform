@@ -108,7 +108,12 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
   `server.tls` is set, and can require a password. With
   `KAFSQL_METADATA_DISCOVERY=s3` it no longer lists generation folders such as
   `orders@1` as topics. A rotated TLS Secret needs `kubectl rollout restart`.
-  See the SQL processor user guide.
+  The proxy connects to the executor in plain text unless you set
+  `proxy.upstreamTLS.enabled` (`KAFSQL_PROXY_UPSTREAM_TLS`) with
+  `proxy.upstreamTLS.caSecret` (`KAFSQL_PROXY_UPSTREAM_CA_FILE`); with it the
+  proxy checks the executor certificate and never falls back to plain text.
+  Without it, an executor with both `tls.existingSecret` and a password refuses
+  the proxy with `FATAL 28000`. See the SQL processor user guide.
 
 ## Upgrading from v2.0.1 to v2.1.0
 
