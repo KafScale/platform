@@ -769,7 +769,7 @@ func TestNewS3ClientUsesCredentialsDir(t *testing.T) {
 
 func TestAWSUploadUnconditionalSendsNoCondition(t *testing.T) {
 	api := &fakeS3{}
-	var client S3Client = newAWSClientWithAPI("test-bucket", "us-east-1", "", api)
+	client := newAWSClientWithAPI("test-bucket", "us-east-1", "", api)
 	w, ok := client.(UnconditionalWriter)
 	if !ok {
 		t.Fatal("AWS client must implement UnconditionalWriter")
