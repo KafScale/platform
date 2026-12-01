@@ -79,6 +79,13 @@ func (m *MemoryS3Client) UploadIndex(ctx context.Context, key string, body []byt
 	return nil
 }
 
+func (m *MemoryS3Client) UploadUnconditional(ctx context.Context, key string, body []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.putIndexLocked(key, body)
+	return nil
+}
+
 func (m *MemoryS3Client) putIndexLocked(key string, body []byte) {
 	if m.indexMeta == nil {
 		m.indexMeta = make(map[string]memoryIndexMeta)

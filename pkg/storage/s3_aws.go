@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/KafScale/platform/v2/internal/s3env"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -168,14 +169,45 @@ func (c *awsS3Client) UploadSegment(ctx context.Context, key string, body []byte
 	return c.put(ctx, key, body, true, "")
 }
 
+var indexVerifyBackoff = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
+
 func (c *awsS3Client) UploadIndex(ctx context.Context, key string, body []byte) error {
 	err := c.put(ctx, key, body, true, "")
-	if errors.Is(err, ErrPreconditionFailed) {
-		if existing, getErr := c.DownloadIndexObject(ctx, key); getErr == nil && bytes.Equal(existing.Body, body) {
+	if !errors.Is(err, ErrPreconditionFailed) && !errors.Is(err, ErrConditionalConflict) {
+		return err
+	}
+	retried := false
+	for i, wait := range indexVerifyBackoff {
+		existing, getErr := c.DownloadIndexObject(ctx, key)
+		switch {
+		case getErr == nil && bytes.Equal(existing.Body, body):
 			return nil
+		case getErr == nil:
+			return fmt.Errorf("put object %s: index holds other bytes: %w", key, ErrPreconditionFailed)
+		case errors.Is(getErr, ErrNotFound) && !retried:
+			retried = true
+			err = c.put(ctx, key, body, true, "")
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, ErrPreconditionFailed) && !errors.Is(err, ErrConditionalConflict) {
+				return err
+			}
+		}
+		if i == len(indexVerifyBackoff)-1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("put object %s: %w: %w", key, err, ctx.Err())
+		case <-time.After(wait):
 		}
 	}
 	return err
+}
+
+func (c *awsS3Client) UploadUnconditional(ctx context.Context, key string, body []byte) error {
+	return c.put(ctx, key, body, false, "")
 }
 
 func (c *awsS3Client) DeleteSegment(ctx context.Context, key string) error {

@@ -46,6 +46,8 @@ type fakeS3 struct {
 	putErr       error
 	deleteErr    error
 	getErr       error
+	getErrs      []error
+	putErrs      []error
 	headErr      error
 	createErr    error
 	listErr      error
@@ -59,11 +61,23 @@ func (f *fakeS3) PutObject(ctx context.Context, params *s3.PutObjectInput, optFn
 		return nil, err
 	}
 	f.putBodies = append(f.putBodies, body)
+	if len(f.putErrs) > 0 {
+		err := f.putErrs[0]
+		f.putErrs = f.putErrs[1:]
+		return &s3.PutObjectOutput{}, err
+	}
 	return &s3.PutObjectOutput{}, f.putErr
 }
 
 func (f *fakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
 	f.getInput = params
+	if len(f.getErrs) > 0 {
+		err := f.getErrs[0]
+		f.getErrs = f.getErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
 	if f.getErr != nil {
 		return nil, f.getErr
 	}
@@ -491,10 +505,37 @@ func TestAWSUploadIndexDoesNotOverwrite(t *testing.T) {
 	if err := client.UploadIndex(context.Background(), "k", []byte("v")); err != nil {
 		t.Fatalf("a retried write that finds its own bytes must succeed, got %v", err)
 	}
+	oldBackoff := indexVerifyBackoff
+	t.Cleanup(func() { indexVerifyBackoff = oldBackoff })
+	indexVerifyBackoff = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	api.getErrs = []error{errors.New("slow down")}
+	if err := client.UploadIndex(context.Background(), "k", []byte("v")); err != nil {
+		t.Fatalf("GET failing once and then returning the same bytes gave %v", err)
+	}
+	api.putErr = &fakeAPIError{code: "ConditionalRequestConflict"}
+	if err := client.UploadIndex(context.Background(), "k", []byte("v")); err != nil {
+		t.Fatalf("409 followed by the same bytes gave %v", err)
+	}
+	api.getData = []byte("other")
+	if err := client.UploadIndex(context.Background(), "k", []byte("v")); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("409 followed by other bytes gave %v, want ErrPreconditionFailed", err)
+	}
+	api.putErr = nil
+	api.putErrs = []error{&fakeAPIError{code: "PreconditionFailed"}}
+	api.getErrs = []error{&fakeAPIError{code: "NoSuchKey"}}
+	puts := len(api.putInputs)
+	if err := client.UploadIndex(context.Background(), "k", []byte("v")); err != nil {
+		t.Fatalf("412 then 404 must retry the conditional put once, got %v", err)
+	}
+	if got := len(api.putInputs) - puts; got != 2 {
+		t.Fatalf("puts = %d, want 2", got)
+	}
+	api.putErr = &fakeAPIError{code: "PreconditionFailed"}
 	api.getErr = errors.New("get denied")
 	if err := client.UploadIndex(context.Background(), "k", []byte("v")); !errors.Is(err, ErrPreconditionFailed) {
 		t.Fatalf("unreadable existing index gave %v, want ErrPreconditionFailed", err)
 	}
+	api.getErr = nil
 	m := NewMemoryS3Client()
 	if err := m.UploadIndex(context.Background(), "k", []byte("a")); err != nil {
 		t.Fatal(err)
@@ -723,5 +764,20 @@ func TestNewS3ClientUsesCredentialsDir(t *testing.T) {
 	}
 	if _, err := NewS3Client(context.Background(), S3Config{Bucket: "b", Region: "us-east-1", CredentialsDir: t.TempDir()}); err == nil {
 		t.Fatal("an empty credentials dir must fail at startup")
+	}
+}
+
+func TestAWSUploadUnconditionalSendsNoCondition(t *testing.T) {
+	api := &fakeS3{}
+	var client S3Client = newAWSClientWithAPI("test-bucket", "us-east-1", "", api)
+	w, ok := client.(UnconditionalWriter)
+	if !ok {
+		t.Fatal("AWS client must implement UnconditionalWriter")
+	}
+	if err := w.UploadUnconditional(context.Background(), "k", []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if in := api.putInputs[0]; in.IfNoneMatch != nil || in.IfMatch != nil {
+		t.Fatalf("unconditional put sent IfNoneMatch=%v IfMatch=%v", aws.ToString(in.IfNoneMatch), aws.ToString(in.IfMatch))
 	}
 }
