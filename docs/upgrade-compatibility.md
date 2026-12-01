@@ -47,6 +47,13 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
   `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET=1`. `kafscale-cli` commands
   that list segments now fail on a missing bucket instead of reporting no
   segments.
+- When `spec.s3.kmsKeyArn` is set, the operator now passes it to the brokers
+  as `KAFSCALE_S3_KMS_ARN`, so new segments and indexes are written with
+  SSE-KMS using that key. Earlier releases ignored the field for broker
+  writes. The upgrade restarts the brokers of those clusters. The broker
+  credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key.
+  Segments written before the upgrade keep their old encryption and stay
+  readable.
 - Produce responses now return `LogAppendTime` `-1` and, from v5, the real log
   start offset of the partition. Fetch returns the same log start offset. See
   [Produce and Fetch responses](protocol.md#produce-and-fetch-responses).

@@ -2724,7 +2724,7 @@ func buildS3ConfigsFromEnv() (storage.S3Config, storage.S3Config, bool, bool, bo
 	writeRegion := os.Getenv("KAFSCALE_S3_REGION")
 	writeEndpoint := os.Getenv("KAFSCALE_S3_ENDPOINT")
 	forcePathStyle := parseEnvBool("KAFSCALE_S3_PATH_STYLE", writeEndpoint != "")
-	kmsARN := os.Getenv("KAFSCALE_S3_KMS_ARN")
+	kmsARN := s3env.Trim(os.Getenv("KAFSCALE_S3_KMS_ARN"))
 	accessKey := s3env.Trim(os.Getenv("KAFSCALE_S3_ACCESS_KEY"))
 	secretKey := s3env.Trim(os.Getenv("KAFSCALE_S3_SECRET_KEY"))
 	sessionToken := s3env.Trim(os.Getenv("KAFSCALE_S3_SESSION_TOKEN"))
