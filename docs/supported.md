@@ -74,9 +74,10 @@ With Object Lock or a bucket policy that denies deletes, set
 probes, or `operator.s3Probe.prefix` (`KAFSCALE_S3_PROBE_PREFIX`) to move them to
 a prefix the policy allows. Errors caused by `ObjectLockedByBucketPolicy` are
 reported as `object locked by bucket policy`. With skipDelete or Object Lock
-the probe objects stay. Add a bucket lifecycle rule that expires objects under
-`<prefix>/<namespace>/<cluster>/health/` (the operator snapshot access probe)
-and under the broker probe prefix (`__health/` by default) after one day.
+the probe objects stay. Add a lifecycle rule that expires objects under
+`<operator.etcdSnapshot.prefix>/<namespace>/<cluster>/health/` in the snapshot
+bucket (default prefix `_kafscale/etcd-snapshots`) and under the broker probe
+prefix (default `__health/`) in the data bucket after one day.
 
 ---
 

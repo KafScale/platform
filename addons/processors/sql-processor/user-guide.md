@@ -322,6 +322,8 @@ The proxy connects to the executor without TLS, so the password travels in
 plain text between them. Keep that hop inside the cluster and use
 `proxy.networkPolicy` to limit it.
 
+The proxy connects to the executor without TLS. An executor that has both TLS and a password refuses that connection with `FATAL 28000`, so every login through the proxy fails. When you use the proxy with a password, leave `tls.existingSecret` empty on the executor and turn on `proxy.tls.existingSecret` for clients. Use executor TLS only for direct access (`service.enabled: true`).
+
 The password is sent as is, so turn on TLS on the hop that crosses an untrusted
 network. Keep the password in a Secret loaded with `envFromSecret` as
 `KAFSQL_SERVER_AUTH_PASSWORD`, never in the config file, `env` or `--set`.
@@ -419,7 +421,7 @@ Helm values:
 | `rbac.rules` | `[]` | Rules for that Role. |
 | `env` | `[]` | Executor env vars, for example `KAFSQL_*` overrides. |
 | `envFromSecret` | `""` | Secret loaded into the executor with `envFrom`, for example `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `KAFSQL_SERVER_AUTH_PASSWORD`. |
-| `tls.existingSecret` | `""` | `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`. Mounted read-only at `/etc/kafsql/tls` in the executor, which then serves TLS. |
+| `tls.existingSecret` | `""` | `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`. Mounted read-only at `/etc/kafsql/tls` in the executor, which then serves TLS. The proxy connects to the executor without TLS. An executor that has both TLS and a password refuses that connection with `FATAL 28000`, so every login through the proxy fails. When you use the proxy with a password, leave `tls.existingSecret` empty on the executor and turn on `proxy.tls.existingSecret` for clients. Use executor TLS only for direct access (`service.enabled: true`). |
 | `resources` | `{}` | Executor resources. |
 | `service.enabled` | `false` | Create the direct executor Service `<fullname>` for Postgres clients. Rendering fails if `proxy.enabled` is also `true`. |
 | `service.type` | `ClusterIP` | Executor Service type. |
