@@ -214,7 +214,9 @@ func TestRunWarnsAboutPasswordWithoutTLS(t *testing.T) {
 	go func() { done <- srv.Run(ctx) }()
 	time.Sleep(100 * time.Millisecond)
 	cancel()
-	<-done
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(logs.String(), "server.auth.password is set without server.tls; passwords are sent in plain text") {
 		t.Fatalf("logs = %q", logs.String())
 	}
