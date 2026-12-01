@@ -175,7 +175,7 @@ Registry-driven columns:
 schema:
   mode: "off"
   registry:
-    base_url: https://schemas.example.com  # your registry, the chart default is empty
+    base_url: https://schemas.example.com
     timeout_seconds: 5
     cache_seconds: 300
 
