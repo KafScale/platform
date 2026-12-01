@@ -39,21 +39,26 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
 - `protectBucket` no longer turns on versioning when the snapshot bucket has
   the same name as `spec.s3.bucket`. It still applies the public access block. Versioning is
   enabled only for a separate snapshot bucket.
-- When `spec.s3.kmsKeyArn` is set, snapshots are uploaded with SSE-KMS using
-  that key.
 - S3 segment and index writes and segment listings no longer create a missing
   bucket. They fail with `bucket <name> does not exist`. Broker startup still
   creates the bucket, and the operator creates the snapshot bucket only with
   `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET=1`. `kafscale-cli` commands
   that list segments now fail on a missing bucket instead of reporting no
   segments.
-- When `spec.s3.kmsKeyArn` is set, the operator now passes it to the brokers
-  as `KAFSCALE_S3_KMS_ARN`, so new segments and indexes are written with
-  SSE-KMS using that key. Earlier releases ignored the field for broker
-  writes. The upgrade restarts the brokers of those clusters. The broker
-  credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key.
-  Segments written before the upgrade keep their old encryption and stay
-  readable.
+- `spec.s3.kmsKeyArn` now applies to every S3 write. Earlier releases ignored
+  it for these writes.
+  - Snapshots are uploaded with SSE-KMS using that key.
+  - The operator passes it to the brokers as `KAFSCALE_S3_KMS_ARN`, so new
+    segments and indexes are written with SSE-KMS using that key.
+  - The operator passes it to the LFS proxy as
+    `KAFSCALE_LFS_PROXY_S3_KMS_ARN`, so LFS uploads use the same key.
+  - The upgrade restarts the brokers and LFS proxies of those clusters.
+  - The credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key.
+    Objects written before the upgrade keep their old encryption and stay
+    readable.
+  - Cloudflare R2 and other S3 providers without SSE-KMS reject these writes.
+    If such a cluster has `spec.s3.kmsKeyArn` set, remove it before
+    upgrading, or broker writes, LFS uploads and snapshots fail.
 - Produce responses now return `LogAppendTime` `-1` and, from v5, the real log
   start offset of the partition. Fetch returns the same log start offset. See
   [Produce and Fetch responses](protocol.md#produce-and-fetch-responses).

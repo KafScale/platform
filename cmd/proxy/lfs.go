@@ -171,6 +171,7 @@ func initLFSModule(ctx context.Context, logger *slog.Logger) (*lfsModule, error)
 	s3AccessKey := s3env.Trim(os.Getenv("KAFSCALE_LFS_PROXY_S3_ACCESS_KEY"))
 	s3SecretKey := s3env.Trim(os.Getenv("KAFSCALE_LFS_PROXY_S3_SECRET_KEY"))
 	s3SessionToken := s3env.Trim(os.Getenv("KAFSCALE_LFS_PROXY_S3_SESSION_TOKEN"))
+	s3KMSKeyARN := s3env.Trim(os.Getenv("KAFSCALE_LFS_PROXY_S3_KMS_ARN"))
 	forcePathStyle := lfsEnvBoolDefault("KAFSCALE_LFS_PROXY_S3_FORCE_PATH_STYLE", s3Endpoint != "")
 	s3EnsureBucket := lfsEnvBoolDefault("KAFSCALE_LFS_PROXY_S3_ENSURE_BUCKET", false)
 	maxBlob := lfsEnvInt64("KAFSCALE_LFS_PROXY_MAX_BLOB_SIZE", defaultLFSMaxBlob)
@@ -223,6 +224,7 @@ func initLFSModule(ctx context.Context, logger *slog.Logger) (*lfsModule, error)
 		SessionToken:    s3SessionToken,
 		ForcePathStyle:  forcePathStyle,
 		ChunkSize:       chunkSize,
+		KMSKeyARN:       s3KMSKeyARN,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("s3 client init: %w", err)
@@ -231,7 +233,7 @@ func initLFSModule(ctx context.Context, logger *slog.Logger) (*lfsModule, error)
 	if s3AccessKey != "" && s3SecretKey != "" {
 		credentialLog = credentialLog.With("session_token", s3SessionToken != "")
 	}
-	credentialLog.Info("lfs s3 credentials")
+	credentialLog.Info("lfs s3 credentials", "kms_configured", s3KMSKeyARN != "")
 	if s3EnsureBucket {
 		if err := uploader.EnsureBucket(ctx); err != nil {
 			logger.Error("lfs s3 bucket ensure failed", "error", err)

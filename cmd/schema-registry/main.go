@@ -128,7 +128,7 @@ func loadSettings(getenv func(string) string) (settings, error) {
 			AccessKeyID:     s3env.Trim(getenv("KAFSCALE_S3_ACCESS_KEY")),
 			SecretAccessKey: s3env.Trim(getenv("KAFSCALE_S3_SECRET_KEY")),
 			SessionToken:    s3env.Trim(getenv("KAFSCALE_S3_SESSION_TOKEN")),
-			KMSKeyARN:       getenv("KAFSCALE_S3_KMS_ARN"),
+			KMSKeyARN:       s3env.Trim(getenv("KAFSCALE_S3_KMS_ARN")),
 		}
 	}
 	return s, nil

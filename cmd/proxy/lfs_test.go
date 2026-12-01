@@ -51,6 +51,8 @@ type fakeS3 struct {
 	deleteErr     error
 	puts          int
 	multipartInit int
+	putInputs     []*s3.PutObjectInput
+	createInputs  []*s3.CreateMultipartUploadInput
 
 	multipartUploads []types.MultipartUpload
 }
@@ -61,6 +63,7 @@ func newFakeS3() *fakeS3 {
 
 func (f *fakeS3) CreateMultipartUpload(ctx context.Context, params *s3.CreateMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
 	f.multipartInit++
+	f.createInputs = append(f.createInputs, params)
 	now := time.Now().UTC()
 	f.multipartUploads = append(f.multipartUploads, types.MultipartUpload{Key: params.Key, UploadId: aws.String("test-upload-id"), Initiated: &now})
 	return &s3.CreateMultipartUploadOutput{UploadId: aws.String("test-upload-id")}, nil
@@ -93,6 +96,7 @@ func (f *fakeS3) AbortMultipartUpload(ctx context.Context, params *s3.AbortMulti
 }
 func (f *fakeS3) PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	f.puts++
+	f.putInputs = append(f.putInputs, params)
 	if params.Body != nil {
 		data, _ := io.ReadAll(params.Body)
 		f.objects[*params.Key] = data

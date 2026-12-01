@@ -223,7 +223,7 @@ under `_kafscale/etcd-snapshots/<namespace>/<cluster>/`, so R2 needs no extra
 operator settings. R2 answers `NotImplemented` to bucket versioning and to the
 public access block, so `operator.etcdSnapshot.protectBucket` has no effect on
 R2. The snapshot Job logs that and still uploads. R2 does not support SSE-KMS,
-so leave `spec.s3.kmsKeyArn` empty. The brokers and the snapshot Job both use it. See
+so leave `spec.s3.kmsKeyArn` empty. The brokers, the LFS proxy and the snapshot Job all use it. See
 [Etcd snapshot bucket protection](#etcd-snapshot-bucket-protection).
 
 ---
