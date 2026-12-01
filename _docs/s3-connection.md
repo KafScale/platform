@@ -70,6 +70,11 @@ For an S3-compatible service, add `spec.s3.endpoint`, for example
 endpoint is configured. Keep `bucket`, `region` and `credentialsSecretRef` set.
 Follow the [Helm guide](/quickstart/) to install the chart and create the cluster.
 
+When the operator manages etcd, it stores etcd snapshots in the same bucket
+under `_kafscale/etcd-snapshots/<namespace>/<cluster>/`, with the same endpoint
+and credentials. Keep the `_kafscale/` prefix for KafScale. To use a separate
+bucket, see [Snapshot storage](/operations/#snapshot-storage).
+
 ## Release Compose with your bucket
 
 Download `docker-compose.yaml` and `SHA256SUMS` from a release that has assets
