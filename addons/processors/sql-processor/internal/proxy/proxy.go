@@ -129,6 +129,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) error {
 		return err
 	}
 	defer upstreamConn.Close()
+	_ = upstreamConn.SetDeadline(time.Now().Add(pgwire.StartupTimeout))
 
 	if err := sendStartup(upstreamConn, startup); err != nil {
 		return err
@@ -139,6 +140,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) error {
 		return err
 	}
 	_ = conn.SetDeadline(time.Time{})
+	_ = upstreamConn.SetDeadline(time.Time{})
 
 	acl := ACL{Allow: s.cfg.ACL.Allow, Deny: s.cfg.ACL.Deny}
 	cache := newQueryCache(time.Duration(s.cfg.CacheTTLSeconds)*time.Second, s.cfg.CacheMaxEntries)

@@ -573,3 +573,36 @@ func TestProxyStartupHasADeadline(t *testing.T) {
 		t.Fatal("silent client held the proxy connection")
 	}
 }
+
+func TestProxyUpstreamStartupHasADeadline(t *testing.T) {
+	old := pgwire.StartupTimeout
+	pgwire.StartupTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { pgwire.StartupTimeout = old })
+	srv := New(configForTest(), log.New(io.Discard, "", 0))
+	upstream, hung := net.Pipe()
+	t.Cleanup(func() {
+		_ = upstream.Close()
+		_ = hung.Close()
+	})
+	srv.dialer = func(ctx context.Context, addr string) (net.Conn, error) {
+		return upstream, nil
+	}
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.handleConn(context.Background(), serverConn) }()
+	if err := sendStartupMessage(clientConn); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("silent upstream must fail the startup")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("silent upstream held the proxy connection")
+	}
+}
