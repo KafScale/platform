@@ -17,9 +17,11 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"log"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/config"
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/metrics"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/pgwire"
 )
 
 func startConn(t *testing.T, cfg config.Config) (net.Conn, *pgproto3.Frontend) {
@@ -156,5 +159,66 @@ func TestPasswordAuthRejectsWrongLogins(t *testing.T) {
 				t.Fatalf("auth failures %v -> %v", before, got)
 			}
 		})
+	}
+}
+
+func TestPasswordAuthRequiresTLSWhenTLSIsConfigured(t *testing.T) {
+	srv := New(authConfig(), log.New(io.Discard, "", 0))
+	srv.tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	serverConn, client := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleConnection(context.Background(), serverConn)
+	}()
+	t.Cleanup(func() {
+		_ = client.Close()
+		<-done
+	})
+	if err := client.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	frontend := pgproto3.NewFrontend(pgproto3.NewChunkReader(client), client)
+	write(t, client, startup("reader"))
+	msg, err := frontend.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fail, ok := msg.(*pgproto3.ErrorResponse)
+	if !ok || fail.Code != "28000" || fail.Severity != "FATAL" {
+		t.Fatalf("got %T %+v, want FATAL 28000 before any password is sent", msg, msg)
+	}
+}
+
+func TestStartupHasADeadline(t *testing.T) {
+	old := pgwire.StartupTimeout
+	pgwire.StartupTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { pgwire.StartupTimeout = old })
+	client, _ := startConn(t, authConfig())
+	start := time.Now()
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("server sent data to a silent client")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("silent client held the connection for %v", elapsed)
+	}
+}
+
+func TestRunWarnsAboutPasswordWithoutTLS(t *testing.T) {
+	var logs strings.Builder
+	cfg := authConfig()
+	cfg.Server.Listen = "127.0.0.1:0"
+	srv := New(cfg, log.New(&logs, "", 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+	if !strings.Contains(logs.String(), "server.auth.password is set without server.tls; passwords are sent in plain text") {
+		t.Fatalf("logs = %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "s3cret-for-test") {
+		t.Fatal("log leaks the password")
 	}
 }

@@ -17,6 +17,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
@@ -99,6 +100,9 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("server tls: %w", err)
 	}
 	s.tlsConfig = tlsConfig
+	if s.cfg.Server.Auth.Password != "" && s.tlsConfig == nil {
+		s.logger.Printf("server.auth.password is set without server.tls; passwords are sent in plain text")
+	}
 	ln, err := net.Listen("tcp", s.listenAddr)
 	if err != nil {
 		return err
@@ -145,6 +149,7 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	metrics.ConnectionsActive.Inc()
 	defer metrics.ConnectionsActive.Dec()
 
+	_ = conn.SetDeadline(time.Now().Add(pgwire.StartupTimeout))
 	conn, backend, startup, err := pgwire.Startup(conn, s.tlsConfig)
 	defer func() { _ = conn.Close() }()
 	if err != nil {
@@ -154,9 +159,10 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	if startup == nil {
 		return
 	}
-	if !s.authenticate(backend, startup) {
+	if !s.authenticate(conn, backend, startup) {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 
 	_ = backend.Send(&pgproto3.AuthenticationOk{})
 	_ = backend.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: s.clientEncoding})
@@ -235,12 +241,21 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	}
 }
 
-func (s *Server) authenticate(backend *pgproto3.Backend, startup *pgproto3.StartupMessage) bool {
+func (s *Server) authenticate(conn net.Conn, backend *pgproto3.Backend, startup *pgproto3.StartupMessage) bool {
 	auth := s.cfg.Server.Auth
 	if auth.Password == "" {
 		return true
 	}
 	user := startup.Parameters["user"]
+	if _, isTLS := conn.(*tls.Conn); s.tlsConfig != nil && !isTLS {
+		metrics.AuthFailures.Inc()
+		_ = backend.Send(&pgproto3.ErrorResponse{
+			Severity: "FATAL",
+			Code:     "28000",
+			Message:  "password authentication requires TLS; connect with sslmode=require",
+		})
+		return false
+	}
 	if err := backend.Send(&pgproto3.AuthenticationCleartextPassword{}); err != nil {
 		return false
 	}
@@ -252,8 +267,15 @@ func (s *Server) authenticate(backend *pgproto3.Backend, startup *pgproto3.Start
 		return false
 	}
 	password, ok := msg.(*pgproto3.PasswordMessage)
-	userOK := auth.Username == "" || subtle.ConstantTimeCompare([]byte(user), []byte(auth.Username)) == 1
-	passwordOK := ok && subtle.ConstantTimeCompare([]byte(password.Password), []byte(auth.Password)) == 1
+	gotUser := sha256.Sum256([]byte(user))
+	wantUser := sha256.Sum256([]byte(auth.Username))
+	userOK := auth.Username == "" || subtle.ConstantTimeCompare(gotUser[:], wantUser[:]) == 1
+	passwordOK := false
+	if ok {
+		gotPassword := sha256.Sum256([]byte(password.Password))
+		wantPassword := sha256.Sum256([]byte(auth.Password))
+		passwordOK = subtle.ConstantTimeCompare(gotPassword[:], wantPassword[:]) == 1
+	}
 	if userOK && passwordOK {
 		return true
 	}

@@ -282,6 +282,9 @@ pruned. Discovery shows each topic once, under its own name:
   topic that was not created again stays visible until its data is removed with
   `kafscale-cli prune`, or until you set `metadata.etcd.endpoints`.
 
+With `metadata.etcd.endpoints` set, discovery needs etcd. While etcd is
+unreachable, `SHOW TOPICS` and queries fail with the etcd error.
+
 ## Connections, TLS and Passwords
 
 The executor and the proxy speak the Postgres wire protocol.
@@ -294,8 +297,11 @@ The executor and the proxy speak the Postgres wire protocol.
   or `proxy.tls.cert_file` and `proxy.tls.key_file` (`KAFSQL_PROXY_TLS_CERT_FILE`,
   `KAFSQL_PROXY_TLS_KEY_FILE`) for the proxy. Both files are PEM. Setting only
   one of them is an error. They answer an `SSLRequest` with `S` and switch to
-  TLS 1.2 or newer. Clients that do not ask for TLS still connect in plain text.
-  The files are read at startup.
+  TLS 1.2 or newer. Clients that do not ask for TLS still connect in plain text,
+  but when a password is also set, such a client is refused with
+  `FATAL 28000` before it sends the password. Connect with `sslmode=require`.
+  The proxy does the same for the password request it relays. The files are
+  read at startup, so a rotated TLS Secret needs `kubectl rollout restart`.
 - **Password:** set `server.auth.password` (`KAFSQL_SERVER_AUTH_PASSWORD`), and
   optionally `server.auth.username` (`KAFSQL_SERVER_AUTH_USERNAME`). The
   executor then asks every client for a password (cleartext password message),
@@ -305,6 +311,16 @@ The executor and the proxy speak the Postgres wire protocol.
   Without a password any user name is accepted.
 - The proxy passes the password request from the executor through to the client
   and the answer back, so the login is checked by the executor.
+- A client has 30 seconds to finish the startup, the TLS handshake and the
+  password exchange. After that the connection is closed.
+- With `server.auth.password` set and no `server.tls`, the executor logs
+  `server.auth.password is set without server.tls; passwords are sent in plain text`
+  at startup. The proxy logs a similar line once, the first time it relays a
+  password request without `proxy.tls`.
+
+The proxy connects to the executor without TLS, so the password travels in
+plain text between them. Keep that hop inside the cluster and use
+`proxy.networkPolicy` to limit it.
 
 The password is sent as is, so turn on TLS on the hop that crosses an untrusted
 network. Keep the password in a Secret loaded with `envFromSecret` as

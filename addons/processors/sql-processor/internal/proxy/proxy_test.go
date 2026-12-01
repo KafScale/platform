@@ -17,6 +17,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log"
@@ -28,6 +29,7 @@ import (
 	"github.com/jackc/pgproto3/v2"
 
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/config"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/pgwire"
 	kafsql "github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/sql"
 )
 
@@ -465,5 +467,109 @@ func TestHandleConnRelaysPasswordToUpstream(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("handleConn: %v", err)
+	}
+}
+
+func passwordUpstream() net.Conn {
+	upstreamServer, upstreamClient := net.Pipe()
+	go func() {
+		defer func() { _ = upstreamServer.Close() }()
+		backend := pgproto3.NewBackend(pgproto3.NewChunkReader(upstreamServer), upstreamServer)
+		if _, err := backend.ReceiveStartupMessage(); err != nil {
+			return
+		}
+		_ = backend.Send(&pgproto3.AuthenticationCleartextPassword{})
+		_ = backend.SetAuthType(pgproto3.AuthTypeCleartextPassword)
+		if _, err := backend.Receive(); err != nil {
+			return
+		}
+		_ = backend.Send(&pgproto3.AuthenticationOk{})
+		_ = backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		_, _ = backend.Receive()
+	}()
+	return upstreamClient
+}
+
+func startProxyConn(t *testing.T, srv *Server) (net.Conn, *pgproto3.Frontend, chan error) {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.handleConn(context.Background(), serverConn) }()
+	return clientConn, pgproto3.NewFrontend(pgproto3.NewChunkReader(clientConn), clientConn), done
+}
+
+func TestProxyRefusesCleartextPasswordWithoutClientTLS(t *testing.T) {
+	srv := New(config.ProxyConfig{Listen: ":0", Upstreams: []string{"upstream"}}, log.New(io.Discard, "", 0))
+	srv.tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	srv.dialer = func(ctx context.Context, addr string) (net.Conn, error) { return passwordUpstream(), nil }
+	client, frontend, done := startProxyConn(t, srv)
+	if err := sendStartupMessage(client); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := frontend.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fail, ok := msg.(*pgproto3.ErrorResponse)
+	if !ok || fail.Code != "28000" {
+		t.Fatalf("client got %T %+v, want FATAL 28000 instead of a password request", msg, msg)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("handleConn must fail")
+	}
+}
+
+func TestProxyWarnsOnceAboutPlaintextPasswords(t *testing.T) {
+	var logs strings.Builder
+	srv := New(config.ProxyConfig{Listen: ":0", Upstreams: []string{"upstream"}}, log.New(&logs, "", 0))
+	srv.dialer = func(ctx context.Context, addr string) (net.Conn, error) { return passwordUpstream(), nil }
+	for i := 0; i < 2; i++ {
+		client, frontend, done := startProxyConn(t, srv)
+		if err := sendStartupMessage(client); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := frontend.Receive(); err != nil {
+			t.Fatal(err)
+		}
+		buf, _ := (&pgproto3.PasswordMessage{Password: "pw-for-test"}).Encode(nil)
+		if _, err := client.Write(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := readUntilReady(frontend); err != nil {
+			t.Fatal(err)
+		}
+		buf, _ = (&pgproto3.Terminate{}).Encode(nil)
+		if _, err := client.Write(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Count(logs.String(), "passwords are sent in plain text"); got != 1 {
+		t.Fatalf("warning logged %d times: %q", got, logs.String())
+	}
+	if strings.Contains(logs.String(), "pw-for-test") {
+		t.Fatal("log leaks the password")
+	}
+}
+
+func TestProxyStartupHasADeadline(t *testing.T) {
+	old := pgwire.StartupTimeout
+	pgwire.StartupTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { pgwire.StartupTimeout = old })
+	srv := New(configForTest(), log.New(io.Discard, "", 0))
+	_, _, done := startProxyConn(t, srv)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("silent client must fail the startup")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("silent client held the proxy connection")
 	}
 }

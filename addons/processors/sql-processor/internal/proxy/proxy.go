@@ -37,9 +37,10 @@ type Server struct {
 	cfg config.ProxyConfig
 	log *log.Logger
 
-	rrCounter uint32
-	tlsConfig *tls.Config
-	dialer    func(ctx context.Context, addr string) (net.Conn, error)
+	rrCounter               uint32
+	tlsConfig               *tls.Config
+	warnedPlaintextPassword atomic.Bool
+	dialer                  func(ctx context.Context, addr string) (net.Conn, error)
 }
 
 func New(cfg config.ProxyConfig, logger *log.Logger) *Server {
@@ -113,6 +114,7 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) error {
+	_ = conn.SetDeadline(time.Now().Add(pgwire.StartupTimeout))
 	conn, backend, startup, err := pgwire.Startup(conn, s.tlsConfig)
 	defer conn.Close()
 	if err != nil {
@@ -133,9 +135,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) error {
 	}
 
 	frontend := pgproto3.NewFrontend(pgproto3.NewChunkReader(upstreamConn), upstreamConn)
-	if err := relayStartup(frontend, backend, conn); err != nil {
+	if err := s.relayStartup(frontend, backend, conn); err != nil {
 		return err
 	}
+	_ = conn.SetDeadline(time.Time{})
 
 	acl := ACL{Allow: s.cfg.ACL.Allow, Deny: s.cfg.ACL.Deny}
 	cache := newQueryCache(time.Duration(s.cfg.CacheTTLSeconds)*time.Second, s.cfg.CacheMaxEntries)
@@ -220,11 +223,25 @@ func sendStartup(conn net.Conn, startup *pgproto3.StartupMessage) error {
 	return err
 }
 
-func relayStartup(frontend *pgproto3.Frontend, backend *pgproto3.Backend, client net.Conn) error {
+func (s *Server) relayStartup(frontend *pgproto3.Frontend, backend *pgproto3.Backend, client net.Conn) error {
+	_, clientTLS := client.(*tls.Conn)
 	for {
 		msg, err := receiveUpstream(frontend)
 		if err != nil {
 			return err
+		}
+		if _, cleartext := msg.(*pgproto3.AuthenticationCleartextPassword); cleartext && !clientTLS {
+			if s.tlsConfig != nil {
+				_ = backend.Send(&pgproto3.ErrorResponse{
+					Severity: "FATAL",
+					Code:     "28000",
+					Message:  "password authentication requires TLS; connect with sslmode=require",
+				})
+				return errors.New("refused cleartext password on a connection without TLS")
+			}
+			if s.warnedPlaintextPassword.CompareAndSwap(false, true) {
+				s.log.Printf("the executor asks for a password and proxy.tls is not set; passwords are sent in plain text")
+			}
 		}
 		buf, err := msg.Encode(nil)
 		if err != nil {

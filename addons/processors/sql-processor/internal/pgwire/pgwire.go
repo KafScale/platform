@@ -20,9 +20,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/jackc/pgproto3/v2"
 )
+
+var StartupTimeout = 30 * time.Second
 
 func LoadTLS(certFile, keyFile string) (*tls.Config, error) {
 	if certFile == "" && keyFile == "" {
