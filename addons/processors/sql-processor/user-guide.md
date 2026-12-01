@@ -61,10 +61,18 @@ KFS segment formats are defined in `kafscale-spec.md`.
 
 ## Configuration Overview
 
-KAFSQL reads a YAML config file mounted into the container.
+KAFSQL reads a YAML config file mounted into the container, or only
+`KAFSQL_*` environment variables.
+
+- `-config <path>` loads that file. A path that does not exist is an error.
+- Without `-config`, `sql-processor`, `kafsql-proxy` and `kafsql-backfill` load
+  `config/config.yaml` when it exists. When it does not, they start from the
+  defaults and the `KAFSQL_*` environment variables, so `-config /dev/null` is
+  not needed.
+- Environment variables override the file in both cases.
 
 Required fields:
-- `s3.bucket`
+- `s3.bucket` (or `KAFSQL_S3_BUCKET`)
 
 Common fields:
 ```yaml
@@ -88,6 +96,12 @@ server:
   listen: ":5432"
   max_connections: 100
   metrics_listen: ":9090"
+  tls:
+    cert_file: ""
+    key_file: ""
+  auth:
+    username: ""
+    password: ""
 
 discovery_cache:
   ttl_seconds: 60
@@ -247,6 +261,55 @@ LAST 1h;
 EXPLAIN SELECT * FROM orders LAST 24h;
 ```
 
+## Topic Discovery
+
+`metadata.discovery` (`KAFSQL_METADATA_DISCOVERY`) picks where topic names and
+partitions come from: `static` (the `metadata.topics` list), `etcd`, `s3`, or
+`auto` (etcd when `metadata.etcd.endpoints` is set, S3 otherwise).
+
+With `s3`, KAFSQL lists the folders under `s3.namespace`. When a topic is
+deleted and created again, the broker writes the new topic to a generation
+folder such as `orders@1`, and the old data stays in `orders` until it is
+pruned. Discovery shows each topic once, under its own name:
+
+- Folders named `<topic>@<number>` are generations of `<topic>`, not topics.
+  `orders@1` never shows up in `SHOW TOPICS` and cannot be queried by that name.
+- When `metadata.etcd.endpoints` is set, the generation comes from etcd. A
+  topic whose current generation has no folder, because it was deleted and not
+  created again, is hidden.
+- Without etcd, the highest generation folder is used. KAFSQL cannot see a
+  delete in S3, because the broker records deletes only in etcd. A deleted
+  topic that was not created again stays visible until its data is removed with
+  `kafscale-cli prune`, or until you set `metadata.etcd.endpoints`.
+
+## Connections, TLS and Passwords
+
+The executor and the proxy speak the Postgres wire protocol.
+
+- **TLS off (default):** both answer an `SSLRequest` with `N`, so clients with
+  the default `sslmode=prefer` fall back to a plain connection. `sslmode=require`
+  fails.
+- **TLS on:** set `server.tls.cert_file` and `server.tls.key_file`
+  (`KAFSQL_SERVER_TLS_CERT_FILE`, `KAFSQL_SERVER_TLS_KEY_FILE`) for the executor,
+  or `proxy.tls.cert_file` and `proxy.tls.key_file` (`KAFSQL_PROXY_TLS_CERT_FILE`,
+  `KAFSQL_PROXY_TLS_KEY_FILE`) for the proxy. Both files are PEM. Setting only
+  one of them is an error. They answer an `SSLRequest` with `S` and switch to
+  TLS 1.2 or newer. Clients that do not ask for TLS still connect in plain text.
+  The files are read at startup.
+- **Password:** set `server.auth.password` (`KAFSQL_SERVER_AUTH_PASSWORD`), and
+  optionally `server.auth.username` (`KAFSQL_SERVER_AUTH_USERNAME`). The
+  executor then asks every client for a password (cleartext password message),
+  and with a user name set, the client user must match too. A wrong login gets
+  `FATAL 28P01 password authentication failed` and is counted in
+  `kafsql_auth_failures_total`. A user name without a password is an error.
+  Without a password any user name is accepted.
+- The proxy passes the password request from the executor through to the client
+  and the answer back, so the login is checked by the executor.
+
+The password is sent as is, so turn on TLS on the hop that crosses an untrusted
+network. Keep the password in a Secret loaded with `envFromSecret` as
+`KAFSQL_SERVER_AUTH_PASSWORD`, never in the config file, `env` or `--set`.
+
 ## Client Compatibility
 
 - Simple query protocol is supported by all drivers.
@@ -257,8 +320,9 @@ EXPLAIN SELECT * FROM orders LAST 24h;
 ## Proxy Access (Optional)
 
 The proxy is used for external access:
-- TLS termination (via ingress or mesh).
-- Auth via external gateway or mesh plus topic ACL enforcement.
+- TLS, with its own certificate (`proxy.tls.existingSecret` in the chart) or
+  through an ingress or mesh.
+- Passwords checked by the executor, plus topic ACL enforcement.
 - Query auditing.
 
 Deploy proxy only when you need external access. In-cluster use can skip it.
@@ -338,7 +402,8 @@ Helm values:
 | `rbac.create` | `false` | Create a Role and RoleBinding. |
 | `rbac.rules` | `[]` | Rules for that Role. |
 | `env` | `[]` | Executor env vars, for example `KAFSQL_*` overrides. |
-| `envFromSecret` | `""` | Secret loaded into the executor with `envFrom`, for example `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. |
+| `envFromSecret` | `""` | Secret loaded into the executor with `envFrom`, for example `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `KAFSQL_SERVER_AUTH_PASSWORD`. |
+| `tls.existingSecret` | `""` | `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`. Mounted read-only at `/etc/kafsql/tls` in the executor, which then serves TLS. |
 | `resources` | `{}` | Executor resources. |
 | `service.enabled` | `false` | Create the direct executor Service `<fullname>` for Postgres clients. Rendering fails if `proxy.enabled` is also `true`. |
 | `service.type` | `ClusterIP` | Executor Service type. |
@@ -353,9 +418,14 @@ Helm values:
 | `proxy.networkPolicy.extraIngress` | `[]` | Extra NetworkPolicy ingress rules for the executor pods, for example metrics scraping. |
 | `proxy.env` | `[]` | Proxy env vars. |
 | `proxy.envFromSecret` | `""` | Secret loaded into the proxy with `envFrom`. |
+| `proxy.tls.existingSecret` | `""` | `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`. Mounted read-only at `/etc/kafsql/tls` in the proxy, which then serves TLS. |
 | `proxy.resources` | `{}` | Proxy resources. |
 | `config.existingConfigMap` | `""` | Use your own ConfigMap with a `config.yaml` key instead of the chart file. |
 | `config.path` | `/config/config.yaml` | Config path passed to `-config`. |
+
+For TLS, create the Secrets from your PEM files, for example
+`kubectl -n kafscale create secret tls kafsql-tls --cert=tls.crt --key=tls.key`,
+and set `tls.existingSecret` or `proxy.tls.existingSecret` to their names.
 
 Keep S3 keys in a Kubernetes Secret and point `envFromSecret` at it.
 The Secret needs `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Do not pass
@@ -386,8 +456,9 @@ Clients in the cluster connect to `kafsql-sql-processor.kafscale.svc:5432`.
 
 ### Exposing the Executor
 
-The executor accepts any user name, has no TLS and applies no topic ACLs. The
-proxy enforces the ACLs and writes the audit log. So the chart creates no
+By default the executor accepts any user name without a password, has no TLS
+and applies no topic ACLs. See Connections, TLS and Passwords to turn on a
+password and TLS. The proxy enforces the ACLs and writes the audit log. So the chart creates no
 Service for the executor unless you ask:
 
 - Direct access, no proxy: set `service.enabled: true`. Any workload that can

@@ -16,7 +16,10 @@
 package config
 
 import (
+	"errors"
+	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
@@ -60,11 +63,23 @@ type Mapping struct {
 }
 
 type ServerConfig struct {
-	Listen         string `yaml:"listen"`
-	MaxConnections int    `yaml:"max_connections"`
-	ServerVersion  string `yaml:"server_version"`
-	ClientEncoding string `yaml:"client_encoding"`
-	MetricsListen  string `yaml:"metrics_listen"`
+	Listen         string     `yaml:"listen"`
+	MaxConnections int        `yaml:"max_connections"`
+	ServerVersion  string     `yaml:"server_version"`
+	ClientEncoding string     `yaml:"client_encoding"`
+	MetricsListen  string     `yaml:"metrics_listen"`
+	TLS            TLSConfig  `yaml:"tls"`
+	Auth           AuthConfig `yaml:"auth"`
+}
+
+type TLSConfig struct {
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+}
+
+type AuthConfig struct {
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
 }
 
 type MetaConfig struct {
@@ -132,6 +147,7 @@ type ProxyConfig struct {
 	CacheTTLSeconds int            `yaml:"cache_ttl_seconds"`
 	CacheMaxEntries int            `yaml:"cache_max_entries"`
 	ACL             ProxyACLConfig `yaml:"acl"`
+	TLS             TLSConfig      `yaml:"tls"`
 }
 
 type ProxyACLConfig struct {
@@ -155,15 +171,35 @@ type SchemaColumn struct {
 	Path string `yaml:"path"`
 }
 
-func Load(path string) (Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Config{}, fmt.Errorf("read config: %w", err)
-	}
+func FlagWasSet(name string) bool {
+	set := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
 
+func LoadFromFlag(path string, explicit bool) (Config, error) {
+	if !explicit {
+		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+			path = ""
+		}
+	}
+	return Load(path)
+}
+
+func Load(path string) (Config, error) {
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("parse config: %w", err)
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return Config{}, fmt.Errorf("read config: %w", err)
+		}
+		if err := yaml.Unmarshal(data, &cfg); err != nil {
+			return Config{}, fmt.Errorf("parse config: %w", err)
+		}
 	}
 
 	applyDefaults(&cfg)
@@ -174,6 +210,15 @@ func Load(path string) (Config, error) {
 	}
 	if err := validateSchema(cfg.Metadata.Topics); err != nil {
 		return Config{}, err
+	}
+	if err := validateTLS("server.tls", cfg.Server.TLS); err != nil {
+		return Config{}, err
+	}
+	if err := validateTLS("proxy.tls", cfg.Proxy.TLS); err != nil {
+		return Config{}, err
+	}
+	if cfg.Server.Auth.Username != "" && cfg.Server.Auth.Password == "" {
+		return Config{}, fmt.Errorf("server.auth.password is required when server.auth.username is set")
 	}
 
 	return cfg, nil
@@ -281,6 +326,10 @@ func applyEnvOverrides(cfg *Config) {
 	setString(&cfg.Server.ServerVersion, "KAFSQL_SERVER_VERSION")
 	setString(&cfg.Server.ClientEncoding, "KAFSQL_CLIENT_ENCODING")
 	setString(&cfg.Server.MetricsListen, "KAFSQL_METRICS_LISTEN")
+	setString(&cfg.Server.TLS.CertFile, "KAFSQL_SERVER_TLS_CERT_FILE")
+	setString(&cfg.Server.TLS.KeyFile, "KAFSQL_SERVER_TLS_KEY_FILE")
+	setString(&cfg.Server.Auth.Username, "KAFSQL_SERVER_AUTH_USERNAME")
+	setString(&cfg.Server.Auth.Password, "KAFSQL_SERVER_AUTH_PASSWORD")
 
 	setString(&cfg.Metadata.Discovery, "KAFSQL_METADATA_DISCOVERY")
 	setCSV(&cfg.Metadata.Etcd.Endpoints, "KAFSQL_METADATA_ETCD_ENDPOINTS")
@@ -326,6 +375,15 @@ func applyEnvOverrides(cfg *Config) {
 	setInt(&cfg.Proxy.CacheMaxEntries, "KAFSQL_PROXY_CACHE_MAX_ENTRIES")
 	setCSV(&cfg.Proxy.ACL.Allow, "KAFSQL_PROXY_ACL_ALLOW")
 	setCSV(&cfg.Proxy.ACL.Deny, "KAFSQL_PROXY_ACL_DENY")
+	setString(&cfg.Proxy.TLS.CertFile, "KAFSQL_PROXY_TLS_CERT_FILE")
+	setString(&cfg.Proxy.TLS.KeyFile, "KAFSQL_PROXY_TLS_KEY_FILE")
+}
+
+func validateTLS(name string, tls TLSConfig) error {
+	if (tls.CertFile == "") != (tls.KeyFile == "") {
+		return fmt.Errorf("%s needs both cert_file and key_file", name)
+	}
+	return nil
 }
 
 func validateSchema(topics []TopicConfig) error {

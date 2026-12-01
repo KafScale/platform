@@ -35,6 +35,9 @@ rbac:
 env: []
 envFromSecret: ""
 
+tls:
+  existingSecret: ""
+
 resources: {}
 
 service:
@@ -55,6 +58,8 @@ proxy:
     extraIngress: []
   env: []
   envFromSecret: ""
+  tls:
+    existingSecret: ""
   resources: {}
 
 config:

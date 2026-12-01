@@ -48,9 +48,17 @@ spec:
             - secretRef:
                 name: {{ .Values.envFromSecret }}
           {{- end }}
-          {{- with .Values.env }}
+          {{- if or .Values.env .Values.tls.existingSecret }}
           env:
+          {{- if .Values.tls.existingSecret }}
+            - name: KAFSQL_SERVER_TLS_CERT_FILE
+              value: /etc/kafsql/tls/tls.crt
+            - name: KAFSQL_SERVER_TLS_KEY_FILE
+              value: /etc/kafsql/tls/tls.key
+          {{- end }}
+          {{- with .Values.env }}
 {{ toYaml . | indent 12 }}
+          {{- end }}
           {{- end }}
           {{- with .Values.resources }}
           resources:
@@ -59,7 +67,17 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /config
+          {{- if .Values.tls.existingSecret }}
+            - name: tls
+              mountPath: /etc/kafsql/tls
+              readOnly: true
+          {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ include "sql-processor.configMapName" . }}
+      {{- if .Values.tls.existingSecret }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret | quote }}
+      {{- end }}

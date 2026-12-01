@@ -35,7 +35,7 @@ func main() {
 	interval := flag.Duration("interval", 0, "repeat interval (0 for one-shot)")
 	flag.Parse()
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadFromFlag(*configPath, config.FlagWasSet("config"))
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}

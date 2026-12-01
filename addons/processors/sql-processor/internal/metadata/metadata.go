@@ -156,6 +156,13 @@ func NewResolver(cfg config.Config) (Resolver, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(cfg.Metadata.Etcd.Endpoints) > 0 {
+			source, err := newEtcdGenerationSource(cfg)
+			if err != nil {
+				return nil, err
+			}
+			resolver.WithGenerations(source)
+		}
 		return NewSnapshotResolver(resolver, ttl(cfg)), nil
 	}
 	if mode == "auto" {
@@ -346,10 +353,24 @@ func (p snapshotPayload) toSnapshot() Snapshot {
 	return Snapshot{Topics: topics}
 }
 
+type s3ListAPI interface {
+	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+}
+
+type GenerationSource interface {
+	Generations(ctx context.Context) (map[string]int64, error)
+}
+
 type S3Resolver struct {
-	client *s3.Client
-	bucket string
-	prefix string
+	client      s3ListAPI
+	bucket      string
+	prefix      string
+	generations GenerationSource
+}
+
+func (r *S3Resolver) WithGenerations(source GenerationSource) *S3Resolver {
+	r.generations = source
+	return r
 }
 
 func NewS3Resolver(cfg config.Config) (*S3Resolver, error) {
@@ -390,26 +411,139 @@ func NewS3Resolver(cfg config.Config) (*S3Resolver, error) {
 }
 
 func (r *S3Resolver) Topics(ctx context.Context) ([]string, error) {
+	current, err := r.currentFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	topics := make([]string, 0, len(current))
+	for name := range current {
+		topics = append(topics, name)
+	}
+	sort.Strings(topics)
+	return topics, nil
+}
+
+func (r *S3Resolver) currentFolders(ctx context.Context) (map[string]string, error) {
 	prefixes, err := r.listPrefixes(ctx, r.prefix)
 	if err != nil {
 		return nil, err
 	}
-	topics := make([]string, 0, len(prefixes))
-	for _, prefix := range prefixes {
-		name := strings.TrimSuffix(strings.TrimPrefix(prefix, r.prefix), "/")
-		if name != "" {
-			topics = append(topics, name)
+	var live map[string]int64
+	if r.generations != nil {
+		live, err = r.generations.Generations(ctx)
+		if err != nil {
+			return nil, err
 		}
 	}
-	sort.Strings(topics)
-	return topics, nil
+	folders := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		if name := strings.TrimSuffix(strings.TrimPrefix(prefix, r.prefix), "/"); name != "" {
+			folders = append(folders, name)
+		}
+	}
+	return CurrentTopicFolders(folders, live), nil
+}
+
+const TopicGenerationPrefix = "/kafscale/topic-generations/"
+
+func ReadGenerations(ctx context.Context, client *clientv3.Client) (map[string]int64, error) {
+	getCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := client.Get(getCtx, TopicGenerationPrefix, clientv3.WithPrefix())
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		generation, err := strconv.ParseInt(string(kv.Value), 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		out[strings.TrimPrefix(string(kv.Key), TopicGenerationPrefix)] = generation
+	}
+	return out, nil
+}
+
+type etcdGenerationSource struct {
+	client *clientv3.Client
+}
+
+func (e *etcdGenerationSource) Generations(ctx context.Context) (map[string]int64, error) {
+	return ReadGenerations(ctx, e.client)
+}
+
+func newEtcdGenerationSource(cfg config.Config) (GenerationSource, error) {
+	client, err := clientv3.New(EtcdClientConfig(clientv3.Config{
+		Endpoints: cfg.Metadata.Etcd.Endpoints,
+		Username:  cfg.Metadata.Etcd.Username,
+		Password:  cfg.Metadata.Etcd.Password,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	return &etcdGenerationSource{client: client}, nil
+}
+
+func CurrentTopicFolders(folders []string, live map[string]int64) map[string]string {
+	latest := make(map[string]int64)
+	present := make(map[string]map[int64]string)
+	for _, folder := range folders {
+		topic, generation := SplitGeneration(folder)
+		if present[topic] == nil {
+			present[topic] = map[int64]string{}
+		}
+		present[topic][generation] = folder
+		if generation > latest[topic] {
+			latest[topic] = generation
+		}
+	}
+	out := make(map[string]string, len(present))
+	for topic, byGeneration := range present {
+		want := latest[topic]
+		if live != nil {
+			want = live[topic]
+		}
+		if folder, ok := byGeneration[want]; ok {
+			out[topic] = folder
+		}
+	}
+	return out
+}
+
+func SplitGeneration(folder string) (string, int64) {
+	i := strings.LastIndexByte(folder, '@')
+	if i <= 0 || i == len(folder)-1 {
+		return folder, 0
+	}
+	for _, c := range folder[i+1:] {
+		if c < '0' || c > '9' {
+			return folder, 0
+		}
+	}
+	generation, err := strconv.ParseInt(folder[i+1:], 10, 64)
+	if err != nil {
+		return folder, 0
+	}
+	return folder[:i], generation
 }
 
 func (r *S3Resolver) Partitions(ctx context.Context, topic string) ([]int32, error) {
 	if topic == "" {
 		return nil, errors.New("topic is required")
 	}
-	prefix := r.prefix + topic + "/"
+	current, err := r.currentFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	folder, ok := current[topic]
+	if !ok {
+		return nil, errors.New("unknown topic")
+	}
+	return r.partitionsIn(ctx, folder)
+}
+
+func (r *S3Resolver) partitionsIn(ctx context.Context, folder string) ([]int32, error) {
+	prefix := r.prefix + folder + "/"
 	prefixes, err := r.listPrefixes(ctx, prefix)
 	if err != nil {
 		return nil, err
@@ -431,13 +565,18 @@ func (r *S3Resolver) Partitions(ctx context.Context, topic string) ([]int32, err
 }
 
 func (r *S3Resolver) Snapshot(ctx context.Context) (Snapshot, error) {
-	topics, err := r.Topics(ctx)
+	current, err := r.currentFolders(ctx)
 	if err != nil {
 		return Snapshot{}, err
 	}
+	topics := make([]string, 0, len(current))
+	for name := range current {
+		topics = append(topics, name)
+	}
+	sort.Strings(topics)
 	out := make([]Topic, 0, len(topics))
 	for _, topic := range topics {
-		parts, err := r.Partitions(ctx, topic)
+		parts, err := r.partitionsIn(ctx, current[topic])
 		if err != nil {
 			return Snapshot{}, err
 		}

@@ -17,6 +17,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -28,6 +29,7 @@ import (
 	"github.com/jackc/pgproto3/v2"
 
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/config"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/pgwire"
 	kafsql "github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/sql"
 )
 
@@ -36,6 +38,7 @@ type Server struct {
 	log *log.Logger
 
 	rrCounter uint32
+	tlsConfig *tls.Config
 	dialer    func(ctx context.Context, addr string) (net.Conn, error)
 }
 
@@ -59,6 +62,11 @@ func (s *Server) Run(ctx context.Context) error {
 		return errors.New("proxy upstreams are required")
 	}
 
+	tlsConfig, err := pgwire.LoadTLS(s.cfg.TLS.CertFile, s.cfg.TLS.KeyFile)
+	if err != nil {
+		return fmt.Errorf("proxy tls: %w", err)
+	}
+	s.tlsConfig = tlsConfig
 	ln, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("proxy listen: %w", err)
@@ -105,10 +113,8 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) error {
+	conn, backend, startup, err := pgwire.Startup(conn, s.tlsConfig)
 	defer conn.Close()
-	backend := pgproto3.NewBackend(pgproto3.NewChunkReader(conn), conn)
-
-	startup, err := s.receiveStartup(backend, conn)
 	if err != nil {
 		return err
 	}
@@ -127,7 +133,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) error {
 	}
 
 	frontend := pgproto3.NewFrontend(pgproto3.NewChunkReader(upstreamConn), upstreamConn)
-	if err := relayUntilReady(frontend, conn); err != nil {
+	if err := relayStartup(frontend, backend, conn); err != nil {
 		return err
 	}
 
@@ -195,28 +201,6 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) error {
 	}
 }
 
-func (s *Server) receiveStartup(backend *pgproto3.Backend, conn net.Conn) (*pgproto3.StartupMessage, error) {
-	for {
-		msg, err := backend.ReceiveStartupMessage()
-		if err != nil {
-			return nil, err
-		}
-		switch m := msg.(type) {
-		case *pgproto3.SSLRequest:
-			if _, err := conn.Write([]byte("N")); err != nil {
-				return nil, err
-			}
-			continue
-		case *pgproto3.StartupMessage:
-			return m, nil
-		case *pgproto3.CancelRequest:
-			return nil, nil
-		default:
-			return nil, fmt.Errorf("unsupported startup message: %T", msg)
-		}
-	}
-}
-
 func (s *Server) dialUpstream(ctx context.Context) (net.Conn, error) {
 	idx := atomic.AddUint32(&s.rrCounter, 1)
 	addr := s.cfg.Upstreams[int(idx)%len(s.cfg.Upstreams)]
@@ -234,6 +218,53 @@ func sendStartup(conn net.Conn, startup *pgproto3.StartupMessage) error {
 	}
 	_, err = conn.Write(buf)
 	return err
+}
+
+func relayStartup(frontend *pgproto3.Frontend, backend *pgproto3.Backend, client net.Conn) error {
+	for {
+		msg, err := receiveUpstream(frontend)
+		if err != nil {
+			return err
+		}
+		buf, err := msg.Encode(nil)
+		if err != nil {
+			return err
+		}
+		if _, err := client.Write(buf); err != nil {
+			return err
+		}
+		switch m := msg.(type) {
+		case *pgproto3.ReadyForQuery:
+			return nil
+		case *pgproto3.ErrorResponse:
+			return fmt.Errorf("upstream rejected startup: %s", m.Message)
+		case *pgproto3.AuthenticationCleartextPassword, *pgproto3.AuthenticationMD5Password:
+			if err := relayPassword(frontend, backend, msg); err != nil {
+				return err
+			}
+		case *pgproto3.AuthenticationSASL, *pgproto3.AuthenticationGSS:
+			return fmt.Errorf("upstream asked for unsupported authentication %T", msg)
+		}
+	}
+}
+
+func relayPassword(frontend *pgproto3.Frontend, backend *pgproto3.Backend, request pgproto3.BackendMessage) error {
+	authType := uint32(pgproto3.AuthTypeCleartextPassword)
+	if _, ok := request.(*pgproto3.AuthenticationMD5Password); ok {
+		authType = pgproto3.AuthTypeMD5Password
+	}
+	if err := backend.SetAuthType(authType); err != nil {
+		return err
+	}
+	answer, err := backend.Receive()
+	if err != nil {
+		return err
+	}
+	password, ok := answer.(*pgproto3.PasswordMessage)
+	if !ok {
+		return fmt.Errorf("client sent %T, want a password message", answer)
+	}
+	return frontend.Send(password)
 }
 
 func relayUntilReady(frontend *pgproto3.Frontend, client net.Conn) error {

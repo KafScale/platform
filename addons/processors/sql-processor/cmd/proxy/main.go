@@ -32,7 +32,7 @@ func main() {
 	flag.StringVar(&configPath, "config", "config/config.yaml", "Path to proxy config")
 	flag.Parse()
 
-	cfg, err := config.Load(configPath)
+	cfg, err := config.LoadFromFlag(configPath, config.FlagWasSet("config"))
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)
 	}

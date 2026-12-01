@@ -49,6 +49,12 @@ spec:
           env:
             - name: KAFSQL_PROXY_UPSTREAMS
               value: "{{ include "sql-processor.fullname" . }}-executor:{{ .Values.service.port }}"
+          {{- if .Values.proxy.tls.existingSecret }}
+            - name: KAFSQL_PROXY_TLS_CERT_FILE
+              value: /etc/kafsql/tls/tls.crt
+            - name: KAFSQL_PROXY_TLS_KEY_FILE
+              value: /etc/kafsql/tls/tls.key
+          {{- end }}
           {{- with .Values.proxy.env }}
 {{ toYaml . | indent 12 }}
           {{- end }}
@@ -59,8 +65,18 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /config
+          {{- if .Values.proxy.tls.existingSecret }}
+            - name: tls
+              mountPath: /etc/kafsql/tls
+              readOnly: true
+          {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ include "sql-processor.configMapName" . }}
+      {{- if .Values.proxy.tls.existingSecret }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.proxy.tls.existingSecret | quote }}
+      {{- end }}
 {{- end }}

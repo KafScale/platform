@@ -584,3 +584,75 @@ func TestIcebergProcessorCatalogTokenRequiresKey(t *testing.T) {
 		t.Fatalf("empty secretKey rendered: %v\n%s", err, out)
 	}
 }
+
+func TestSQLProcessorTLSSecretsMountForExecutorAndProxy(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	r := decodeProcessor(t, helmTemplateProcessor(t, c.dir,
+		"--set", "tls.existingSecret=exec-tls",
+		"--set", "proxy.enabled=true",
+		"--set", "proxy.tls.existingSecret=proxy-tls",
+		"--set", "env[0].name=FOO",
+		"--set", "env[0].value=bar"))
+	want := map[string]struct{ secret, prefix string }{
+		"demo-sql-processor":       {"exec-tls", "KAFSQL_SERVER_TLS_"},
+		"demo-sql-processor-proxy": {"proxy-tls", "KAFSQL_PROXY_TLS_"},
+	}
+	for _, d := range r.deployments {
+		w, ok := want[d.Name]
+		if !ok {
+			continue
+		}
+		delete(want, d.Name)
+		spec := d.Spec.Template.Spec
+		var secret string
+		for _, v := range spec.Volumes {
+			if v.Name == "tls" && v.Secret != nil {
+				secret = v.Secret.SecretName
+			}
+		}
+		if secret != w.secret {
+			t.Errorf("%s tls volume Secret = %q, want %q", d.Name, secret, w.secret)
+		}
+		ctr := spec.Containers[0]
+		mounted := false
+		for _, m := range ctr.VolumeMounts {
+			if m.Name == "tls" && m.MountPath == "/etc/kafsql/tls" && m.ReadOnly {
+				mounted = true
+			}
+		}
+		if !mounted {
+			t.Errorf("%s does not mount the tls volume read-only at /etc/kafsql/tls", d.Name)
+		}
+		env := map[string]string{}
+		for _, e := range ctr.Env {
+			env[e.Name] = e.Value
+		}
+		if env[w.prefix+"CERT_FILE"] != "/etc/kafsql/tls/tls.crt" || env[w.prefix+"KEY_FILE"] != "/etc/kafsql/tls/tls.key" {
+			t.Errorf("%s tls env = %v", d.Name, env)
+		}
+		if d.Name == "demo-sql-processor" && env["FOO"] != "bar" {
+			t.Errorf("executor lost extra env: %v", env)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("deployments not rendered: %v", want)
+	}
+}
+
+func TestSQLProcessorNoTLSByDefault(t *testing.T) {
+	requireHelm(t)
+	r := decodeProcessor(t, helmTemplateProcessor(t, processorCharts()[1].dir, "--set", "proxy.enabled=true"))
+	for _, d := range r.deployments {
+		for _, v := range d.Spec.Template.Spec.Volumes {
+			if v.Name == "tls" {
+				t.Errorf("%s mounts a tls volume without tls.existingSecret", d.Name)
+			}
+		}
+		for _, e := range d.Spec.Template.Spec.Containers[0].Env {
+			if strings.Contains(e.Name, "_TLS_") {
+				t.Errorf("%s sets %s without a TLS Secret", d.Name, e.Name)
+			}
+		}
+	}
+}
