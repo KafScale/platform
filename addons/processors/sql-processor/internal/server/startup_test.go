@@ -224,3 +224,21 @@ func TestRunWarnsAboutPasswordWithoutTLS(t *testing.T) {
 		t.Fatal("log leaks the password")
 	}
 }
+
+func TestConstantTimeStringEq(t *testing.T) {
+	if !constantTimeStringEq("secret", "secret") {
+		t.Fatal("equal strings should match")
+	}
+	if constantTimeStringEq("secret", "secvet") {
+		t.Fatal("different strings of the same length should not match")
+	}
+	if constantTimeStringEq("secret", "secret!") {
+		t.Fatal("a string should not match a prefix of a longer string")
+	}
+	if !constantTimeStringEq("", "") {
+		t.Fatal("empty strings should match")
+	}
+	if constantTimeStringEq("", "x") || constantTimeStringEq("x", "") {
+		t.Fatal("an empty string should not match a non-empty string")
+	}
+}

@@ -17,7 +17,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
@@ -241,6 +240,25 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	}
 }
 
+func constantTimeStringEq(a, b string) bool {
+	n := len(a)
+	if m := len(b); m > n {
+		n = m
+	}
+	eq := subtle.ConstantTimeEq(int32(len(a)), int32(len(b)))
+	for i := 0; i < n; i++ {
+		var ca, cb byte
+		if i < len(a) {
+			ca = a[i]
+		}
+		if i < len(b) {
+			cb = b[i]
+		}
+		eq &= subtle.ConstantTimeByteEq(ca, cb)
+	}
+	return eq == 1
+}
+
 func (s *Server) authenticate(conn net.Conn, backend *pgproto3.Backend, startup *pgproto3.StartupMessage) bool {
 	auth := s.cfg.Server.Auth
 	if auth.Password == "" {
@@ -267,14 +285,10 @@ func (s *Server) authenticate(conn net.Conn, backend *pgproto3.Backend, startup 
 		return false
 	}
 	password, ok := msg.(*pgproto3.PasswordMessage)
-	gotUser := sha256.Sum256([]byte(user))
-	wantUser := sha256.Sum256([]byte(auth.Username))
-	userOK := auth.Username == "" || subtle.ConstantTimeCompare(gotUser[:], wantUser[:]) == 1
+	userOK := auth.Username == "" || constantTimeStringEq(user, auth.Username)
 	passwordOK := false
 	if ok {
-		gotPassword := sha256.Sum256([]byte(password.Password))
-		wantPassword := sha256.Sum256([]byte(auth.Password))
-		passwordOK = subtle.ConstantTimeCompare(gotPassword[:], wantPassword[:]) == 1
+		passwordOK = constantTimeStringEq(password.Password, auth.Password)
 	}
 	if userOK && passwordOK {
 		return true
