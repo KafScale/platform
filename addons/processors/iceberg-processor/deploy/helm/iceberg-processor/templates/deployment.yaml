@@ -42,18 +42,29 @@ spec:
               containerPort: {{ .Values.service.port }}
           args:
             - "-config={{ .Values.config.path }}"
-          {{- if .Values.s3.credentialsSecretRef }}
+          {{- if or .Values.s3.credentialsSecretRef .Values.envFromSecret }}
           envFrom:
+            {{- if .Values.s3.credentialsSecretRef }}
             - secretRef:
                 name: {{ .Values.s3.credentialsSecretRef }}
-          {{- else if .Values.envFromSecret }}
-          envFrom:
+            {{- end }}
+            {{- if .Values.envFromSecret }}
             - secretRef:
                 name: {{ .Values.envFromSecret }}
+            {{- end }}
           {{- end }}
-          {{- with .Values.env }}
+          {{- if or .Values.env .Values.catalogToken.secretName }}
           env:
+            {{- if .Values.catalogToken.secretName }}
+            - name: KAFSCALE_ICEBERG_CATALOG_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.catalogToken.secretName }}
+                  key: {{ .Values.catalogToken.secretKey }}
+            {{- end }}
+            {{- with .Values.env }}
 {{ toYaml . | indent 12 }}
+            {{- end }}
           {{- end }}
           {{- with .Values.resources }}
           resources:

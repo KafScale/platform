@@ -72,6 +72,7 @@ iceberg:
     token: ""
     username: ""
     password: ""
+    manages_locations: false
   warehouse: s3://iceberg-warehouse/production
 
 offsets:
@@ -104,6 +105,22 @@ Warehouse semantics:
   are written directly by the processor and where the Iceberg REST service has 
   to point to.
 
+Catalog managed locations:
+By default the processor creates tables at `<warehouse>/<namespace>/<table>` and
+sets `write.data.path` and `write.metadata.path` on every table it writes. Some
+catalogs pick table locations themselves and reject these settings, for example
+Cloudflare R2 Data Catalog. Set `iceberg.catalog.manages_locations: true` for
+those catalogs. The processor then creates tables without a location, never sets
+`write.data.path` or `write.metadata.path`, and writes files where the catalog
+says. `iceberg.warehouse` is then only passed to the catalog as its warehouse
+name.
+
+Catalog token:
+`KAFSCALE_ICEBERG_CATALOG_TOKEN` sets `iceberg.catalog.token` and wins over the
+value in the config file. Keep the token in a Kubernetes Secret and load it with
+the chart value `catalogToken.secretName` (see Deployment), so it is not in the
+ConfigMap.
+
 ## Security and Data Governance
 
 The operator is responsible for storage security and governance:
@@ -128,6 +145,9 @@ mappings:
 Notes:
 - Only `append` is supported.
 - `create_table_if_missing` auto-creates tables when topics are new.
+- Topics without a mapping are skipped. The processor logs
+  `skipping topic "<topic>": no table mapping` once per topic and takes no lease
+  for its partitions.
 
 ## Schema Columns and Evolution
 
@@ -190,6 +210,14 @@ Validation fetches schemas from `schema.registry.base_url/<topic>.json`.
 
 Offsets are tracked per topic partition with a TTL lease:
 - Only one worker advances a partition at a time.
+- On every poll a pod goes through all mapped partitions. For each one it
+  claims the lease, writes all records past the committed offset up to the
+  newest completed segment, and releases the lease again. Partitions held by
+  another pod are skipped until the next poll.
+- Segments that end at or before the committed offset are not read again.
+- If a write fails, the pod stops on that partition, releases the lease, and
+  retries from the committed offset on the next poll. Later segments of that
+  partition wait, so no offsets are skipped.
 - If a pod dies, the lease expires and another pod resumes.
 - At-least-once semantics by design.
 
@@ -222,14 +250,16 @@ Helm values:
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy. |
 | `nameOverride` | `""` | Replaces the chart name in resource names and labels. |
 | `fullnameOverride` | `""` | Replaces the full resource name (default `<release>-iceberg-processor`). |
-| `replicaCount` | `1` | Processor replicas. Work is split per partition lease. |
+| `replicaCount` | `1` | Processor replicas. One replica processes every mapped partition. More replicas share the partitions through the partition leases. |
 | `serviceAccount.create` | `true` | Create a ServiceAccount. |
 | `serviceAccount.name` | `""` | ServiceAccount name. Empty uses the full name. |
 | `serviceAccount.annotations` | `{}` | ServiceAccount annotations, for example an IAM role. |
 | `rbac.create` | `false` | Create a Role and RoleBinding. |
 | `rbac.rules` | `[]` | Rules for that Role. |
 | `env` | `[]` | Extra container env vars. |
-| `envFromSecret` | `""` | Secret loaded with `envFrom`. Ignored when `s3.credentialsSecretRef` is set. |
+| `envFromSecret` | `""` | Extra Secret loaded with `envFrom`, after `s3.credentialsSecretRef`. |
+| `catalogToken.secretName` | `""` | Secret that holds the catalog token. Sets `KAFSCALE_ICEBERG_CATALOG_TOKEN` with `secretKeyRef`, which wins over `config.iceberg.catalog.token`. |
+| `catalogToken.secretKey` | `token` | Key in that Secret. |
 | `s3.credentialsSecretRef` | `""` | Secret with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, loaded with `envFrom`. |
 | `resources` | `{}` | Container resources. |
 | `service.type` | `ClusterIP` | Metrics Service type. |
@@ -284,9 +314,18 @@ Key metrics:
 ## Scaling (Operational Behavior)
 
 Work is partition-scoped. One worker holds the lease for a partition at a time.
-Throughput scales by increasing partitions. The Helm chart does not install an
-HPA; set `replicaCount` (or add your own HPA) and size pod resources based on
-your workload.
+A single replica processes every mapped partition in turn, so `replicaCount: 1`
+is enough for correctness. Add replicas for throughput: each pod skips the
+partitions another pod holds and takes the free ones, so more replicas than
+partitions only adds idle pods. The Helm chart does not install an HPA; set
+`replicaCount` (or add your own HPA) and size pod resources based on your
+workload.
+
+When several replicas write to the same table, their commits can conflict. The
+processor reloads the table and retries the commit up to 5 times, then retries
+the batch on the next poll from the committed offset. Conflicts reported by
+REST catalogs with HTTP 409 and the R2 Data Catalog error
+`CatalogCommitConflicts` are both retried.
 
 Minimal HPA example:
 ```yaml
@@ -314,8 +353,94 @@ spec:
 
 - Missing data: verify S3 path `s3://{bucket}/{namespace}/{topic}/{partition}`.
 - Schema errors: check registry URL and payloads for valid JSON.
-- Catalog errors: verify REST endpoint and credentials.
+- Catalog errors: verify REST endpoint and credentials. A failed table create
+  logs the catalog error type and message, for example
+  `iceberg: create table [kafscale orders] failed, attempting load: InvalidTableLocation: ...`.
+  Response bodies are not logged, so vended storage credentials stay out of
+  the logs.
+- `InvalidTableLocation` or `FailedToSetProperties` on create or write: the
+  catalog manages table locations. Set `iceberg.catalog.manages_locations: true`.
 - Offsets not advancing: check etcd connectivity and lease TTL.
+
+## Cloudflare R2 Data Catalog
+
+R2 Data Catalog is a managed Iceberg REST catalog built into an R2 bucket. It
+stores table files under `s3://<bucket>/__r2_data_catalog/` and picks the
+location of every table itself.
+
+Turn the catalog on once for the bucket, with Wrangler
+(`npx wrangler r2 bucket catalog enable <bucket>`) or the Cloudflare API. Create
+a Cloudflare API token with R2 Data Catalog and R2 Storage permissions. The
+processor uses it as the catalog bearer token.
+
+Processor config:
+
+```yaml
+s3:
+  bucket: <bucket>
+  namespace: <kafscale namespace>
+  endpoint: https://<account_id>.r2.cloudflarestorage.com
+  region: auto
+
+iceberg:
+  catalog:
+    type: rest
+    uri: https://catalog.cloudflarestorage.com/<account_id>/<bucket>
+    manages_locations: true
+  warehouse: <account_id>_<bucket>
+
+mappings:
+  - topic: orders
+    table: kafscale.orders
+    mode: append
+    create_table_if_missing: true
+```
+
+Settings that matter for R2:
+- `iceberg.catalog.manages_locations: true` is required. R2 rejects a table
+  location (`InvalidTableLocation`) and the `write.data.path` property
+  (`FailedToSetProperties`).
+- `iceberg.warehouse` is the warehouse name `<account_id>_<bucket>`, not an S3
+  path.
+- Leave `iceberg.catalog.token` empty and keep the token in a Secret. The S3
+  keys for reading segments go in the Secret from `s3.credentialsSecretRef`.
+  R2 Data Catalog vends its own storage credentials for the table files.
+- Map every topic you want in Iceberg. Unmapped topics are skipped.
+
+Create the token Secret from a mode-600 file, without the token on the command
+line:
+
+```bash
+read -rs -p "Cloudflare API token: " CF_TOKEN; echo
+( umask 077; printf '%s' "$CF_TOKEN" > r2-catalog-token )
+unset CF_TOKEN
+kubectl -n kafscale create secret generic r2-catalog --from-file=token=r2-catalog-token
+rm -f r2-catalog-token
+```
+
+Helm values:
+
+```yaml
+s3:
+  credentialsSecretRef: iceberg-s3-credentials
+catalogToken:
+  secretName: r2-catalog
+  secretKey: token
+config:
+  iceberg:
+    catalog:
+      type: rest
+      uri: https://catalog.cloudflarestorage.com/<account_id>/<bucket>
+      manages_locations: true
+    warehouse: <account_id>_<bucket>
+```
+
+Several replicas can write to the same table. R2 reports concurrent commits as
+`CatalogCommitConflicts`, which the processor retries like any other commit
+conflict.
+
+Do not set a bucket lifecycle rule on `__r2_data_catalog/`. R2 Data Catalog
+manages those files itself.
 
 ## Try It on kind
 

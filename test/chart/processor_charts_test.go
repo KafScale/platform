@@ -516,3 +516,43 @@ func TestProcessorGuidesPreloadImagesWithPlatformArchive(t *testing.T) {
 		t.Error("iceberg guide lists tables without a trailing newline")
 	}
 }
+
+func TestIcebergProcessorCatalogTokenFromSecret(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[0]
+	data := helmTemplateProcessor(t, c.dir,
+		"--set", "catalogToken.secretName=r2-catalog",
+		"--set", "s3.credentialsSecretRef=iceberg-s3-credentials",
+		"--set", "envFromSecret=iceberg-extra-env",
+		"--set", "config.iceberg.catalog.manages_locations=true")
+	r := decodeProcessor(t, data)
+	ctr := r.deployments[0].Spec.Template.Spec.Containers[0]
+	var token *corev1.EnvVar
+	for i := range ctr.Env {
+		if ctr.Env[i].Name == "KAFSCALE_ICEBERG_CATALOG_TOKEN" {
+			token = &ctr.Env[i]
+		}
+	}
+	if token == nil || token.Value != "" || token.ValueFrom == nil || token.ValueFrom.SecretKeyRef == nil {
+		t.Fatalf("token env = %+v", token)
+	}
+	if ref := token.ValueFrom.SecretKeyRef; ref.Name != "r2-catalog" || ref.Key != "token" {
+		t.Fatalf("secretKeyRef = %+v", ref)
+	}
+	if len(ctr.EnvFrom) != 2 || ctr.EnvFrom[0].SecretRef.Name != "iceberg-s3-credentials" || ctr.EnvFrom[1].SecretRef.Name != "iceberg-extra-env" {
+		t.Fatalf("envFrom = %+v", ctr.EnvFrom)
+	}
+	if !strings.Contains(string(data), "manages_locations: true") {
+		t.Fatal("manages_locations missing from rendered config")
+	}
+}
+
+func TestIcebergProcessorNoCatalogTokenEnvByDefault(t *testing.T) {
+	requireHelm(t)
+	r := decodeProcessor(t, helmTemplateProcessor(t, processorCharts()[0].dir))
+	for _, env := range r.deployments[0].Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "KAFSCALE_ICEBERG_CATALOG_TOKEN" {
+			t.Fatal("token env rendered without catalogToken.secretName")
+		}
+	}
+}

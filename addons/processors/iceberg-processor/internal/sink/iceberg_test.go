@@ -315,16 +315,37 @@ func tableWithSnapshot(t *testing.T, summary *table.Summary) *table.Table {
 type fakeCatalog struct {
 	meta        table.Metadata
 	commitCalls int
+	created     *catalog.CreateTableCfg
+	fs          io.IO
+	conflictErr error
+	loadCalls   int
 }
+
+func (f *fakeCatalog) fsF(context.Context) (io.IO, error) { return f.fs, nil }
 
 func (f *fakeCatalog) CatalogType() catalog.Type { return catalog.REST }
 
 func (f *fakeCatalog) CreateTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
-	return nil, errors.New("not implemented")
+	cfg := catalog.NewCreateTableCfg()
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	f.created = &cfg
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, cfg.Location, cfg.Properties)
+	if err != nil {
+		return nil, err
+	}
+	f.meta = meta
+	return table.New(identifier, meta, "", f.fsF, f), nil
 }
 
 func (f *fakeCatalog) CommitTable(ctx context.Context, identifier table.Identifier, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
 	f.commitCalls++
+	for _, req := range requirements {
+		if err := req.Validate(f.meta); err != nil && f.conflictErr != nil {
+			return nil, "", f.conflictErr
+		}
+	}
 	builder, err := table.MetadataBuilderFromBase(f.meta, "")
 	if err != nil {
 		return nil, "", err
@@ -347,7 +368,11 @@ func (f *fakeCatalog) ListTables(ctx context.Context, namespace table.Identifier
 }
 
 func (f *fakeCatalog) LoadTable(ctx context.Context, identifier table.Identifier) (*table.Table, error) {
-	return table.New(identifier, f.meta, "", func(context.Context) (io.IO, error) { return nil, nil }, f), nil
+	f.loadCalls++
+	if f.meta == nil {
+		return nil, catalog.ErrNoSuchTable
+	}
+	return table.New(identifier, f.meta, "", f.fsF, f), nil
 }
 
 func (f *fakeCatalog) DropTable(ctx context.Context, identifier table.Identifier) error {
@@ -375,7 +400,7 @@ func (f *fakeCatalog) DropNamespace(ctx context.Context, namespace table.Identif
 }
 
 func (f *fakeCatalog) CheckNamespaceExists(ctx context.Context, namespace table.Identifier) (bool, error) {
-	return false, errors.New("not implemented")
+	return true, nil
 }
 
 func (f *fakeCatalog) LoadNamespaceProperties(ctx context.Context, namespace table.Identifier) (iceberg.Properties, error) {

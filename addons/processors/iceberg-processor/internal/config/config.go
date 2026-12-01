@@ -110,12 +110,15 @@ type IcebergConfig struct {
 }
 
 type CatalogConfig struct {
-	Type     string `yaml:"type"`
-	URI      string `yaml:"uri"`
-	Token    string `yaml:"token"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	Type             string `yaml:"type"`
+	URI              string `yaml:"uri"`
+	Token            string `yaml:"token"`
+	Username         string `yaml:"username"`
+	Password         string `yaml:"password"`
+	ManagesLocations bool   `yaml:"manages_locations"`
 }
+
+const CatalogTokenEnv = "KAFSCALE_ICEBERG_CATALOG_TOKEN"
 
 func Load(path string) (Config, error) {
 	data, err := os.ReadFile(path)
@@ -128,6 +131,9 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 
+	if token := envString(CatalogTokenEnv); token != nil {
+		cfg.Iceberg.Catalog.Token = *token
+	}
 	if cfg.S3.Bucket == "" {
 		return Config{}, fmt.Errorf("s3.bucket is required")
 	}

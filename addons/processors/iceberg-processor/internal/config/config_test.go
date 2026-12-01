@@ -202,3 +202,52 @@ func TestLoadDefaultsLfsConfig(t *testing.T) {
 		t.Fatalf("expected checksum enabled by default")
 	}
 }
+
+func writeR2Config(t *testing.T, token string) string {
+	t.Helper()
+	data := []byte("s3:\n  bucket: test-bucket\niceberg:\n  catalog:\n    type: rest\n    uri: https://catalog.cloudflarestorage.com/acct/test-bucket\n    token: " + token + "\n    manages_locations: true\n  warehouse: acct_test-bucket\netcd:\n  endpoints:\n    - http://etcd:2379\nmappings:\n  - topic: orders\n    table: kafscale.orders\n")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadCatalogTokenFromEnv(t *testing.T) {
+	t.Setenv(CatalogTokenEnv, "env-token")
+	cfg, err := Load(writeR2Config(t, `""`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Iceberg.Catalog.Token != "env-token" {
+		t.Fatalf("token = %q", cfg.Iceberg.Catalog.Token)
+	}
+	if !cfg.Iceberg.Catalog.ManagesLocations {
+		t.Fatal("manages_locations not read")
+	}
+}
+
+func TestLoadCatalogTokenEnvOverridesFile(t *testing.T) {
+	t.Setenv(CatalogTokenEnv, "env-token")
+	cfg, err := Load(writeR2Config(t, "file-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Iceberg.Catalog.Token != "env-token" {
+		t.Fatalf("token = %q", cfg.Iceberg.Catalog.Token)
+	}
+}
+
+func TestLoadCatalogTokenFromFileWithoutEnv(t *testing.T) {
+	t.Setenv(CatalogTokenEnv, "")
+	cfg, err := Load(writeR2Config(t, "file-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Iceberg.Catalog.Token != "file-token" {
+		t.Fatalf("token = %q", cfg.Iceberg.Catalog.Token)
+	}
+	if cfg.Iceberg.Catalog.ManagesLocations != true {
+		t.Fatal("manages_locations not read")
+	}
+}

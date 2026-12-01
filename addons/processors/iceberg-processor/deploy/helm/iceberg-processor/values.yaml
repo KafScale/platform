@@ -35,6 +35,10 @@ rbac:
 env: []
 envFromSecret: ""
 
+catalogToken:
+  secretName: ""
+  secretKey: token
+
 resources: {}
 
 service:
@@ -58,6 +62,7 @@ config:
       token: ""
       username: ""
       password: null
+      manages_locations: false
     warehouse: s3://iceberg-warehouse/production
   offsets:
     backend: etcd

@@ -43,7 +43,10 @@ import (
 	"github.com/apache/iceberg-go/table"
 )
 
-const defaultTableSchemaID = 1
+const (
+	defaultTableSchemaID = 1
+	commitAttempts       = 5
+)
 
 // New returns an Iceberg writer wired to the config mappings.
 func New(cfg config.Config) (Writer, error) {
@@ -108,12 +111,13 @@ func New(cfg config.Config) (Writer, error) {
 	}
 
 	return &icebergWriter{
-		catalog:   cat,
-		warehouse: strings.TrimRight(cfg.Iceberg.Warehouse, "/"),
-		mappings:  mappings,
-		registry:  cfg.Schema,
-		schemas:   make(map[string]*topicSchema),
-		tables:    make(map[string]*table.Table),
+		catalog:          cat,
+		warehouse:        strings.TrimRight(cfg.Iceberg.Warehouse, "/"),
+		managesLocations: cfg.Iceberg.Catalog.ManagesLocations,
+		mappings:         mappings,
+		registry:         cfg.Schema,
+		schemas:          make(map[string]*topicSchema),
+		tables:           make(map[string]*table.Table),
 	}, nil
 }
 
@@ -126,11 +130,12 @@ type tableMapping struct {
 }
 
 type icebergWriter struct {
-	catalog   catalog.Catalog
-	warehouse string
-	mappings  map[string]tableMapping
-	registry  config.SchemaConfig
-	schemas   map[string]*topicSchema
+	catalog          catalog.Catalog
+	warehouse        string
+	managesLocations bool
+	mappings         map[string]tableMapping
+	registry         config.SchemaConfig
+	schemas          map[string]*topicSchema
 
 	mu        sync.Mutex
 	tables    map[string]*table.Table
@@ -156,7 +161,7 @@ func (w *icebergWriter) Write(ctx context.Context, records []Record) error {
 		}
 
 		var lastErr error
-		for attempt := 0; attempt < 3; attempt++ {
+		for attempt := 0; attempt < commitAttempts; attempt++ {
 			recordReader, err := recordsToArrow(schema.arrow, schema.columns, topicRecords)
 			if err != nil {
 				return err
@@ -194,6 +199,9 @@ func (w *icebergWriter) Write(ctx context.Context, records []Record) error {
 			}
 		}
 		if lastErr != nil {
+			w.mu.Lock()
+			delete(w.tables, topic)
+			w.mu.Unlock()
 			return lastErr
 		}
 	}
@@ -312,7 +320,7 @@ func (w *icebergWriter) createTable(ctx context.Context, ident table.Identifier,
 	}
 
 	location := ""
-	if w.warehouse != "" {
+	if w.warehouse != "" && !w.managesLocations {
 		location = w.warehouse + "/" + strings.Join(ident, "/")
 	}
 	props := iceberg.Properties{
@@ -338,6 +346,7 @@ func (w *icebergWriter) createTable(ctx context.Context, ident table.Identifier,
 
 func (w *icebergWriter) createTableWithRetry(ctx context.Context, mapping tableMapping, topic string) (*table.Table, error) {
 	const attempts = 3
+	var lastErr error
 	for i := 0; i < attempts; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -348,11 +357,12 @@ func (w *icebergWriter) createTableWithRetry(ctx context.Context, mapping tableM
 			log.Printf("iceberg: create table %v succeeded", mapping.identifier)
 			return tbl, nil
 		}
+		lastErr = err
 		if _, isRest := w.catalog.(*restcatalog.Catalog); isRest {
 			if isCreateConflict(err) || errors.Is(err, catalog.ErrTableAlreadyExists) {
-				log.Printf("iceberg: create table %v conflicted, retrying load", mapping.identifier)
+				log.Printf("iceberg: create table %v conflicted, retrying load: %v", mapping.identifier, err)
 			} else {
-				log.Printf("iceberg: create table %v failed, attempting load", mapping.identifier)
+				log.Printf("iceberg: create table %v failed, attempting load: %v", mapping.identifier, err)
 			}
 			loaded, loadErr := loadTableWithRetry(ctx, w.catalog, mapping.identifier, 20, 250*time.Millisecond)
 			if loadErr == nil {
@@ -365,7 +375,7 @@ func (w *icebergWriter) createTableWithRetry(ctx context.Context, mapping tableM
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("create table %v failed after retries", mapping.identifier)
+	return nil, fmt.Errorf("create table %v failed after retries: %w", mapping.identifier, lastErr)
 }
 
 func isCreateConflict(err error) bool {
@@ -379,7 +389,10 @@ func isCommitConflict(err error) bool {
 	if errors.Is(err, restcatalog.ErrCommitFailed) {
 		return true
 	}
-	return strings.Contains(err.Error(), "branch main was created concurrently")
+	msg := err.Error()
+	return strings.Contains(msg, "branch main was created concurrently") ||
+		strings.Contains(msg, "CatalogCommitConflicts") ||
+		strings.Contains(msg, "snapshot has changed")
 }
 
 func hasSnapshotDataFiles(tbl *table.Table) bool {
@@ -554,6 +567,9 @@ func (w *icebergWriter) ensureSchema(ctx context.Context, tbl *table.Table, mapp
 }
 
 func (w *icebergWriter) ensureTablePaths(ctx context.Context, tbl *table.Table, ident table.Identifier) (*table.Table, error) {
+	if w.managesLocations {
+		return nil, nil
+	}
 	props := iceberg.Properties{}
 	current := tbl.Properties()
 	location := tbl.Location()
