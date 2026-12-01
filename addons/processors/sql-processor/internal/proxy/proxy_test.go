@@ -404,7 +404,7 @@ func TestHandleConnRelaysPasswordToUpstream(t *testing.T) {
 	upstreamServer, upstreamClient := net.Pipe()
 	gotPassword := make(chan string, 1)
 	go func() {
-		defer upstreamServer.Close()
+		defer func() { _ = upstreamServer.Close() }()
 		backend := pgproto3.NewBackend(pgproto3.NewChunkReader(upstreamServer), upstreamServer)
 		if _, err := backend.ReceiveStartupMessage(); err != nil {
 			return
@@ -425,7 +425,7 @@ func TestHandleConnRelaysPasswordToUpstream(t *testing.T) {
 	srv.dialer = func(ctx context.Context, addr string) (net.Conn, error) { return upstreamClient, nil }
 
 	serverConn, clientConn := net.Pipe()
-	defer clientConn.Close()
+	defer func() { _ = clientConn.Close() }()
 	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
 	}

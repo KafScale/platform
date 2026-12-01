@@ -146,7 +146,7 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 	defer metrics.ConnectionsActive.Dec()
 
 	conn, backend, startup, err := pgwire.Startup(conn, s.tlsConfig)
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if err != nil {
 		s.logger.Printf("startup error: %v", err)
 		return
