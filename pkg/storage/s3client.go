@@ -105,6 +105,7 @@ type S3Config struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	SessionToken    string
+	CredentialsDir  string
 	KMSKeyARN       string
 	MaxConnections  int
 }

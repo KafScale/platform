@@ -21,6 +21,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -480,12 +483,24 @@ func TestAWSUploadIndexDoesNotOverwrite(t *testing.T) {
 		t.Fatalf("index write IfNoneMatch = %q, want *", got)
 	}
 	api.putErr = &fakeAPIError{code: "PreconditionFailed"}
+	api.getData = []byte("other")
 	if err := client.UploadIndex(context.Background(), "k", []byte("v")); !errors.Is(err, ErrPreconditionFailed) {
 		t.Fatalf("existing index gave %v, want ErrPreconditionFailed", err)
+	}
+	api.getData = []byte("v")
+	if err := client.UploadIndex(context.Background(), "k", []byte("v")); err != nil {
+		t.Fatalf("a retried write that finds its own bytes must succeed, got %v", err)
+	}
+	api.getErr = errors.New("get denied")
+	if err := client.UploadIndex(context.Background(), "k", []byte("v")); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("unreadable existing index gave %v, want ErrPreconditionFailed", err)
 	}
 	m := NewMemoryS3Client()
 	if err := m.UploadIndex(context.Background(), "k", []byte("a")); err != nil {
 		t.Fatal(err)
+	}
+	if err := m.UploadIndex(context.Background(), "k", []byte("a")); err != nil {
+		t.Fatalf("memory retry with the same bytes gave %v", err)
 	}
 	if err := m.UploadIndex(context.Background(), "k", []byte("b")); !errors.Is(err, ErrPreconditionFailed) {
 		t.Fatalf("memory second index write gave %v", err)
@@ -680,5 +695,33 @@ func TestAWSS3ClientListSegmentsMissingBucketDoesNotCreate(t *testing.T) {
 	}
 	if api.createCalled {
 		t.Fatal("listing must not create the bucket")
+	}
+}
+
+func TestNewS3ClientUsesCredentialsDir(t *testing.T) {
+	dir := t.TempDir()
+	for name, value := range map[string]string{"AWS_ACCESS_KEY_ID": "dir-ak", "AWS_SECRET_ACCESS_KEY": "dir-sk", "AWS_SESSION_TOKEN": "dir-token"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var auth, token string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, token = r.Header.Get("Authorization"), r.Header.Get("X-Amz-Security-Token")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	client, err := NewS3Client(context.Background(), S3Config{Bucket: "b", Region: "us-east-1", Endpoint: srv.URL, ForcePathStyle: true, AccessKeyID: "static-ak", SecretAccessKey: "static-sk", CredentialsDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EnsureBucket(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(auth, "Credential=dir-ak/") || token != "dir-token" {
+		t.Fatalf("request signed with auth=%q token=%q, want the credentials dir", auth, token)
+	}
+	if _, err := NewS3Client(context.Background(), S3Config{Bucket: "b", Region: "us-east-1", CredentialsDir: t.TempDir()}); err == nil {
+		t.Fatal("an empty credentials dir must fail at startup")
 	}
 }

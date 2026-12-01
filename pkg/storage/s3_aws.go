@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/KafScale/platform/v2/internal/s3env"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -60,7 +61,14 @@ func NewS3Client(ctx context.Context, cfg S3Config) (S3Client, error) {
 	loadOpts := []func(*config.LoadOptions) error{
 		config.WithRegion(cfg.Region),
 	}
-	if cfg.AccessKeyID != "" && cfg.SecretAccessKey != "" {
+	switch {
+	case cfg.CredentialsDir != "":
+		provider, err := s3env.FileCredentials(ctx, cfg.CredentialsDir)
+		if err != nil {
+			return nil, fmt.Errorf("load s3 credentials: %w", err)
+		}
+		loadOpts = append(loadOpts, config.WithCredentialsProvider(provider))
+	case cfg.AccessKeyID != "" && cfg.SecretAccessKey != "":
 		loadOpts = append(loadOpts, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, cfg.SessionToken)))
 	}
 	awsCfg, err := config.LoadDefaultConfig(ctx, loadOpts...)
@@ -161,7 +169,13 @@ func (c *awsS3Client) UploadSegment(ctx context.Context, key string, body []byte
 }
 
 func (c *awsS3Client) UploadIndex(ctx context.Context, key string, body []byte) error {
-	return c.put(ctx, key, body, true, "")
+	err := c.put(ctx, key, body, true, "")
+	if errors.Is(err, ErrPreconditionFailed) {
+		if existing, getErr := c.DownloadIndexObject(ctx, key); getErr == nil && bytes.Equal(existing.Body, body) {
+			return nil
+		}
+	}
+	return err
 }
 
 func (c *awsS3Client) DeleteSegment(ctx context.Context, key string) error {
