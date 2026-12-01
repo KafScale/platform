@@ -59,7 +59,7 @@ func TestLoadSettingsOverrides(t *testing.T) {
 		"KAFSCALE_S3_ACCESS_KEY":                      "ak",
 		"KAFSCALE_S3_SECRET_KEY":                      "sk",
 		"KAFSCALE_S3_SESSION_TOKEN":                   "st",
-		"KAFSCALE_S3_KMS_ARN":                         "kms",
+		"KAFSCALE_S3_KMS_ARN":                         " kms\n",
 	}))
 	if err != nil {
 		t.Fatal(err)

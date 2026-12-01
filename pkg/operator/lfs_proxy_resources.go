@@ -234,6 +234,9 @@ func (r *ClusterReconciler) lfsProxyContainer(cluster *kafscalev1.KafscaleCluste
 	if s3env.Trim(cluster.Spec.S3.Endpoint) != "" {
 		env = append(env, corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_S3_ENDPOINT", Value: cluster.Spec.S3.Endpoint})
 	}
+	if kmsKeyARN := s3env.Trim(cluster.Spec.S3.KMSKeyARN); kmsKeyARN != "" {
+		env = append(env, corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_S3_KMS_ARN", Value: kmsKeyARN})
+	}
 	if s3env.Trim(cluster.Spec.S3.CredentialsSecretRef) != "" {
 		env = append(env, lfsProxyCredentialEnv(cluster.Spec.S3.CredentialsSecretRef)...)
 	}

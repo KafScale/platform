@@ -96,7 +96,7 @@ Broker metrics are emitted directly by the broker process.
 
 Admin API label values are human-readable for common ops APIs
 (`DescribeGroups`, `ListGroups`, `OffsetForLeaderEpoch`, `DescribeConfigs`,
-`AlterConfigs`). Less common keys show as `api_<id>` (for example,
+`AlterConfigs`, `IncrementalAlterConfigs`). Less common keys show as `api_<id>` (for example,
 `api_37` for CreatePartitions).
 
 ## Operator Metrics

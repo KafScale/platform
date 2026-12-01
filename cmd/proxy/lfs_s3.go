@@ -47,6 +47,7 @@ type s3Config struct {
 	SessionToken    string
 	ForcePathStyle  bool
 	ChunkSize       int64
+	KMSKeyARN       string
 }
 
 type s3API interface {
@@ -70,8 +71,35 @@ type s3Uploader struct {
 	bucket    string
 	region    string
 	chunkSize int64
+	kmsKeyARN string
 	api       s3API
 	presign   s3PresignAPI
+}
+
+func (u *s3Uploader) putObjectInput(key string, data []byte) *s3.PutObjectInput {
+	input := &s3.PutObjectInput{
+		Bucket:        aws.String(u.bucket),
+		Key:           aws.String(key),
+		Body:          bytes.NewReader(data),
+		ContentLength: aws.Int64(int64(len(data))),
+	}
+	if u.kmsKeyARN != "" {
+		input.ServerSideEncryption = types.ServerSideEncryptionAwsKms
+		input.SSEKMSKeyId = aws.String(u.kmsKeyARN)
+	}
+	return input
+}
+
+func (u *s3Uploader) createMultipartUploadInput(key string) *s3.CreateMultipartUploadInput {
+	input := &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(u.bucket),
+		Key:    aws.String(key),
+	}
+	if u.kmsKeyARN != "" {
+		input.ServerSideEncryption = types.ServerSideEncryptionAwsKms
+		input.SSEKMSKeyId = aws.String(u.kmsKeyARN)
+	}
+	return input
 }
 
 func normalizeChunkSize(chunk int64) int64 {
@@ -125,6 +153,7 @@ func newS3Uploader(ctx context.Context, cfg s3Config) (*s3Uploader, error) {
 		bucket:    cfg.Bucket,
 		region:    cfg.Region,
 		chunkSize: cfg.ChunkSize,
+		kmsKeyARN: cfg.KMSKeyARN,
 		api:       client,
 		presign:   presigner,
 	}, nil
@@ -218,12 +247,7 @@ func (u *s3Uploader) Upload(ctx context.Context, key string, payload []byte, alg
 
 	size := int64(len(payload))
 	if size <= u.chunkSize {
-		_, err := u.api.PutObject(ctx, &s3.PutObjectInput{
-			Bucket:        aws.String(u.bucket),
-			Key:           aws.String(key),
-			Body:          bytes.NewReader(payload),
-			ContentLength: aws.Int64(size),
-		})
+		_, err := u.api.PutObject(ctx, u.putObjectInput(key, payload))
 		return shaHex, checksum, string(checksumAlg), err
 	}
 	return shaHex, checksum, string(checksumAlg), u.multipartUpload(ctx, key, payload)
@@ -275,12 +299,7 @@ func (u *s3Uploader) UploadStream(ctx context.Context, key string, reader io.Rea
 			}
 		}
 
-		_, err := u.api.PutObject(ctx, &s3.PutObjectInput{
-			Bucket:        aws.String(u.bucket),
-			Key:           aws.String(key),
-			Body:          bytes.NewReader(data),
-			ContentLength: aws.Int64(int64(firstN)),
-		})
+		_, err := u.api.PutObject(ctx, u.putObjectInput(key, data))
 		if err != nil {
 			return "", "", "", 0, fmt.Errorf("put object: %w", err)
 		}
@@ -288,10 +307,7 @@ func (u *s3Uploader) UploadStream(ctx context.Context, key string, reader io.Rea
 	}
 
 	// Use multipart upload for larger files
-	createResp, err := u.api.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(u.bucket),
-		Key:    aws.String(key),
-	})
+	createResp, err := u.api.CreateMultipartUpload(ctx, u.createMultipartUploadInput(key))
 	if err != nil {
 		return "", "", "", 0, fmt.Errorf("create multipart upload: %w", err)
 	}
@@ -419,10 +435,7 @@ func (u *s3Uploader) StartMultipartUpload(ctx context.Context, key, contentType 
 	if key == "" {
 		return "", errors.New("s3 key required")
 	}
-	input := &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(u.bucket),
-		Key:    aws.String(key),
-	}
+	input := u.createMultipartUploadInput(key)
 	if contentType != "" {
 		input.ContentType = aws.String(contentType)
 	}
@@ -496,10 +509,7 @@ func (u *s3Uploader) AbortMultipartUpload(ctx context.Context, key, uploadID str
 }
 
 func (u *s3Uploader) multipartUpload(ctx context.Context, key string, payload []byte) error {
-	createResp, err := u.api.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(u.bucket),
-		Key:    aws.String(key),
-	})
+	createResp, err := u.api.CreateMultipartUpload(ctx, u.createMultipartUploadInput(key))
 	if err != nil {
 		return fmt.Errorf("create multipart upload: %w", err)
 	}

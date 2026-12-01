@@ -62,6 +62,18 @@ restart persistence requires etcd.
 | 33 | AlterConfigs | 1 | Runtime config changes (whitelist) |
 | 37 | CreatePartitions | 0-3 | Scale partitions |
 | 42 | DeleteGroups | 0-2 | Consumer group cleanup |
+| 44 | IncrementalAlterConfigs | 0-1 | Topic config changes, see [Changing topic configs](#changing-topic-configs) |
+
+### Produce and Fetch responses
+
+Produce responses return `LogAppendTime` `-1`, as Kafka does for CreateTime
+topics, so clients keep the producer timestamps. From v5 they also return the
+log start offset of the partition: the first offset of the oldest segment the
+broker has loaded, which is the offset an earliest `ListOffsets` lookup
+returns, or `0` for a partition without segments. Fetch returns the same log
+start offset, and `-1` for a partition that returned an error. Segments that S3
+lifecycle rules expire after the broker loaded the partition still count until
+the partition is loaded again.
 
 ### Creating topics with the Apache Kafka CLI
 
@@ -100,7 +112,7 @@ Topic configs at creation:
   `message.timestamp.type=CreateTime` and `min.insync.replicas` set to an
   integer of at least 1. They match what KafScale already does, so they are
   not stored. The response lists their fixed values. `AlterConfigs` still
-  rejects them.
+  rejects them; `IncrementalAlterConfigs` accepts them the same way.
 - Rejected with `INVALID_CONFIG`: `cleanup.policy` with `compact`, including
   `compact,delete`, because KafScale has no log compaction;
   `message.timestamp.type=LogAppendTime`; `compression.type` other than
@@ -220,6 +232,77 @@ including node 0, without falling back to another broker. Unknown IDs return
 `INVALID_REQUEST`; an unavailable target returns `REQUEST_TIMED_OUT`. Topic and
 default resources are forwarded together. Advertised listeners in proxy responses
 use the proxy's advertised host and port.
+
+### Changing topic configs
+
+`IncrementalAlterConfigs` v0 and v1 change topic configs, so
+`kafka-configs.sh --alter` works with `--add-config` and `--delete-config`:
+
+```bash
+kafka-configs.sh --bootstrap-server 127.0.0.1:9093 --alter \
+  --entity-type topics --entity-name orders --add-config retention.ms=604800000
+kafka-configs.sh --bootstrap-server 127.0.0.1:9093 --alter \
+  --entity-type topics --entity-name orders --delete-config retention.ms
+```
+
+Changes are stored in etcd, so `DescribeConfigs` on every broker shows them.
+The rules follow the seven keys above and the CreateTopics rules:
+
+- `retention.ms`, `retention.bytes` and `segment.bytes`: `SET` uses the same
+  validation as `AlterConfigs`. `DELETE` removes the override, so the key
+  reports its default again. `APPEND` and `SUBTRACT` return `INVALID_CONFIG`,
+  because these keys are not lists.
+- `cleanup.policy`, `compression.type`, `message.timestamp.type` and
+  `min.insync.replicas`: `SET` accepts the values CreateTopics accepts and
+  changes nothing. Other values return `INVALID_CONFIG`, as in CreateTopics.
+  `DELETE` changes nothing. `APPEND` to `cleanup.policy` follows the `SET`
+  rules. `SUBTRACT` of `delete` from `cleanup.policy` returns `INVALID_CONFIG`,
+  because KafScale has no log compaction, and subtracting any other value
+  changes nothing. `APPEND` and `SUBTRACT` on the other three keys return
+  `INVALID_CONFIG`.
+- Any other key returns `INVALID_CONFIG`.
+
+`INVALID_CONFIG` errors for topic configs name the key, for example
+`invalid value for topic config "retention.ms"`. A config with a null value
+returns `INVALID_REQUEST` with `null value not supported for: <keys>`, as in
+Kafka, unless the operation is `DELETE`. `AlterConfigs` returns the same
+errors, and rejects a null value for any operation, because it has no
+`DELETE`. Errors without extra detail leave the error message empty.
+
+Each topic is changed as a whole: one invalid config leaves every config of
+that topic unchanged, and the other topics in the request still apply. A config
+named twice for one topic, a resource listed twice, and an empty topic name
+return `INVALID_REQUEST`. An unknown topic returns
+`UNKNOWN_TOPIC_OR_PARTITION`, and an unavailable metadata store returns
+`REQUEST_TIMED_OUT`. `validateOnly` checks every config without writing, and a
+change that leaves the stored values as they were is not written.
+
+Each change is applied to the latest stored config in an etcd transaction that
+fails when the topic metadata changed after it was read, and is then retried
+against the new config. The check covers the whole metadata snapshot, so a
+create or delete of any topic also counts as a conflict. Two alters of the same
+topic, through the same broker or different brokers, both keep their changes.
+The broker waits a short random time, up to 10 ms times the attempt number,
+before each retry. A change that conflicts 5 times in a row returns
+`REQUEST_TIMED_OUT` with the message
+`topic metadata changed concurrently 5 times; retry the request`. A topic that
+is deleted and created again during the change returns `REQUEST_TIMED_OUT`
+with `topic was deleted and created again during the change; retry the request`.
+`AlterConfigs` works the same way.
+
+Broker configs are read-only. In `IncrementalAlterConfigs` and `AlterConfigs`,
+which `kafka-configs.sh` from Kafka 3.x uses for brokers, a broker resource
+returns `INVALID_CONFIG` with a message that names the KafscaleCluster field
+behind each key, for example `spec.s3.bucket` for `kafscale.s3.bucket`. A
+broker logger resource returns `INVALID_CONFIG` and points to
+`KAFSCALE_LOG_LEVEL` in the operator environment. Other resource types return
+`INVALID_REQUEST`. The request needs the admin ACL, like `AlterConfigs`. A denied request returns `TOPIC_AUTHORIZATION_FAILED` for
+topics and `CLUSTER_AUTHORIZATION_FAILED` for other resources.
+
+The proxy forwards the request to any broker, and returns `REQUEST_TIMED_OUT`
+for every resource when no broker is ready. The proxy advertises the API
+without asking the brokers, so upgrade every broker before you use it through
+a proxy. Older brokers do not support it.
 
 ## Explicitly Unsupported
 

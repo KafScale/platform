@@ -392,6 +392,9 @@ func (r *ClusterReconciler) brokerContainer(cluster *kafscalev1.KafscaleCluster,
 		env = append(env, corev1.EnvVar{Name: "KAFSCALE_S3_ENDPOINT", Value: cluster.Spec.S3.Endpoint})
 		env = append(env, corev1.EnvVar{Name: "KAFSCALE_S3_PATH_STYLE", Value: "true"})
 	}
+	if kmsKeyARN := s3env.Trim(cluster.Spec.S3.KMSKeyARN); kmsKeyARN != "" {
+		env = append(env, corev1.EnvVar{Name: "KAFSCALE_S3_KMS_ARN", Value: kmsKeyARN})
+	}
 	if strings.TrimSpace(cluster.Spec.S3.ReadBucket) != "" {
 		env = append(env, corev1.EnvVar{Name: "KAFSCALE_S3_READ_BUCKET", Value: cluster.Spec.S3.ReadBucket})
 	}

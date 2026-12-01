@@ -509,7 +509,9 @@ With the default shared bucket:
 - Bucket lifecycle rules that are not limited to a prefix also expire snapshots. Scope expiry rules for broker data to the broker prefix (`<namespace>/`) and give `_kafscale/etcd-snapshots/` its own retention of at least 7 days.
 - The snapshot Job needs `s3:PutObject` and the etcd restore init container needs `s3:ListBucket` and `s3:GetObject` on the snapshot prefix. The operator access check needs `s3:PutObject` and `s3:DeleteObject` on `<prefix>/<namespace>/<cluster>/health/`. The brokers already need these on the bucket.
 
-When `spec.s3.kmsKeyArn` is set, the snapshot Job uploads with `--sse aws:kms` and that key, and the operator access check writes with the same key, for both the shared and a separate snapshot bucket. The credentials then need `kms:GenerateDataKey` on the key, and the restore init container needs `kms:Decrypt`.
+When `spec.s3.kmsKeyArn` is set, the snapshot Job uploads with `--sse aws:kms` and that key, and the operator access check writes with the same key, for both the shared and a separate snapshot bucket. The credentials then need `kms:GenerateDataKey` on the key, and the restore init container needs `kms:Decrypt`. The brokers write segments and indexes with the same key; see `KAFSCALE_S3_KMS_ARN` under [Broker](#broker). The LFS proxy uploads LFS objects with the same key; see `KAFSCALE_LFS_PROXY_S3_KMS_ARN` under [LFS proxy](#lfs-proxy).
+
+Only set `spec.s3.kmsKeyArn` when the S3 provider supports SSE-KMS. Cloudflare R2, and other providers without it, reject writes that ask for SSE-KMS, so broker writes, LFS uploads and snapshots fail.
 
 When `protectBucket` is on, the Job needs `s3:PutBucketPublicAccessBlock`, and `s3:PutBucketVersioning` for a separate snapshot bucket. If the provider answers `NotImplemented` to bucket versioning, the Job logs `bucket versioning unsupported by endpoint; continuing` and still uploads the snapshot. Any other versioning error, for example `AccessDenied`, fails the Job. The public access block is best effort: any error logs `public access block unsupported by endpoint; continuing`. See [S3 provider support](supported.md#etcd-snapshot-bucket-protection) for which providers support each call.
 
@@ -1021,7 +1023,7 @@ advertised address.
 - `KAFSCALE_S3_READ_REGION`: Optional read replica region.
 - `KAFSCALE_S3_READ_ENDPOINT`: Optional read replica endpoint override.
 - `KAFSCALE_S3_PATH_STYLE`: Force path-style addressing (`true/false`).
-- `KAFSCALE_S3_KMS_ARN`: KMS key ARN for SSE-KMS.
+- `KAFSCALE_S3_KMS_ARN`: KMS key ARN for SSE-KMS on segment and index writes. The operator sets it from `spec.s3.kmsKeyArn`. The credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key.
 - `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY`, `KAFSCALE_S3_SESSION_TOKEN`: S3 credentials.
 - `KAFSCALE_S3_CONCURRENCY`: Broker-wide cap on concurrent S3 operations (default `64`, `0` to disable). Lower for slower S3-compatible backends. The `kafscale-cli` tool reads the same variable with a default of `16`.
 
@@ -1123,7 +1125,7 @@ See [Schema Registry](schema-registry.md) for what the registry does.
 - `KAFSCALE_CONSOLE_KAFKA_BROKERS`: Comma-separated brokers used to consume the LFS tracker topic.
 - `KAFSCALE_LFS_TRACKER_TOPIC`: Tracker topic to read (default `__lfs_ops_state`).
 - `KAFSCALE_CONSOLE_LFS_S3_BUCKET`, `KAFSCALE_CONSOLE_LFS_S3_REGION`, `KAFSCALE_CONSOLE_LFS_S3_ENDPOINT`: S3 location for browsing LFS objects. Path-style addressing is used when an endpoint is set.
-- `KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY`, `KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY`: S3 credentials for the console.
+- `KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY`, `KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY`: S3 credentials for the console. The console also signs presigned LFS download links with them. When `spec.s3.kmsKeyArn` is set, these credentials need `kms:Decrypt` on the key.
 - `KAFSCALE_CONSOLE_LFS_S3_PRESIGN_TTL`: Presigned URL lifetime in seconds (default `300`).
 
 These topic endpoints require a console session cookie, not HTTP basic auth. A request with basic auth, or with no session, returns `401` `unauthorized`. The Helm release name `kafscale` creates the console Service `kafscale-console` on port 80. In a second terminal, forward that Service, then sign in with `POST /ui/api/auth/login`:
@@ -1174,6 +1176,7 @@ S3 storage:
 - `KAFSCALE_LFS_PROXY_S3_ENDPOINT`: Endpoint override (MinIO or other S3-compatible stores).
 - `KAFSCALE_LFS_PROXY_S3_PUBLIC_ENDPOINT`: Endpoint used in URLs handed to clients.
 - `KAFSCALE_LFS_PROXY_S3_ACCESS_KEY`, `KAFSCALE_LFS_PROXY_S3_SECRET_KEY`, `KAFSCALE_LFS_PROXY_S3_SESSION_TOKEN`: S3 credentials.
+- `KAFSCALE_LFS_PROXY_S3_KMS_ARN`: KMS key ARN for SSE-KMS on LFS uploads. Leading and trailing whitespace is ignored. The operator sets it from `spec.s3.kmsKeyArn`. The credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key. No default. Consumers that read LFS objects from S3 with the Node, Python or Java SDK resolver need `kms:Decrypt` on the key for their own credentials.
 - `KAFSCALE_LFS_PROXY_S3_FORCE_PATH_STYLE`: Path-style addressing (default `true` when an endpoint is set, otherwise `false`).
 - `KAFSCALE_LFS_PROXY_S3_ENSURE_BUCKET`: Create the bucket at startup (default `false`).
 - `KAFSCALE_LFS_PROXY_S3_HEALTH_INTERVAL_SEC`: S3 health check interval (default `30`).

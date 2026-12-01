@@ -97,7 +97,7 @@ func createTopicConfig(topic kmsg.CreateTopicsRequestTopic) (*metadatapb.TopicCo
 	overrides := false
 	for _, entry := range topic.Configs {
 		if seen[entry.Name] {
-			return nil, false, invalidTopicConfig(fmt.Sprintf("topic config %q is set more than once", entry.Name))
+			return nil, false, invalidConfig(fmt.Sprintf("topic config %q is set more than once", entry.Name))
 		}
 		seen[entry.Name] = true
 		if ignored, invalid := checkIgnoredCreateConfig(entry.Name, entry.Value); invalid != nil {
@@ -106,14 +106,14 @@ func createTopicConfig(topic kmsg.CreateTopicsRequestTopic) (*metadatapb.TopicCo
 			continue
 		}
 		if !applyTopicConfig(cfg, entry.Name, entry.Value) {
-			return nil, false, invalidTopicConfig(fmt.Sprintf("invalid or unsupported topic config %q", entry.Name))
+			return nil, false, invalidConfig(fmt.Sprintf("invalid or unsupported topic config %q", entry.Name))
 		}
 		overrides = true
 	}
 	return cfg, overrides, nil
 }
 
-func invalidTopicConfig(message string) *kerr.Error {
+func invalidConfig(message string) *kerr.Error {
 	return &kerr.Error{Code: kerr.InvalidConfig.Code, Message: message}
 }
 
@@ -124,7 +124,7 @@ func checkIgnoredCreateConfig(name string, input *string) (bool, *kerr.Error) {
 		return false, nil
 	}
 	if input == nil {
-		return true, invalidTopicConfig(fmt.Sprintf("topic config %q has no value", name))
+		return true, invalidConfig(fmt.Sprintf("topic config %q has no value", name))
 	}
 	value := *input
 	switch name {
@@ -134,25 +134,25 @@ func checkIgnoredCreateConfig(name string, input *string) (bool, *kerr.Error) {
 			policies[i] = strings.TrimSpace(policies[i])
 		}
 		if slices.Contains(policies, "compact") {
-			return true, invalidTopicConfig("cleanup.policy=compact is not supported; KafScale has no log compaction")
+			return true, invalidConfig("cleanup.policy=compact is not supported; KafScale has no log compaction")
 		}
 		for _, policy := range policies {
 			if policy != "delete" {
-				return true, invalidTopicConfig(fmt.Sprintf("cleanup.policy %q is not supported; only delete is accepted", value))
+				return true, invalidConfig(fmt.Sprintf("cleanup.policy %q is not supported; only delete is accepted", value))
 			}
 		}
 	case configTimestampType:
 		if strings.TrimSpace(value) != "CreateTime" {
-			return true, invalidTopicConfig(fmt.Sprintf("message.timestamp.type %q is not supported; KafScale stores CreateTime", value))
+			return true, invalidConfig(fmt.Sprintf("message.timestamp.type %q is not supported; KafScale stores CreateTime", value))
 		}
 	case configCompressionType:
 		if strings.TrimSpace(value) != "producer" {
-			return true, invalidTopicConfig(fmt.Sprintf("compression.type %q is not supported; KafScale stores batches as the producer compressed them, so only producer is accepted", value))
+			return true, invalidConfig(fmt.Sprintf("compression.type %q is not supported; KafScale stores batches as the producer compressed them, so only producer is accepted", value))
 		}
 	case configMinInsyncReplicas:
 		parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 32)
 		if err != nil || parsed < 1 {
-			return true, invalidTopicConfig(fmt.Sprintf("min.insync.replicas %q must be an integer of at least 1", value))
+			return true, invalidConfig(fmt.Sprintf("min.insync.replicas %q must be an integer of at least 1", value))
 		}
 	}
 	return true, nil

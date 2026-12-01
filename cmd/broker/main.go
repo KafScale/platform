@@ -52,7 +52,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -532,6 +531,13 @@ func (h *handler) Handle(ctx context.Context, header *protocol.RequestHeader, re
 			}
 			return h.handleAlterConfigs(ctx, header, alterReq)
 		})
+	case *kmsg.IncrementalAlterConfigsRequest:
+		return h.withAdminMetrics(header.APIKey, func() ([]byte, error) {
+			if !h.allowAdmin(principal) {
+				return h.unauthorizedIncrementalAlterConfigs(principal, header, req)
+			}
+			return h.handleIncrementalAlterConfigs(ctx, header, req)
+		})
 	case *kmsg.CreatePartitionsRequest:
 		return h.withAdminMetrics(header.APIKey, func() ([]byte, error) {
 			createReq := req
@@ -915,12 +921,8 @@ func (h *handler) unauthorizedAlterConfigs(principal string, header *protocol.Re
 	h.recordAuthzDeniedWithPrincipal(principal, acl.ActionAdmin, acl.ResourceCluster, "cluster")
 	resources := make([]kmsg.AlterConfigsResponseResource, 0, len(req.Resources))
 	for _, resource := range req.Resources {
-		errorCode := int16(protocol.CLUSTER_AUTHORIZATION_FAILED)
-		if resource.ResourceType == kmsg.ConfigResourceTypeTopic {
-			errorCode = protocol.TOPIC_AUTHORIZATION_FAILED
-		}
 		r := kmsg.NewAlterConfigsResponseResource()
-		r.ErrorCode = errorCode
+		r.ErrorCode = alterConfigsDeniedCode(resource.ResourceType)
 		r.ResourceType = resource.ResourceType
 		r.ResourceName = resource.ResourceName
 		resources = append(resources, r)
@@ -1146,7 +1148,6 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 		h.recordProduceLatency(time.Since(start))
 	}()
 	topicResponses := make([]kmsg.ProduceResponseTopic, 0, len(req.Topics))
-	now := time.Now().UnixMilli()
 	var producedMessages int64
 	principal := principalFromContext(ctx, header)
 
@@ -1296,8 +1297,7 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 			p.Partition = part.Partition
 			p.ErrorCode = 0
 			p.BaseOffset = result.BaseOffset
-			p.LogAppendTime = now
-			p.LogStartOffset = 0
+			p.LogStartOffset = plog.EarliestOffset()
 			partitionResponses = append(partitionResponses, p)
 			if !duplicate {
 				for _, batch := range batches {
@@ -1662,43 +1662,11 @@ func (h *handler) handleAlterConfigs(ctx context.Context, header *protocol.Reque
 		return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
 	}
 	for _, resource := range req.Resources {
-		if resource.ResourceType != kmsg.ConfigResourceTypeTopic || resource.ResourceName == "" {
-			r := kmsg.NewAlterConfigsResponseResource()
-			r.ErrorCode = protocol.INVALID_REQUEST
-			r.ResourceType = resource.ResourceType
-			r.ResourceName = resource.ResourceName
-			resources = append(resources, r)
-			continue
-		}
-		cfg, err := h.store.FetchTopicConfig(ctx, resource.ResourceName)
-		if err != nil {
-			r := kmsg.NewAlterConfigsResponseResource()
-			r.ErrorCode = protocol.UNKNOWN_TOPIC_OR_PARTITION
-			r.ResourceType = resource.ResourceType
-			r.ResourceName = resource.ResourceName
-			resources = append(resources, r)
-			continue
-		}
-		updated := proto.Clone(cfg).(*metadatapb.TopicConfig)
-		if updated.Config == nil {
-			updated.Config = make(map[string]string)
-		}
-		errorCode := int16(protocol.NONE)
-		for _, entry := range resource.Configs {
-			if !applyTopicConfig(updated, entry.Name, entry.Value) {
-				errorCode = protocol.INVALID_CONFIG
-				break
-			}
-		}
-		if errorCode == protocol.NONE && !req.ValidateOnly {
-			if err := h.store.UpdateTopicConfig(ctx, updated); err != nil {
-				errorCode = protocol.UNKNOWN_SERVER_ERROR
-			}
-		}
 		r := kmsg.NewAlterConfigsResponseResource()
-		r.ErrorCode = errorCode
-		r.ResourceType = resource.ResourceType
-		r.ResourceName = resource.ResourceName
+		r.ResourceType, r.ResourceName = resource.ResourceType, resource.ResourceName
+		if failed := h.alterConfigsResource(ctx, resource, req.ValidateOnly); failed != nil {
+			r.ErrorCode, r.ErrorMessage = failed.Code, configErrorMessage(failed)
+		}
 		resources = append(resources, r)
 	}
 	resp := kmsg.NewPtrAlterConfigsResponse()
@@ -1771,6 +1739,34 @@ func (h *handler) handleCreatePartitions(ctx context.Context, header *protocol.R
 	resp := kmsg.NewPtrCreatePartitionsResponse()
 	resp.Topics = results
 	return protocol.EncodeResponse(header.CorrelationID, header.APIVersion, resp), nil
+}
+
+func (h *handler) alterConfigsResource(ctx context.Context, resource kmsg.AlterConfigsRequestResource, validateOnly bool) *kerr.Error {
+	names := make([]string, 0, len(resource.Configs))
+	var nulls []string
+	for _, entry := range resource.Configs {
+		names = append(names, entry.Name)
+		if entry.Value == nil {
+			nulls = append(nulls, entry.Name)
+		}
+	}
+	if len(nulls) > 0 {
+		return nullConfigValues(nulls)
+	}
+	if invalid := readOnlyConfigResource(resource.ResourceType, names); invalid != nil {
+		return invalid
+	}
+	if resource.ResourceType != kmsg.ConfigResourceTypeTopic || resource.ResourceName == "" {
+		return kerr.InvalidRequest
+	}
+	return h.changeTopicConfig(ctx, resource.ResourceName, validateOnly, func(cfg *metadatapb.TopicConfig) *kerr.Error {
+		for _, entry := range resource.Configs {
+			if !applyTopicConfig(cfg, entry.Name, entry.Value) {
+				return topicConfigValueError(entry.Name)
+			}
+		}
+		return nil
+	})
 }
 
 func (h *handler) validateCreatePartitions(ctx context.Context, topic string, count int32) error {
@@ -2226,7 +2222,9 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			if req.IsolationLevel == 1 {
 				p.AbortedTransactions = make([]kmsg.FetchResponseTopicPartitionAbortedTransaction, 0)
 			}
-			p.LogStartOffset = 0
+			if errorCode == protocol.NONE {
+				p.LogStartOffset = plog.EarliestOffset()
+			}
 			p.PreferredReadReplica = -1
 			if recordSet == nil {
 				recordSet = []byte{}
@@ -2708,7 +2706,7 @@ func buildS3ConfigsFromEnv() (storage.S3Config, storage.S3Config, bool, bool, bo
 	writeRegion := os.Getenv("KAFSCALE_S3_REGION")
 	writeEndpoint := os.Getenv("KAFSCALE_S3_ENDPOINT")
 	forcePathStyle := parseEnvBool("KAFSCALE_S3_PATH_STYLE", writeEndpoint != "")
-	kmsARN := os.Getenv("KAFSCALE_S3_KMS_ARN")
+	kmsARN := s3env.Trim(os.Getenv("KAFSCALE_S3_KMS_ARN"))
 	accessKey := s3env.Trim(os.Getenv("KAFSCALE_S3_ACCESS_KEY"))
 	secretKey := s3env.Trim(os.Getenv("KAFSCALE_S3_SECRET_KEY"))
 	sessionToken := s3env.Trim(os.Getenv("KAFSCALE_S3_SESSION_TOKEN"))
@@ -3169,6 +3167,7 @@ func generateApiVersions() []kmsg.ApiVersionsResponseApiKey {
 		{key: protocol.APIKeyOffsetForLeaderEpoch, minVersion: 3, maxVersion: 3},
 		{key: protocol.APIKeyDescribeConfigs, minVersion: 4, maxVersion: 4},
 		{key: protocol.APIKeyAlterConfigs, minVersion: 1, maxVersion: 1},
+		{key: protocol.APIKeyIncrementalAlterConfigs, minVersion: 0, maxVersion: 1},
 		{key: protocol.APIKeyDescribeAcls, minVersion: 0, maxVersion: 3},
 		{key: protocol.APIKeyCreatePartitions, minVersion: 0, maxVersion: 3},
 		{key: protocol.APIKeyCreateTopics, minVersion: 0, maxVersion: protocol.CreateTopicsMaxVersion},

@@ -39,6 +39,7 @@ out of scope.
 | Recovery | 23 | OffsetForLeaderEpoch | v3 | Safe recovery after broker failover/truncation. |
 | Config read | 32 | DescribeConfigs | v4 | Read-only visibility into topic/broker configuration. |
 | Config write | 33 | AlterConfigs | v1 | Topic whitelist only; broker mutation rejected. |
+| Config write | 44 | IncrementalAlterConfigs | v0-v1 | Topic configs; broker mutation rejected. See [protocol.md](protocol.md#changing-topic-configs). |
 | Scaling | 37 | CreatePartitions | v3 | Additive only; no partition reduction. |
 
 ## Selection Rationale
@@ -52,7 +53,7 @@ Pruning the S3 data of deleted topics is not a Kafka API. Use `kafscale-cli prun
 ## Versioning Notes
 
 For v1 we implement the Kafka 3.7 CLI versions in active use; flexible versions are
-supported where client tooling requires them. IncrementalAlterConfigs remains deferred.
+supported where client tooling requires them.
 
 Implemented versions:
 
@@ -61,6 +62,7 @@ Implemented versions:
 - OffsetForLeaderEpoch v3
 - DescribeConfigs v4
 - AlterConfigs v1
+- IncrementalAlterConfigs v0-v1
 - DeleteGroups v2
 - CreatePartitions v3
 
@@ -82,10 +84,11 @@ error code supported by the request version).
 |------------|---------|-------|
 | `retention.ms` | `TopicConfig.retention_ms` | `-1` for unlimited, otherwise `>= 0`. |
 | `retention.bytes` | `TopicConfig.retention_bytes` | `-1` for unlimited, otherwise `>= 0`. |
-| `segment.bytes` | `TopicConfig.segment_bytes` | Must be `> 0`. |
+| `segment.bytes` | `TopicConfig.segment_bytes` | Must be between 14 and 2147483647. |
 
-AlterConfigs will accept only the topic keys above. Broker-level mutation is out of
-scope for v1.
+AlterConfigs will accept only the topic keys above. IncrementalAlterConfigs changes
+the same keys and accepts the fixed topic values that CreateTopics accepts. Broker-level
+mutation is out of scope for v1.
 
 ### Broker Config Whitelist (Read-Only)
 
@@ -120,7 +123,7 @@ Kafscale persists topic configuration and partition counts in etcd via the opera
 metadata snapshot. The Kafka admin APIs will map to the same storage rules:
 
 - CreateTopics writes a new `TopicConfig` entry and seeds partition metadata.
-- AlterConfigs updates only the whitelisted config keys.
+- AlterConfigs and IncrementalAlterConfigs update only the whitelisted config keys.
 - CreatePartitions is additive only; reducing partition count is rejected.
 - Partition creation should also pre-create empty partition metadata so brokers
   can begin serving immediately.
@@ -179,7 +182,12 @@ Request-specific notes:
   - The proxy routes each group in a multi-group delete independently and retries only `NOT_COORDINATOR` results.
   - Broker FindCoordinator responses identify the current lease owner.
 - DescribeConfigs returns only keys from the whitelist and ignores unknown keys.
-- AlterConfigs rejects any broker resource mutation with `INVALID_CONFIG`.
+- AlterConfigs and IncrementalAlterConfigs reject any broker resource mutation with `INVALID_CONFIG`.
+- AlterConfigs and IncrementalAlterConfigs apply each topic change to the latest stored config, so concurrent alters of different keys both survive.
+  - The etcd and in-memory stores do this atomically through `metadata.TopicConfigChanger`. The etcd store retries when the topic metadata changed concurrently, including creates and deletes of other topics, and waits a short random time before each retry. After 5 conflicts it returns `REQUEST_TIMED_OUT` with the message `topic metadata changed concurrently 5 times; retry the request`.
+  - A topic deleted and created again during the change returns `REQUEST_TIMED_OUT`.
+  - A null config value returns `INVALID_REQUEST`, except for an `IncrementalAlterConfigs` `DELETE`. `INVALID_CONFIG` errors for topic configs name the key.
+  - A custom store that does not implement `metadata.TopicConfigChanger` falls back to `FetchTopicConfig` and `UpdateTopicConfig`, which is not atomic, and the broker logs one warning per process with the store type and topic.
 
 ## Ops Examples
 

@@ -1749,6 +1749,51 @@ func TestBrokerContainerOffsetsRetention(t *testing.T) {
 	}
 }
 
+func TestBrokerContainerKMSKeyARN(t *testing.T) {
+	for _, tc := range []struct{ spec, want string }{
+		{"", ""},
+		{" \t\n", ""},
+		{"arn:aws:kms:us-east-1:111122223333:key/demo", "arn:aws:kms:us-east-1:111122223333:key/demo"},
+		{" arn:aws:kms:us-east-1:111122223333:alias/demo\n", "arn:aws:kms:us-east-1:111122223333:alias/demo"},
+	} {
+		cluster := &kafscalev1.KafscaleCluster{}
+		cluster.Spec.S3.KMSKeyARN = tc.spec
+		container := (&ClusterReconciler{}).brokerContainer(cluster, []string{"http://etcd:2379"})
+		var values []string
+		for _, env := range container.Env {
+			if env.Name == "KAFSCALE_S3_KMS_ARN" {
+				values = append(values, env.Value)
+			}
+		}
+		if tc.want == "" && len(values) != 0 || tc.want != "" && (len(values) != 1 || values[0] != tc.want) {
+			t.Fatalf("kmsKeyArn %q rendered KAFSCALE_S3_KMS_ARN %q, want %q", tc.spec, values, tc.want)
+		}
+	}
+}
+
+func TestLfsProxyContainerKMSKeyARN(t *testing.T) {
+	for _, tc := range []struct{ spec, want string }{
+		{"", ""},
+		{" \t\n", ""},
+		{"arn:aws:kms:us-east-1:111122223333:key/demo", "arn:aws:kms:us-east-1:111122223333:key/demo"},
+		{" arn:aws:kms:us-east-1:111122223333:alias/demo\n", "arn:aws:kms:us-east-1:111122223333:alias/demo"},
+	} {
+		cluster := &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"}}
+		cluster.Spec.S3.KMSKeyARN = tc.spec
+		cluster.Spec.LfsProxy.Enabled = true
+		container := (&ClusterReconciler{}).lfsProxyContainer(cluster, []string{"http://etcd:2379"})
+		var values []string
+		for _, env := range container.Env {
+			if env.Name == "KAFSCALE_LFS_PROXY_S3_KMS_ARN" {
+				values = append(values, env.Value)
+			}
+		}
+		if tc.want == "" && len(values) != 0 || tc.want != "" && (len(values) != 1 || values[0] != tc.want) {
+			t.Fatalf("kmsKeyArn %q rendered KAFSCALE_LFS_PROXY_S3_KMS_ARN %q, want %q", tc.spec, values, tc.want)
+		}
+	}
+}
+
 func TestLegacySnapshotLocation(t *testing.T) {
 	cluster := &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: "Prod.Cluster_1", Namespace: "team-a"}}
 	for _, tc := range []struct {

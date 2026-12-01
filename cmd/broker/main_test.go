@@ -1469,7 +1469,7 @@ func TestBuildS3ConfigsFromEnv(t *testing.T) {
 	t.Setenv("KAFSCALE_S3_REGION", "us-west-2")
 	t.Setenv("KAFSCALE_S3_ENDPOINT", "http://s3.local")
 	t.Setenv("KAFSCALE_S3_PATH_STYLE", "false")
-	t.Setenv("KAFSCALE_S3_KMS_ARN", "kms-arn")
+	t.Setenv("KAFSCALE_S3_KMS_ARN", " kms-arn\n")
 	t.Setenv("KAFSCALE_S3_ACCESS_KEY", "access")
 	t.Setenv("KAFSCALE_S3_SECRET_KEY", "secret")
 	t.Setenv("KAFSCALE_S3_SESSION_TOKEN", "token")
@@ -1493,8 +1493,8 @@ func TestBuildS3ConfigsFromEnv(t *testing.T) {
 	if writeCfg.ForcePathStyle {
 		t.Fatalf("expected forcePathStyle false")
 	}
-	if writeCfg.KMSKeyARN != "kms-arn" {
-		t.Fatalf("expected kms arn set")
+	if writeCfg.KMSKeyARN != "kms-arn" || readCfg.KMSKeyARN != "kms-arn" {
+		t.Fatalf("expected trimmed kms arn on both clients, got %q and %q", writeCfg.KMSKeyARN, readCfg.KMSKeyARN)
 	}
 	if writeCfg.AccessKeyID != "access" || writeCfg.SecretAccessKey != "secret" || writeCfg.SessionToken != "token" {
 		t.Fatalf("unexpected write credentials: %+v", writeCfg)
