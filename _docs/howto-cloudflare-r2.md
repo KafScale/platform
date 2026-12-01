@@ -1,7 +1,7 @@
 ---
 layout: doc
 title: "How to run KafScale on Cloudflare R2"
-description: "Run diskless Kafka on Cloudflare R2: 10 GB of storage free each month and no egress fees. Bucket, token, Secret, Helm values, etcd snapshots, what was tested for KafScale v2.2.0, and the free tier limits."
+description: "Run diskless Kafka on Cloudflare R2: 10 GB of storage free each month and no egress fees. Bucket, token, Secret, Helm values, etcd snapshots, Iceberg tables in R2 Data Catalog, what was tested for KafScale v2.2.0, and the free tier limits."
 permalink: /howto/cloudflare-r2/
 nav_title: Cloudflare R2
 nav_order: 1
@@ -17,6 +17,7 @@ schema:
     - {"@type": HowToStep, name: "Install KafScale with Helm and point the cluster at R2"}
     - {"@type": HowToStep, name: "Keep etcd snapshots in the same bucket"}
     - {"@type": HowToStep, name: "Produce, consume and check the bucket"}
+    - {"@type": HowToStep, name: "Write topics to Iceberg tables in R2 Data Catalog"}
 ---
 
 # How to run KafScale on Cloudflare R2
@@ -199,6 +200,98 @@ aws s3 ls s3://kafscale-data/kafscale/orders/ --recursive \
 
 For other tools, see [How to work with Kafka tools and KafScale](/kafka-tools/).
 
+## 6. Write topics to Iceberg tables in R2 Data Catalog
+
+The KafScale Iceberg processor reads segments from the bucket and writes Iceberg tables into [R2 Data Catalog](https://developers.cloudflare.com/basin-catalog/) (now called Basin Catalog), the Iceberg REST catalog built into the bucket. DuckDB, Spark, Trino or any other Iceberg engine can then query the tables.
+
+1. Turn on the catalog for the bucket and note the **Warehouse** and **Catalog URI** it prints:
+
+   ```bash
+   npx wrangler basin catalog enable kafscale-data
+   ```
+
+   The warehouse is `<ACCOUNT_ID>_kafscale-data` and the URI is `https://catalog.cloudflarestorage.com/<ACCOUNT_ID>/kafscale-data`.
+
+2. Create an R2 API token with **Admin Read & Write** for the processor only, and note its **Token value**. Store it in its own Secret:
+
+   ```bash
+   umask 077
+   read -rs -p "Catalog token: " TOKEN; echo
+   printf '%s' "$TOKEN" > r2-catalog-token
+   unset TOKEN
+   kubectl -n kafscale create secret generic r2-catalog --from-file=token=r2-catalog-token
+   rm r2-catalog-token
+   ```
+
+3. Install the processor with a values file, `iceberg-r2.yaml`:
+
+   ```yaml
+   replicaCount: 2
+   s3:
+     credentialsSecretRef: kafscale-s3
+   catalogToken:
+     secretName: r2-catalog
+     secretKey: token
+   config:
+     s3:
+       bucket: kafscale-data
+       namespace: kafscale
+       endpoint: https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+       region: auto
+     iceberg:
+       catalog:
+         type: rest
+         uri: https://catalog.cloudflarestorage.com/<ACCOUNT_ID>/kafscale-data
+         manages_locations: true
+       warehouse: <ACCOUNT_ID>_kafscale-data
+     etcd:
+       endpoints:
+         - http://kafscale-etcd-client.kafscale.svc.cluster.local:2379
+     schema:
+       registry:
+         base_url: ""
+     mappings:
+       - topic: orders
+         table: kafscale.orders
+         mode: append
+         create_table_if_missing: true
+         schema:
+           columns:
+             - {name: order_id, type: long, required: true}
+             - {name: status, type: string}
+             - {name: amount, type: double}
+             - {name: region, type: string}
+   ```
+
+   ```bash
+   helm upgrade --install iceberg-processor \
+     kafscale/addons/processors/iceberg-processor/deploy/helm/iceberg-processor \
+     -n kafscale -f iceberg-r2.yaml
+   ```
+
+What the R2 settings do:
+
+- `iceberg.catalog.manages_locations: true` is required on R2. The processor then creates tables without a location and never sets `write.data.path` or `write.metadata.path`. R2 picks the location under `__r2_data_catalog/` and rejects both settings otherwise.
+- `iceberg.warehouse` is the warehouse name, not an S3 path.
+- `catalogToken.secretName` and `catalogToken.secretKey` load the token into `KAFSCALE_ICEBERG_CATALOG_TOKEN`, which wins over `iceberg.catalog.token`. Leave `iceberg.catalog.token` empty so the token stays out of the ConfigMap.
+- `s3.credentialsSecretRef` gives the processor the bucket keys from step 2 to read segments. For the table files, the catalog hands out S3 credentials with each table, so the processor needs no other keys.
+- Leave `schema.registry.base_url` empty unless you use a schema registry. Otherwise a mapping without `columns` fetches its schema from that URL.
+- Topics without a mapping are skipped with one log line.
+- Replicas share the partitions through leases. When two replicas commit to the same table at once, R2 answers with HTTP 409. The processor reloads the table and retries up to 5 times, then retries the batch from the committed offset on the next poll. Every row carries a `record_id` of `<topic>:<partition>:<offset>`.
+- The chart doesn't restart the pods when `config` changes or a Secret is rotated yet ([#477](https://github.com/KafScale/platform/issues/477)). Run `kubectl -n kafscale rollout restart deployment/iceberg-processor-iceberg-processor` afterwards.
+- Don't put a lifecycle or lock rule on `__r2_data_catalog/`. The catalog manages those files.
+
+Query the table with DuckDB and a read-only token (Admin Read only) in `R2_CATALOG_TOKEN`:
+
+```sql
+INSTALL iceberg; LOAD iceberg;
+CREATE SECRET r2 (TYPE iceberg, TOKEN getenv('R2_CATALOG_TOKEN'));
+ATTACH '<ACCOUNT_ID>_kafscale-data' AS lake (TYPE iceberg, URI 'https://catalog.cloudflarestorage.com/<ACCOUNT_ID>/kafscale-data', SECRET r2);
+SELECT status, count(*) AS orders, round(sum(amount), 2) AS total FROM lake.kafscale.orders GROUP BY ALL;
+```
+
+DuckDB needs no S3 keys. It reads the table files with the credentials the catalog hands out.
+
 ## Credentials and immutable data
 
 ### Which token each part needs
@@ -215,7 +308,7 @@ R2 has four token permissions ([R2 API tokens](https://developers.cloudflare.com
 No long-lived token can write without also being able to overwrite and delete. To make data immutable, use [bucket locks](#make-topic-data-immutable-with-bucket-locks).
 
 - **Brokers, the LFS proxy and the etcd snapshot jobs:** Object Read & Write, scoped to the KafScale bucket, as in step 1.
-- **Iceberg processor writing to R2 Data Catalog (now Basin Catalog):** Admin Read & Write. Cloudflare's [catalog guide](https://developers.cloudflare.com/basin-catalog/manage-catalogs/#authenticate-your-iceberg-engine) needs it to create tables and commit.
+- **Iceberg processor writing to R2 Data Catalog (now Basin Catalog):** its own Admin Read & Write token in its own Secret, as in [step 6](#6-write-topics-to-iceberg-tables-in-r2-data-catalog). Cloudflare's [catalog guide](https://developers.cloudflare.com/basin-catalog/manage-catalogs/#authenticate-your-iceberg-engine) needs it to create tables and commit. The catalog hands out S3 credentials for the table files based on this token, so treat it like a key to the whole bucket. Brokers and readers never get it.
 - **Readers such as DuckDB or a dashboard:** read-only catalog access plus object read on the bucket. That's Admin Read only in the dashboard, or Workers R2 Data Catalog Read with Workers R2 Storage Bucket Item Read when you create the token through the API.
 
 Anyone holding an Admin Read & Write token can remove a lock rule. Never give one to brokers or readers, and give the Iceberg processor its own token. Keep every token in a Kubernetes Secret created from a file, as in step 2, and never put one on a command line or in `helm --set`.
@@ -264,7 +357,7 @@ Don't lock these:
 
 ## What was tested
 
-The release QA run for v2.2.0 on main (commit `40c3533`), on 2026-12-01: images and Helm chart built from main, kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, operator-managed etcd, one R2 bucket.
+The release QA runs for v2.2.0 on main (commits `40c3533` and `5a1f3da`), on 2026-12-01: images and Helm charts built from main, kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, operator-managed etcd, one R2 bucket.
 
 | Check | Result |
 | --- | --- |
@@ -278,8 +371,10 @@ The release QA run for v2.2.0 on main (commit `40c3533`), on 2026-12-01: images 
 | Cluster pointed at a missing bucket | Operator reports `NoSuchBucket`, no broker starts, no bucket is created |
 | Topic delete and recreate | The new topic writes under `cli-events@1/`, no key collisions |
 | Broker errors in the logs | None |
+| Iceberg processor, 3 replicas, `manages_locations: true`, 12,000 records on 4 partitions and 1,000 on 2 partitions | 12,000 and 1,000 rows in R2 Data Catalog. No lost or duplicated record IDs, and the order amounts add up to the input. Queried with DuckDB |
+| 3 replicas committing to one table at once | R2 answered with 409 conflicts. 15 commits went through on a retry and 9 batches were retried on the next poll |
+| Table files read with the catalog's credentials | DuckDB read every row with only the catalog token, no S3 keys |
 
-The Iceberg processor can write to R2 Data Catalog, but it needs the `iceberg.catalog.manages_locations: true` setting from [#475](https://github.com/KafScale/platform/pull/475). Without it the processor sends a table location and `write.data.path`, and R2 rejects both.
 
 ## Checksums
 
