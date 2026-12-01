@@ -309,6 +309,9 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 			return nil
 		}
 		records, invalid, err := validateRecords(ctx, resolved, p.validator)
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
 			metrics.ErrorsTotal.WithLabelValues("schema").Inc()
 			return err

@@ -30,6 +30,7 @@ import (
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/config"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/decoder"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/discovery"
+	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/schema"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/sink"
 )
 
@@ -141,5 +142,67 @@ func TestStaleWorkerCannotCommitAfterNewOwnerClaims(t *testing.T) {
 	}
 	if err := store.CommitOffset(ctx, current, checkpoint.OffsetState{Topic: "orders", Offset: 0}); err != nil {
 		t.Fatalf("new owner commit: %v", err)
+	}
+}
+
+type partitionRenewStore struct {
+	testStore
+	lost int32
+}
+
+func (s *partitionRenewStore) RenewLease(ctx context.Context, lease checkpoint.Lease) error {
+	if lease.Partition == s.lost {
+		return checkpoint.ErrLeaseLost
+	}
+	return nil
+}
+
+type blockingValidator struct{ mode schema.Mode }
+
+func (v blockingValidator) Mode() schema.Mode { return v.mode }
+
+func (v blockingValidator) Validate(ctx context.Context, topic string, payload []byte) error {
+	if string(payload) != "block" {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestLeaseLossDuringValidationKeepsOtherPartitionsRunning(t *testing.T) {
+	original := leaseRenewInterval
+	leaseRenewInterval = time.Millisecond
+	t.Cleanup(func() { leaseRenewInterval = original })
+	for _, mode := range []schema.Mode{schema.ModeStrict, schema.ModeLenient} {
+		t.Run(string(mode), func(t *testing.T) {
+			store := &partitionRenewStore{lost: 0}
+			writer := &testSink{writes: make(chan struct{}, 2)}
+			p := &Processor{
+				discover: &testLister{segments: []discovery.SegmentRef{
+					{Topic: "orders", Partition: 0, SegmentKey: "segment-0"},
+					{Topic: "orders", Partition: 1, SegmentKey: "segment-1"},
+				}},
+				decode: &testDecoder{records: map[string][]decoder.Record{
+					"segment-0": {{Topic: "orders", Partition: 0, Offset: 0, Value: []byte("block")}},
+					"segment-1": {{Topic: "orders", Partition: 1, Offset: 0, Value: []byte("ok")}},
+				}},
+				store:          store,
+				sink:           writer,
+				validator:      blockingValidator{mode: mode},
+				mappingByTopic: ordersMapping,
+			}
+			if err := p.poll(context.Background(), "worker"); err != nil {
+				t.Fatalf("poll stopped on lease loss: %v", err)
+			}
+			if len(writer.all) != 1 || writer.all[0].Partition != 1 {
+				t.Fatalf("writes = %+v", writer.all)
+			}
+			if _, ok := store.offsets[offsetKey("orders", 0)]; ok {
+				t.Fatalf("offset committed for unvalidated partition: %v", store.offsets)
+			}
+			if store.offsets[offsetKey("orders", 1)] != 0 {
+				t.Fatalf("offsets = %v", store.offsets)
+			}
+		})
 	}
 }

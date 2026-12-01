@@ -222,7 +222,9 @@ Offsets are tracked per topic partition with a TTL lease:
 - Lease renewal, release and offset commits only act on the pod's own etcd
   lease. A pod whose lease expired cannot remove or overwrite the lease of the
   pod that took over, and it does not commit offsets. When a lease renewal
-  fails, the pod cancels the work on that partition. If the lease is lost
+  fails, the pod cancels the work on that partition and goes on with the
+  other partitions. Cancelled work is not counted as an error and its records
+  are neither marked invalid nor committed. If the lease is lost
   while a batch is being written, the offset commit is rejected, so the new
   holder writes that batch again (at-least-once).
 - If a write fails, the pod stops on that partition, releases the lease, and
