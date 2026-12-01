@@ -195,7 +195,12 @@ Supported column types:
 `schema.mode` controls JSON validation against the registry:
 - `off`: no validation.
 - `lenient`: drops invalid records and continues. The committed offset moves past them, so they are not read again.
-- `strict`: stops on validation errors.
+- `strict`: stops the processor on an invalid record.
+
+Registry errors (registry down, error status, missing or broken schema) are
+not treated as invalid records in either mode. The partition commits nothing,
+`kafscale_processor_errors_total{stage="schema"}` goes up, and the records are
+validated again on the next poll.
 
 Validation fetches schemas from `schema.registry.base_url/<topic>.json`.
 

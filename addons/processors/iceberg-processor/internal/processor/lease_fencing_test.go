@@ -200,7 +200,7 @@ func TestLeaseLossDuringValidationKeepsOtherPartitionsRunning(t *testing.T) {
 			if _, ok := store.offsets[offsetKey("orders", 0)]; ok {
 				t.Fatalf("offset committed for unvalidated partition: %v", store.offsets)
 			}
-			if store.offsets[offsetKey("orders", 1)] != 0 {
+			if off, ok := store.offsets[offsetKey("orders", 1)]; !ok || off != 0 {
 				t.Fatalf("offsets = %v", store.offsets)
 			}
 		})

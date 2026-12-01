@@ -519,7 +519,7 @@ func (v rejectValidator) Mode() schema.Mode { return schema.ModeLenient }
 
 func (v rejectValidator) Validate(ctx context.Context, topic string, payload []byte) error {
 	if v.bad[string(payload)] {
-		return fmt.Errorf("invalid record")
+		return fmt.Errorf("bad payload: %w", schema.ErrInvalidRecord)
 	}
 	return nil
 }

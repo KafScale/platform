@@ -18,6 +18,7 @@ package schema
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"testing"
@@ -61,4 +62,38 @@ type roundTripFunc func(req *http.Request) (*http.Response, error)
 
 func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return fn(req)
+}
+
+func TestValidateSeparatesInvalidRecordsFromRegistryErrors(t *testing.T) {
+	status := http.StatusOK
+	validator := &jsonRegistry{
+		mode:    ModeLenient,
+		baseURL: "http://schemas.example.com",
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				body := []byte(`{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}`)
+				if status != http.StatusOK {
+					body = nil
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body))}, nil
+			}),
+		},
+		cacheTTL: time.Minute,
+		compiled: map[string]cachedSchema{},
+	}
+	ctx := context.Background()
+
+	for _, status = range []int{http.StatusServiceUnavailable, http.StatusNotFound} {
+		err := validator.Validate(ctx, "orders", []byte(`{"id":1}`))
+		if err == nil || errors.Is(err, ErrInvalidRecord) {
+			t.Fatalf("status %d: err = %v", status, err)
+		}
+	}
+
+	status = http.StatusOK
+	for _, payload := range []string{`{"id":"bad"}`, `not json`} {
+		if err := validator.Validate(ctx, "orders", []byte(payload)); !errors.Is(err, ErrInvalidRecord) {
+			t.Fatalf("payload %s: err = %v", payload, err)
+		}
+	}
 }

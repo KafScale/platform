@@ -38,6 +38,8 @@ var leaseRenewInterval = 10 * time.Second
 
 const leaseReleaseTimeout = 5 * time.Second
 
+const commitTimeout = 5 * time.Second
+
 // Processor wires discovery, decoding, checkpointing, and sink writing.
 type Processor struct {
 	cfg            config.Config
@@ -267,7 +269,9 @@ func (p *Processor) logUnmapped(topic string) {
 func (p *Processor) processPartition(ctx context.Context, work partitionWork, lease checkpoint.Lease, leaseLost <-chan error) error {
 	state, err := p.store.LoadOffset(ctx, work.topic, work.partition)
 	if err != nil {
-		metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+		if ctx.Err() == nil {
+			metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+		}
 		return nil
 	}
 	committed := state.Offset
@@ -314,7 +318,11 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 		}
 		if err != nil {
 			metrics.ErrorsTotal.WithLabelValues("schema").Inc()
-			return err
+			if errors.Is(err, schema.ErrInvalidRecord) {
+				return err
+			}
+			log.Printf("schema validation topic=%s partition=%d failed, retrying next poll: %v", work.topic, work.partition, err)
+			return nil
 		}
 		if invalid > 0 {
 			metrics.RecordsTotal.WithLabelValues(seg.Topic, "invalid").Add(float64(invalid))
@@ -359,7 +367,9 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 }
 
 func (p *Processor) commit(ctx context.Context, lease checkpoint.Lease, work partitionWork, offset int64) bool {
-	err := p.store.CommitOffset(ctx, lease, checkpoint.OffsetState{
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
+	err := p.store.CommitOffset(cctx, lease, checkpoint.OffsetState{
 		Topic:     work.topic,
 		Partition: work.partition,
 		Offset:    offset,
@@ -413,7 +423,7 @@ func validateRecords(ctx context.Context, records []sink.Record, validator schem
 	invalid := 0
 	for _, record := range records {
 		if err := validator.Validate(ctx, record.Topic, record.Value); err != nil {
-			if validator.Mode() == schema.ModeStrict {
+			if !errors.Is(err, schema.ErrInvalidRecord) || validator.Mode() == schema.ModeStrict {
 				return nil, invalid, err
 			}
 			invalid++
