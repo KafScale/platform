@@ -5,7 +5,7 @@ permalink: /howto/cloudflare-r2/index.md
 ---
 # How to run KafScale on Cloudflare R2
 
-> Run diskless Kafka on Cloudflare R2: 10 GB of storage free each month and no egress fees. Bucket, token, Secret, Helm values, etcd snapshots, what was tested with KafScale v2.1.0, and the free tier limits.
+> Run diskless Kafka on Cloudflare R2: 10 GB of storage free each month and no egress fees. Bucket, token, Secret, Helm values, etcd snapshots, what was tested for KafScale v2.2.0, and the free tier limits.
 
 Canonical page: https://kafscale.io/howto/cloudflare-r2/
 # How to run KafScale on Cloudflare R2
@@ -48,7 +48,7 @@ Why it fits KafScale:
 
 - A Cloudflare account with R2 turned on. R2 asks for a payment method even for the free tier.
 - A Kubernetes cluster with Helm 3, and `kubectl` access.
-- A KafScale release newer than v2.1.0. The steps follow the current main branch. The test results below are from v2.1.0, with 2 brokers, 2 proxy replicas and operator-managed etcd on kind.
+- KafScale v2.2.0 or later.
 
 ## 1. Create an R2 bucket and an API token
 
@@ -96,7 +96,7 @@ proxy:
 ```
 
 ```bash
-git clone --branch <release tag> --depth 1 https://github.com/KafScale/platform.git kafscale
+git clone --branch v2.2.0 --depth 1 https://github.com/KafScale/platform.git kafscale
 helm upgrade --install kafscale kafscale/deploy/helm/kafscale \
   -n kafscale -f values-r2.yaml
 ```
@@ -253,19 +253,22 @@ Don't lock these:
 
 ## What was tested
 
-KafScale v2.1.0 on kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, operator-managed etcd, one R2 bucket on the free tier. Tested on 2026-11-30.
+The release QA run for v2.2.0 on main (commit `40c3533`), on 2026-12-01: images and Helm chart built from main, kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, operator-managed etcd, one R2 bucket.
 
 | Check | Result |
 | --- | --- |
-| Broker startup conditional write check (`If-None-Match: *` twice, second write must get 412) | Passed on R2 |
-| `If-Match` index replace with a wrong and a right ETag | 412, then success |
-| Keyed records with kcat (idempotent, `acks=all`) and the Kafka console producer, 2 topics, partitions on both brokers | 2,200 records, SHA-256 of the sorted key and value lines matched after the round trip |
-| Range reads (fetch from the middle of a segment) | Work |
-| Delete one broker pod, then both | Partitions restored from R2. Offsets and checksums unchanged. Producing after the restart works |
-| Consumer group commits, broker restarts, resume | Group resumed at the committed offsets. No duplicates or gaps |
-| etcd snapshot to R2 and restore after deleting the etcd pod | Topics and group offsets restored from the snapshot in R2 |
-| Topic delete and `kafscale-cli prune --force` | 144 segment and index objects removed from R2 |
-| Broker S3 errors in the logs | None |
+| Broker startup conditional write check (`If-None-Match: *` twice, second write must get 412) | Passed on R2, both brokers started |
+| 1,000 keyed records with the Kafka console producer (`acks=all`), read back with kcat, partitions on both brokers | SHA-256 of the sorted key and value lines matched after the round trip |
+| `LogStartOffset` in Produce and Fetch responses | Matches the earliest offset |
+| Topic config changes with `kafka-configs.sh`, including 100 rounds of concurrent changes from clients on both brokers | No failed or lost updates |
+| etcd snapshot to `_kafscale/etcd-snapshots/kafscale/kafscale/` with `protectBucket: true` | Uploaded. Versioning stayed off and the public access block was skipped |
+| Snapshot access probe | Written and removed, no health objects left behind |
+| Restore after deleting the etcd pod | Group offsets, topic configs and data checksums unchanged |
+| Cluster pointed at a missing bucket | Operator reports `NoSuchBucket`, no broker starts, no bucket is created |
+| Topic delete and recreate | The new topic writes under `cli-events@1/`, no key collisions |
+| Broker errors in the logs | None |
+
+The Iceberg processor can write to R2 Data Catalog, but it needs the `iceberg.catalog.manages_locations: true` setting from [#475](https://github.com/KafScale/platform/pull/475). Without it the processor sends a table location and `write.data.path`, and R2 rejects both.
 
 ## Checksums
 
@@ -280,7 +283,7 @@ AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 
 ## Latency
 
-With the default `KAFSCALE_PRODUCE_SYNC_FLUSH=true`, a produce with `acks=1` or `acks=all` returns after its data is in R2. Latency then depends on how far the brokers are from the bucket. In the test, the cluster ran outside the bucket's region:
+With the default `KAFSCALE_PRODUCE_SYNC_FLUSH=true`, a produce with `acks=1` or `acks=all` returns after its data is in R2. Latency then depends on how far the brokers are from the bucket. In a test on 2026-11-30, the cluster ran outside the bucket's region:
 
 - One record with `acks=all`: about 290 to 420 ms (6 runs).
 - `kafka-producer-perf-test` at 10 records per second, 200 byte records, 2 partitions, `acks=all`: p50 1,760 ms, p99 2,093 ms. Each partition flushes one request at a time, so separate small requests queue behind each other.
@@ -312,7 +315,7 @@ Class A includes `PutObject` and `ListObjects`, and a `PutObject` that gets `412
 ### Retention and cleanup
 
 - KafScale doesn't delete segments when `retention.ms` passes. Age-based cleanup is a bucket rule, the same as on S3. R2 has [object lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/). Scope them to topic prefixes and don't let them remove segments that consumers still need.
-- Deleting a topic keeps its data. `kafscale-cli prune` removes it, and works on R2 as tested above.
+- Deleting a topic keeps its data. `kafscale-cli prune` removes it.
 
 ### Not available on R2
 
