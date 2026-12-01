@@ -18,6 +18,7 @@ package operator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -58,12 +59,16 @@ type probeRecordingS3 struct {
 	deleteErr error
 }
 
-func (p *probeRecordingS3) UploadIndex(ctx context.Context, key string, body []byte) error {
+func (p *probeRecordingS3) UploadUnconditional(ctx context.Context, key string, body []byte) error {
 	p.uploads = append(p.uploads, key)
 	if p.uploadErr != nil {
 		return p.uploadErr
 	}
-	return p.MemoryS3Client.UploadIndex(ctx, key, body)
+	return p.MemoryS3Client.UploadUnconditional(ctx, key, body)
+}
+
+func (p *probeRecordingS3) UploadIndex(ctx context.Context, key string, body []byte) error {
+	return fmt.Errorf("index %s: %w", key, storage.ErrConditionUnsupported)
 }
 
 func (p *probeRecordingS3) UploadSegment(ctx context.Context, key string, body []byte) error {
@@ -433,5 +438,16 @@ func TestVerifySnapshotS3AccessIgnoresAKeptProbeAndCanSkipDelete(t *testing.T) {
 	}
 	if len(h.s3.uploads) != 1 || h.s3.uploads[0] == kept {
 		t.Fatalf("probe uploads = %v, want one new key", h.s3.uploads)
+	}
+}
+
+func TestVerifySnapshotS3AccessWorksWhenConditionalWritesAreRejected(t *testing.T) {
+	h := newSnapshotAccessHarness(t)
+	if err := h.verify(t); err != nil {
+		t.Fatalf("a backend that rejects If-None-Match must still pass the snapshot access check: %v", err)
+	}
+	cond := meta.FindStatusCondition(h.cluster.Status.Conditions, "EtcdSnapshotAccess")
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("unexpected condition %+v", cond)
 	}
 }

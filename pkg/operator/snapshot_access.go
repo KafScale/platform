@@ -118,6 +118,13 @@ func snapshotAccessProbeKey(cluster *kafscalev1.KafscaleCluster) string {
 	return path.Join(snapshotPrefix(cluster), "health", snapshotAccessProbeName)
 }
 
+func writeProbe(ctx context.Context, client storage.S3Client, key string) error {
+	if w, ok := client.(storage.UnconditionalWriter); ok {
+		return w.UploadUnconditional(ctx, key, []byte("ok"))
+	}
+	return client.UploadIndex(ctx, key, []byte("ok"))
+}
+
 func uniqueProbeKey(base string) string {
 	ext := path.Ext(base)
 	return strings.TrimSuffix(base, ext) + "-" + strings.ToLower(rand.Text()) + ext
@@ -191,7 +198,7 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 		}
 	}
 	objectKey := uniqueProbeKey(probeKey)
-	if err := client.UploadIndex(checkCtx, objectKey, []byte("ok")); err != nil {
+	if err := writeProbe(checkCtx, client, objectKey); err != nil {
 		return fail(err)
 	}
 	if !parseBoolEnv(s3ProbeSkipDeleteEnv) {
