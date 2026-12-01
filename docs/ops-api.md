@@ -183,6 +183,9 @@ Request-specific notes:
   - Broker FindCoordinator responses identify the current lease owner.
 - DescribeConfigs returns only keys from the whitelist and ignores unknown keys.
 - AlterConfigs and IncrementalAlterConfigs reject any broker resource mutation with `INVALID_CONFIG`.
+- AlterConfigs and IncrementalAlterConfigs apply each topic change to the latest stored config, so concurrent alters of different keys both survive.
+  - The etcd and in-memory stores do this atomically through `metadata.TopicConfigChanger`. The etcd store retries a conflicting change up to 5 times, then returns `REQUEST_TIMED_OUT` with the message `topic config changed concurrently 5 times; retry the request`.
+  - A custom store that does not implement `metadata.TopicConfigChanger` falls back to `FetchTopicConfig` and `UpdateTopicConfig`, which is not atomic, and the broker logs one warning per process with the store type and topic.
 
 ## Ops Examples
 

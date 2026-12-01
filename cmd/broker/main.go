@@ -52,7 +52,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -1684,33 +1683,18 @@ func (h *handler) handleAlterConfigs(ctx context.Context, header *protocol.Reque
 			resources = append(resources, r)
 			continue
 		}
-		cfg, err := h.store.FetchTopicConfig(ctx, resource.ResourceName)
-		if err != nil {
-			r := kmsg.NewAlterConfigsResponseResource()
-			r.ErrorCode = protocol.UNKNOWN_TOPIC_OR_PARTITION
-			r.ResourceType = resource.ResourceType
-			r.ResourceName = resource.ResourceName
-			resources = append(resources, r)
-			continue
-		}
-		updated := proto.Clone(cfg).(*metadatapb.TopicConfig)
-		if updated.Config == nil {
-			updated.Config = make(map[string]string)
-		}
-		errorCode := int16(protocol.NONE)
-		for _, entry := range resource.Configs {
-			if !applyTopicConfig(updated, entry.Name, entry.Value) {
-				errorCode = protocol.INVALID_CONFIG
-				break
+		failed := h.changeTopicConfig(ctx, resource.ResourceName, req.ValidateOnly, func(cfg *metadatapb.TopicConfig) *kerr.Error {
+			for _, entry := range resource.Configs {
+				if !applyTopicConfig(cfg, entry.Name, entry.Value) {
+					return kerr.InvalidConfig
+				}
 			}
-		}
-		if errorCode == protocol.NONE && !req.ValidateOnly {
-			if err := h.store.UpdateTopicConfig(ctx, updated); err != nil {
-				errorCode = protocol.UNKNOWN_SERVER_ERROR
-			}
-		}
+			return nil
+		})
 		r := kmsg.NewAlterConfigsResponseResource()
-		r.ErrorCode = errorCode
+		if failed != nil {
+			r.ErrorCode, r.ErrorMessage = failed.Code, kmsg.StringPtr(failed.Message)
+		}
 		r.ResourceType = resource.ResourceType
 		r.ResourceName = resource.ResourceName
 		resources = append(resources, r)

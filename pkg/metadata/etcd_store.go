@@ -30,6 +30,7 @@ import (
 
 	metadatapb "github.com/KafScale/platform/v2/pkg/gen/metadata"
 	"github.com/KafScale/platform/v2/pkg/protocol"
+	"google.golang.org/protobuf/proto"
 )
 
 // EtcdStoreConfig defines how we connect to etcd for metadata/offsets.
@@ -417,40 +418,11 @@ func (s *EtcdStore) UpdateTopicConfig(ctx context.Context, cfg *metadatapb.Topic
 		return ErrInvalidTopic
 	}
 	requested := cloneTopicConfig(cfg)
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	var observedGeneration *int64
-	var committed *metadatapb.TopicConfig
-	_, err := s.mutateSnapshot(ctx, func(candidate *InMemoryStore, revision int64) ([]clientv3.Cmp, []clientv3.Op, error) {
-		if err := candidate.UpdateTopicConfig(ctx, requested); err != nil {
-			return nil, nil, err
-		}
-		generation, err := s.topicGenerationAt(ctx, requested.Name, revision)
-		if err != nil {
-			return nil, nil, err
-		}
-		if observedGeneration != nil && *observedGeneration != generation {
-			return nil, nil, ErrTopicGenerationChanged
-		}
-		observedGeneration = &generation
-		updated, err := candidate.FetchTopicConfig(ctx, requested.Name)
-		if err != nil {
-			return nil, nil, err
-		}
-		payload, err := EncodeTopicConfig(updated)
-		if err != nil {
-			return nil, nil, err
-		}
-		committed = updated
-		return nil, []clientv3.Op{clientv3.OpPut(TopicConfigKey(requested.Name), string(payload))}, nil
+	return s.changeTopicConfig(ctx, requested.Name, 0, func(current *metadatapb.TopicConfig) error {
+		proto.Reset(current)
+		proto.Merge(current, requested)
+		return nil
 	})
-	if err == nil {
-		// The transaction is durable even if its request context just expired.
-		return s.metadata.UpdateTopicConfig(context.WithoutCancel(ctx), committed)
-	}
-	return err
 }
 
 // CreatePartitions expands a topic using the authoritative snapshot. Each batch

@@ -17,14 +17,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/KafScale/platform/v2/internal/testutil"
 	metadatapb "github.com/KafScale/platform/v2/pkg/gen/metadata"
 	"github.com/KafScale/platform/v2/pkg/metadata"
 	"github.com/KafScale/platform/v2/pkg/protocol"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"google.golang.org/protobuf/proto"
 )
 
 type countingConfigStore struct {
@@ -33,12 +37,18 @@ type countingConfigStore struct {
 	updateErr error
 }
 
-func (s *countingConfigStore) UpdateTopicConfig(ctx context.Context, cfg *metadatapb.TopicConfig) error {
-	s.updates++
+func (s *countingConfigStore) ChangeTopicConfig(ctx context.Context, topic string, change func(*metadatapb.TopicConfig) error) error {
 	if s.updateErr != nil {
 		return s.updateErr
 	}
-	return s.InMemoryStore.UpdateTopicConfig(ctx, cfg)
+	before, _ := s.FetchTopicConfig(ctx, topic)
+	if err := s.InMemoryStore.ChangeTopicConfig(ctx, topic, change); err != nil {
+		return err
+	}
+	if after, _ := s.FetchTopicConfig(ctx, topic); !proto.Equal(before, after) {
+		s.updates++
+	}
+	return nil
 }
 
 type alterOp struct {
@@ -424,5 +434,134 @@ func TestAlterConfigsReadOnlyResources(t *testing.T) {
 	}
 	if store.updates != 0 {
 		t.Fatalf("read-only resources wrote %d updates", store.updates)
+	}
+}
+
+type hookStore struct {
+	*metadata.EtcdStore
+	before  func()
+	changes int
+}
+
+func (s *hookStore) ChangeTopicConfig(ctx context.Context, topic string, change func(*metadatapb.TopicConfig) error) error {
+	return s.EtcdStore.ChangeTopicConfig(ctx, topic, func(cfg *metadatapb.TopicConfig) error {
+		s.changes++
+		s.before()
+		return change(cfg)
+	})
+}
+
+func newSharedEtcdStores(t *testing.T, count int) []*metadata.EtcdStore {
+	t.Helper()
+	ctx := context.Background()
+	endpoints := testutil.StartEmbeddedEtcd(t)
+	stores := make([]*metadata.EtcdStore, count)
+	for i := range stores {
+		store, err := metadata.NewEtcdStore(ctx, defaultMetadata(), metadata.EtcdStoreConfig{Endpoints: endpoints})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		stores[i] = store
+	}
+	payload, err := json.Marshal(defaultMetadata())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stores[0].EtcdClient().Put(ctx, "/kafscale/metadata/snapshot", string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	return stores
+}
+
+func legacyAlter(t *testing.T, h *handler, name, value string) kmsg.AlterConfigsResponseResource {
+	t.Helper()
+	req := kmsg.NewPtrAlterConfigsRequest()
+	req.Resources = []kmsg.AlterConfigsRequestResource{{ResourceType: kmsg.ConfigResourceTypeTopic, ResourceName: "orders", Configs: []kmsg.AlterConfigsRequestResourceConfig{{Name: name, Value: kmsg.StringPtr(value)}}}}
+	payload, err := h.Handle(context.Background(), &protocol.RequestHeader{APIKey: protocol.APIKeyAlterConfigs, APIVersion: 1}, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := decodeKmsgResponse(t, 1, payload, kmsg.NewPtrAlterConfigsResponse)
+	if len(resp.Resources) != 1 {
+		t.Fatalf("resources: %+v", resp.Resources)
+	}
+	return resp.Resources[0]
+}
+
+func TestConcurrentTopicConfigChangesBothSurvive(t *testing.T) {
+	incremental := func(t *testing.T, h *handler, name, value string) int16 {
+		return incrementalAlter(t, h, 1, false, nil, alterResource(kmsg.ConfigResourceTypeTopic, "orders", set(name, value)))[0].ErrorCode
+	}
+	legacy := func(t *testing.T, h *handler, name, value string) int16 {
+		return legacyAlter(t, h, name, value).ErrorCode
+	}
+	for _, tc := range []struct {
+		name         string
+		outer, inner func(*testing.T, *handler, string, string) int16
+	}{
+		{"incremental_then_legacy", incremental, legacy},
+		{"legacy_then_incremental", legacy, incremental},
+		{"incremental_then_incremental", incremental, incremental},
+		{"legacy_then_legacy", legacy, legacy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := newSharedEtcdStores(t, 2)
+			other := newTestHandler(stores[1])
+			t.Cleanup(other.coordinator.Stop)
+			var once sync.Once
+			racing := &hookStore{EtcdStore: stores[0], before: func() {
+				once.Do(func() {
+					if code := tc.inner(t, other, "retention.bytes", "2048"); code != protocol.NONE {
+						t.Errorf("inner alter: %d", code)
+					}
+				})
+			}}
+			h := newTestHandler(racing)
+			t.Cleanup(h.coordinator.Stop)
+			if code := tc.outer(t, h, "retention.ms", "60000"); code != protocol.NONE {
+				t.Fatalf("outer alter: %d", code)
+			}
+			if racing.changes != 2 {
+				t.Fatalf("outer change ran %d times, want a retry after the conflict", racing.changes)
+			}
+			for _, store := range stores {
+				cfg, err := store.FetchTopicConfig(context.Background(), "orders")
+				if err != nil || cfg.RetentionMs != 60000 || cfg.RetentionBytes != 2048 {
+					t.Fatalf("stored config %+v %v, want both changes", cfg, err)
+				}
+			}
+		})
+	}
+}
+
+func TestTopicConfigConflictRetriesRunOut(t *testing.T) {
+	stores := newSharedEtcdStores(t, 2)
+	value := int64(0)
+	racing := &hookStore{EtcdStore: stores[0], before: func() {
+		value++
+		if err := stores[1].ChangeTopicConfig(context.Background(), "orders", func(cfg *metadatapb.TopicConfig) error {
+			cfg.RetentionBytes = value
+			return nil
+		}); err != nil {
+			t.Errorf("competing write: %v", err)
+		}
+	}}
+	h := newTestHandler(racing)
+	t.Cleanup(h.coordinator.Stop)
+	result := incrementalAlter(t, h, 1, false, nil, alterResource(kmsg.ConfigResourceTypeTopic, "orders", set("retention.ms", "60000")))[0]
+	if result.ErrorCode != protocol.REQUEST_TIMED_OUT || result.ErrorMessage == nil || *result.ErrorMessage != metadata.ErrTopicConfigConflict.Error() {
+		t.Fatalf("incremental: %+v", result)
+	}
+	if racing.changes != metadata.TopicConfigChangeAttempts {
+		t.Fatalf("attempts %d, want %d", racing.changes, metadata.TopicConfigChangeAttempts)
+	}
+	legacyResult := legacyAlter(t, h, "retention.ms", "60000")
+	if legacyResult.ErrorCode != protocol.REQUEST_TIMED_OUT || legacyResult.ErrorMessage == nil || *legacyResult.ErrorMessage != metadata.ErrTopicConfigConflict.Error() {
+		t.Fatalf("legacy: %+v", legacyResult)
+	}
+	cfg, err := stores[1].FetchTopicConfig(context.Background(), "orders")
+	if err != nil || cfg.RetentionMs != -1 || cfg.RetentionBytes != value {
+		t.Fatalf("stored config %+v %v, want only the competing writes", cfg, err)
 	}
 }

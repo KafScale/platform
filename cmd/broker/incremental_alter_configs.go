@@ -27,7 +27,6 @@ import (
 	"github.com/KafScale/platform/v2/pkg/protocol"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kmsg"
-	"google.golang.org/protobuf/proto"
 )
 
 var brokerConfigSources = map[string]string{
@@ -113,27 +112,45 @@ func (h *handler) incrementalAlterResource(ctx context.Context, resource kmsg.In
 		}
 		seen[entry.Name] = true
 	}
-	cfg, err := h.store.FetchTopicConfig(ctx, resource.ResourceName)
-	if err != nil {
-		return topicConfigStoreError(err)
-	}
-	updated := proto.Clone(cfg).(*metadatapb.TopicConfig)
-	for _, entry := range resource.Configs {
-		if invalid := applyIncrementalTopicConfig(updated, entry); invalid != nil {
+	return h.changeTopicConfig(ctx, resource.ResourceName, validateOnly, func(cfg *metadatapb.TopicConfig) *kerr.Error {
+		for _, entry := range resource.Configs {
+			if invalid := applyIncrementalTopicConfig(cfg, entry); invalid != nil {
+				return invalid
+			}
+		}
+		return nil
+	})
+}
+
+func (h *handler) changeTopicConfig(ctx context.Context, topic string, validateOnly bool, apply func(*metadatapb.TopicConfig) *kerr.Error) *kerr.Error {
+	change := func(cfg *metadatapb.TopicConfig) error {
+		if invalid := apply(cfg); invalid != nil {
 			return invalid
 		}
-	}
-	if validateOnly || proto.Equal(cfg, updated) {
 		return nil
 	}
-	if err := h.store.UpdateTopicConfig(ctx, updated); err != nil {
-		return topicConfigStoreError(err)
+	var err error
+	if validateOnly {
+		var cfg *metadatapb.TopicConfig
+		if cfg, err = h.store.FetchTopicConfig(ctx, topic); err == nil {
+			err = change(cfg)
+		}
+	} else {
+		err = metadata.ChangeTopicConfig(ctx, h.store, topic, change)
 	}
-	return nil
+	if err == nil {
+		return nil
+	}
+	return topicConfigStoreError(err)
 }
 
 func topicConfigStoreError(err error) *kerr.Error {
+	var invalid *kerr.Error
 	switch {
+	case errors.As(err, &invalid):
+		return invalid
+	case errors.Is(err, metadata.ErrTopicConfigConflict):
+		return &kerr.Error{Code: kerr.RequestTimedOut.Code, Message: err.Error()}
 	case errors.Is(err, metadata.ErrUnknownTopic):
 		return kerr.UnknownTopicOrPartition
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

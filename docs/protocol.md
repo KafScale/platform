@@ -270,6 +270,14 @@ return `INVALID_REQUEST`. An unknown topic returns
 `REQUEST_TIMED_OUT`. `validateOnly` checks every config without writing, and a
 change that leaves the stored values as they were is not written.
 
+Each change is applied to the latest stored config in an etcd transaction that
+fails when the config changed after it was read, and is then retried against
+the new config. Two alters of the same topic, through the same broker or
+different brokers, both keep their changes. A change that conflicts 5 times in
+a row returns `REQUEST_TIMED_OUT` with the message
+`topic config changed concurrently 5 times; retry the request`. `AlterConfigs`
+works the same way.
+
 Broker configs are read-only. In `IncrementalAlterConfigs` and `AlterConfigs`,
 which `kafka-configs.sh` from Kafka 3.x uses for brokers, a broker resource
 returns `INVALID_CONFIG` with a message that names the KafscaleCluster field

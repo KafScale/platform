@@ -18,15 +18,22 @@ package metadata
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
+
+var errSnapshotConflict = errors.New("metadata snapshot changed concurrently")
 
 // mutateSnapshot is called with persistMu held and a bounded context. Retry only
 // compare failures: an RPC error can represent a successfully committed write.
 // The callback must rebuild its changes on each authoritative read.
 func (s *EtcdStore) mutateSnapshot(ctx context.Context, change func(*InMemoryStore, int64) ([]clientv3.Cmp, []clientv3.Op, error)) (int64, error) {
-	for {
+	return s.mutateSnapshotAttempts(ctx, 0, change)
+}
+
+func (s *EtcdStore) mutateSnapshotAttempts(ctx context.Context, attempts int, change func(*InMemoryStore, int64) ([]clientv3.Cmp, []clientv3.Op, error)) (int64, error) {
+	for attempt := 1; ; attempt++ {
 		resp, err := s.client.Get(ctx, snapshotKey())
 		s.recordEtcdResult(err)
 		if err != nil {
@@ -73,6 +80,9 @@ func (s *EtcdStore) mutateSnapshot(ctx context.Context, change func(*InMemorySto
 			return 0, err
 		}
 		if !txn.Succeeded {
+			if attempts > 0 && attempt >= attempts {
+				return 0, errSnapshotConflict
+			}
 			continue
 		}
 		// Never expose speculative metadata when the transaction fails.
