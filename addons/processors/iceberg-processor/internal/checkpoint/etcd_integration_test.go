@@ -75,7 +75,7 @@ func TestCommitAndLoadOffsetEtcd(t *testing.T) {
 
 	ctx := context.Background()
 	state := OffsetState{Topic: "orders", Partition: 0, Offset: 42, Timestamp: 1234}
-	if err := store.CommitOffset(ctx, state); err != nil {
+	if err := store.CommitOffset(ctx, Lease{}, state); err != nil {
 		t.Fatalf("CommitOffset: %v", err)
 	}
 	loaded, err := store.LoadOffset(ctx, "orders", 0)

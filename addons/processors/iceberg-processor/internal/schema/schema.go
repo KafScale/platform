@@ -40,6 +40,8 @@ const (
 	ModeStrict  Mode = "strict"
 )
 
+var ErrInvalidRecord = errors.New("invalid record")
+
 // Validator validates payloads by topic.
 type Validator interface {
 	Mode() Mode
@@ -110,13 +112,21 @@ func (r *jsonRegistry) Validate(ctx context.Context, topic string, payload []byt
 
 	var value interface{}
 	if err := json.Unmarshal(payload, &value); err != nil {
-		return fmt.Errorf("invalid json payload: %w", err)
+		return fmt.Errorf("%w: invalid json payload: %w", ErrInvalidRecord, err)
 	}
 
-	if err := schema.Validate(value); err != nil {
-		return err
+	return classifyValidation(topic, schema.Validate(value))
+}
+
+func classifyValidation(topic string, err error) error {
+	if err == nil {
+		return nil
 	}
-	return nil
+	var ve *jsonschema.ValidationError
+	if errors.As(err, &ve) {
+		return fmt.Errorf("%w: %w", ErrInvalidRecord, err)
+	}
+	return fmt.Errorf("schema %s: %w", topic, err)
 }
 
 func (r *jsonRegistry) getSchema(ctx context.Context, topic string) (*jsonschema.Schema, error) {

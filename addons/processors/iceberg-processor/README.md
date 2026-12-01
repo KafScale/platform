@@ -34,7 +34,8 @@ writes to Apache Iceberg tables. It is not a Kafka broker. It trades latency
 - Decodes segments and batches records by topic.
 - Maps topics to Iceberg tables via YAML.
 - Writes in append mode with at-least-once semantics.
-- Persists offsets via a lease-per-partition model.
+- Persists offsets via a lease-per-partition model. One replica works through
+  every mapped partition; extra replicas share the partitions.
 - Evolves Iceberg schemas from mapping-defined columns or a schema registry.
 
 ## Segment Layout
@@ -71,6 +72,12 @@ mappings:
 ```
 
 For full configuration and operational guidance, use the user guide.
+
+## Catalog Token From the Environment
+
+`KAFSCALE_ICEBERG_CATALOG_TOKEN` sets `iceberg.catalog.token` and wins over the
+config file. Use it to load the token from a Kubernetes Secret. See the user
+guide.
 
 ## LFS Environment Overrides
 

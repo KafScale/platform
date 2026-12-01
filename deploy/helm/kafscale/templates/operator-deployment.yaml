@@ -130,11 +130,11 @@ spec:
 {{- end }}
 {{- if .Values.operator.acl.configJson }}
             - name: KAFSCALE_ACL_JSON
-              value: "{{ .Values.operator.acl.configJson }}"
+              value: {{ .Values.operator.acl.configJson | toJson }}
 {{- end }}
 {{- if .Values.operator.acl.configFile }}
             - name: KAFSCALE_ACL_FILE
-              value: "{{ .Values.operator.acl.configFile }}"
+              value: {{ .Values.operator.acl.configFile | toJson }}
 {{- end }}
 {{- if .Values.operator.acl.failOpen }}
             - name: KAFSCALE_ACL_FAIL_OPEN

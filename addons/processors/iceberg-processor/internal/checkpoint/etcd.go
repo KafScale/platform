@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/config"
@@ -93,7 +94,7 @@ func (s *etcdStore) ClaimLease(ctx context.Context, topic string, partition int3
 	}
 	if !resp.Succeeded {
 		_, _ = s.client.Revoke(ctx, lease.ID)
-		return Lease{}, errors.New("lease already held")
+		return Lease{}, ErrLeaseHeld
 	}
 
 	return Lease{
@@ -126,16 +127,32 @@ func (s *etcdStore) RenewLease(ctx context.Context, lease Lease) error {
 	}
 
 	key := s.leaseKey(lease.Topic, lease.Partition)
-	_, err = s.client.Put(ctx, key, string(data), clientv3.WithLease(clientv3.LeaseID(lease.LeaseID)))
-	return err
+	resp, err := s.client.Txn(ctx).
+		If(s.heldBy(lease)).
+		Then(clientv3.OpPut(key, string(data), clientv3.WithLease(clientv3.LeaseID(lease.LeaseID)))).
+		Commit()
+	if err != nil {
+		return err
+	}
+	if !resp.Succeeded {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 func (s *etcdStore) ReleaseLease(ctx context.Context, lease Lease) error {
-	if lease.LeaseID != 0 {
-		_, _ = s.client.Revoke(ctx, clientv3.LeaseID(lease.LeaseID))
+	if lease.LeaseID == 0 {
+		return nil
 	}
-	_, err := s.client.Delete(ctx, s.leaseKey(lease.Topic, lease.Partition))
+	_, err := s.client.Revoke(ctx, clientv3.LeaseID(lease.LeaseID))
+	if errors.Is(err, rpctypes.ErrLeaseNotFound) {
+		return nil
+	}
 	return err
+}
+
+func (s *etcdStore) heldBy(lease Lease) clientv3.Cmp {
+	return clientv3.Compare(clientv3.LeaseValue(s.leaseKey(lease.Topic, lease.Partition)), "=", clientv3.LeaseID(lease.LeaseID))
 }
 
 func (s *etcdStore) LoadOffset(ctx context.Context, topic string, partition int32) (OffsetState, error) {
@@ -160,7 +177,7 @@ func (s *etcdStore) LoadOffset(ctx context.Context, topic string, partition int3
 	}, nil
 }
 
-func (s *etcdStore) CommitOffset(ctx context.Context, state OffsetState) error {
+func (s *etcdStore) CommitOffset(ctx context.Context, lease Lease, state OffsetState) error {
 	now := time.Now().UnixMilli()
 	payload := offsetState{
 		Offset:          state.Offset,
@@ -172,11 +189,20 @@ func (s *etcdStore) CommitOffset(ctx context.Context, state OffsetState) error {
 		return err
 	}
 
-	if _, err := s.client.Put(ctx, s.offsetKey(state.Topic, state.Partition), string(data)); err != nil {
+	puts := []clientv3.Op{
+		clientv3.OpPut(s.offsetKey(state.Topic, state.Partition), string(data)),
+		clientv3.OpPut(s.partitionWatermarkKey(state.Topic, state.Partition), string(data)),
+	}
+	txn := s.client.Txn(ctx)
+	if lease.LeaseID != 0 {
+		txn = txn.If(s.heldBy(lease))
+	}
+	resp, err := txn.Then(puts...).Commit()
+	if err != nil {
 		return err
 	}
-	if _, err := s.client.Put(ctx, s.partitionWatermarkKey(state.Topic, state.Partition), string(data)); err != nil {
-		return err
+	if !resp.Succeeded {
+		return ErrLeaseLost
 	}
 
 	return s.updateTopicWatermark(ctx, state.Topic)

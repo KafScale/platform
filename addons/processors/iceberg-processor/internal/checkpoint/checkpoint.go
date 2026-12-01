@@ -17,8 +17,14 @@ package checkpoint
 
 import (
 	"context"
+	"errors"
 
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/config"
+)
+
+var (
+	ErrLeaseHeld = errors.New("lease already held")
+	ErrLeaseLost = errors.New("lease lost")
 )
 
 // Lease ties a worker to a partition with TTL-based ownership.
@@ -44,7 +50,7 @@ type Store interface {
 	RenewLease(ctx context.Context, lease Lease) error
 	ReleaseLease(ctx context.Context, lease Lease) error
 	LoadOffset(ctx context.Context, topic string, partition int32) (OffsetState, error)
-	CommitOffset(ctx context.Context, state OffsetState) error
+	CommitOffset(ctx context.Context, lease Lease, state OffsetState) error
 }
 
 // New returns an offset store based on configuration.
@@ -73,6 +79,6 @@ func (n *noopStore) LoadOffset(ctx context.Context, topic string, partition int3
 	return OffsetState{Topic: topic, Partition: partition, Offset: 0}, nil
 }
 
-func (n *noopStore) CommitOffset(ctx context.Context, state OffsetState) error {
+func (n *noopStore) CommitOffset(ctx context.Context, lease Lease, state OffsetState) error {
 	return nil
 }

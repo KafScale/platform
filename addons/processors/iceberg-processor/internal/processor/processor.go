@@ -17,9 +17,11 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/checkpoint"
@@ -34,6 +36,10 @@ import (
 
 var leaseRenewInterval = 10 * time.Second
 
+const leaseReleaseTimeout = 5 * time.Second
+
+const commitTimeout = 5 * time.Second
+
 // Processor wires discovery, decoding, checkpointing, and sink writing.
 type Processor struct {
 	cfg            config.Config
@@ -44,6 +50,8 @@ type Processor struct {
 	validator      schema.Validator
 	lfsS3          lfs.S3Reader
 	mappingByTopic map[string]config.Mapping
+	unmapped       map[string]bool
+	segmentEnd     map[string]int64
 }
 
 func New(cfg config.Config) (*Processor, error) {
@@ -119,139 +127,260 @@ func (p *Processor) Run(ctx context.Context) error {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
-	var (
-		activeLease checkpoint.Lease
-		hasLease    bool
-		stopRenew   func()
-		leaseLost   = make(chan error, 1)
-	)
-	defer func() {
-		if hasLease {
-			stopRenew()
-			_ = p.store.ReleaseLease(ctx, activeLease)
-		}
-	}()
-
 	for {
 		select {
 		case <-ctx.Done():
 			_ = p.sink.Close(ctx)
 			return nil
-		case err := <-leaseLost:
-			if hasLease {
-				stopRenew()
-				_ = p.store.ReleaseLease(ctx, activeLease)
-				hasLease = false
-			}
-			if err != nil {
-				log.Printf("lease renewal failed: %v", err)
-				metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
-			}
-			continue
 		case <-ticker.C:
-			segments, err := p.discover.ListCompleted(ctx)
-			if err != nil {
-				metrics.ErrorsTotal.WithLabelValues("discover").Inc()
-				continue
-			}
-
-			if hasLease && !containsLeaseSegments(segments, activeLease) {
-				stopRenew()
-				_ = p.store.ReleaseLease(ctx, activeLease)
-				hasLease = false
-			}
-			if !hasLease {
-				for _, seg := range segments {
-					lease, err := p.store.ClaimLease(ctx, seg.CheckpointTopic(), seg.Partition, ownerID)
-					if err != nil {
-						metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
-						continue
-					}
-					activeLease = lease
-					hasLease = true
-					stopRenew = p.startLeaseRenewal(ctx, lease, leaseLost)
-					break
-				}
-			}
-
-			if !hasLease {
-				continue
-			}
-
-			for _, seg := range segments {
-				if seg.CheckpointTopic() != activeLease.Topic || seg.Partition != activeLease.Partition {
-					continue
-				}
-
-				state, err := p.store.LoadOffset(ctx, seg.CheckpointTopic(), seg.Partition)
-				if err != nil {
-					metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
-					continue
-				}
-
-				decoded, err := p.decode.Decode(ctx, seg.SegmentKey, seg.IndexKey, seg.Topic, seg.Partition)
-				if err != nil {
-					metrics.ErrorsTotal.WithLabelValues("decode").Inc()
-					continue
-				}
-
-				records := mapRecords(decoded)
-				if dropped := len(records); dropped > 0 {
-					records = filterRecords(records, state.Offset)
-					dropped -= len(records)
-					if dropped > 0 {
-						metrics.RecordsTotal.WithLabelValues(seg.Topic, "dropped").Add(float64(dropped))
-					}
-				}
-				if mapping, ok := p.mappingByTopic[seg.Topic]; ok {
-					resolved, err := p.resolveLfsRecords(ctx, records, mapping.Lfs, seg.Topic)
-					if err != nil {
-						metrics.ErrorsTotal.WithLabelValues("lfs").Inc()
-						continue
-					}
-					records = resolved
-				}
-				records, invalid, err := validateRecords(ctx, records, p.validator)
-				if err != nil {
-					metrics.ErrorsTotal.WithLabelValues("schema").Inc()
-					return err
-				}
-				if invalid > 0 {
-					metrics.RecordsTotal.WithLabelValues(seg.Topic, "invalid").Add(float64(invalid))
-				}
-				if len(records) == 0 {
-					continue
-				}
-
-				start := time.Now()
-				if err := p.sink.Write(ctx, records); err != nil {
-					first := records[0]
-					last := records[len(records)-1]
-					log.Printf("sink write failed topic=%s partition=%d offsets=%d-%d: %T %v", first.Topic, first.Partition, first.Offset, last.Offset, err, err)
-					log.Printf("sink write error details: %+v", err)
-					metrics.ErrorsTotal.WithLabelValues("sink").Inc()
-					continue
-				}
-				metrics.WriteLatency.WithLabelValues(seg.Topic).Observe(float64(time.Since(start).Milliseconds()))
-
-				last := records[len(records)-1]
-				if err := p.store.CommitOffset(ctx, checkpoint.OffsetState{
-					Topic:     seg.CheckpointTopic(),
-					Partition: last.Partition,
-					Offset:    last.Offset,
-					Timestamp: time.Now().UnixMilli(),
-				}); err != nil {
-					metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
-					continue
-				}
-				metrics.RecordsTotal.WithLabelValues(seg.Topic, "written").Add(float64(len(records)))
-				metrics.BatchesTotal.WithLabelValues(seg.Topic).Inc()
-				metrics.LastOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(last.Offset))
-				metrics.WatermarkOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(last.Offset))
-				metrics.WatermarkTimestamp.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(last.Timestamp))
+			if err := p.poll(ctx, ownerID); err != nil {
+				return err
 			}
 		}
 	}
+}
+
+type partitionWork struct {
+	topic     string
+	partition int32
+	segments  []discovery.SegmentRef
+}
+
+func (p *Processor) poll(ctx context.Context, ownerID string) error {
+	segments, err := p.discover.ListCompleted(ctx)
+	if err != nil {
+		metrics.ErrorsTotal.WithLabelValues("discover").Inc()
+		return nil
+	}
+	p.forgetSegments(segments)
+	for _, work := range p.groupByPartition(segments) {
+		if ctx.Err() != nil {
+			return nil
+		}
+		lease, err := p.store.ClaimLease(ctx, work.topic, work.partition, ownerID)
+		if errors.Is(err, checkpoint.ErrLeaseHeld) {
+			continue
+		}
+		if err != nil {
+			log.Printf("claim lease topic=%s partition=%d failed: %v", work.topic, work.partition, err)
+			metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+			continue
+		}
+		leaseLost := make(chan error, 1)
+		partCtx, cancelPart := context.WithCancel(ctx)
+		stopRenew := p.startLeaseRenewal(partCtx, lease, leaseLost, cancelPart)
+		err = p.processPartition(partCtx, work, lease, leaseLost)
+		stopRenew()
+		cancelPart()
+		p.releaseLease(ctx, lease)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Processor) releaseLease(ctx context.Context, lease checkpoint.Lease) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
+	defer cancel()
+	if err := p.store.ReleaseLease(releaseCtx, lease); err != nil {
+		log.Printf("release lease topic=%s partition=%d failed: %v", lease.Topic, lease.Partition, err)
+	}
+}
+
+func (p *Processor) forgetSegments(segments []discovery.SegmentRef) {
+	listed := make(map[string]bool, len(segments))
+	for _, seg := range segments {
+		listed[seg.SegmentKey] = true
+	}
+	for key := range p.segmentEnd {
+		if !listed[key] {
+			delete(p.segmentEnd, key)
+		}
+	}
+}
+
+func (p *Processor) rememberSegmentEnd(seg discovery.SegmentRef, records []decoder.Record) {
+	if p.segmentEnd == nil {
+		p.segmentEnd = map[string]int64{}
+	}
+	end := seg.BaseOffset - 1
+	for _, record := range records {
+		if record.Offset > end {
+			end = record.Offset
+		}
+	}
+	p.segmentEnd[seg.SegmentKey] = end
+}
+
+func leaseIsLost(leaseLost <-chan error) bool {
+	select {
+	case err := <-leaseLost:
+		if err != nil {
+			log.Printf("lease renewal failed: %v", err)
+		}
+		metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Processor) groupByPartition(segments []discovery.SegmentRef) []partitionWork {
+	byKey := map[string]*partitionWork{}
+	keys := []string{}
+	for _, seg := range segments {
+		if _, ok := p.mappingByTopic[seg.Topic]; !ok {
+			p.logUnmapped(seg.Topic)
+			continue
+		}
+		key := fmt.Sprintf("%s/%d", seg.CheckpointTopic(), seg.Partition)
+		work := byKey[key]
+		if work == nil {
+			work = &partitionWork{topic: seg.CheckpointTopic(), partition: seg.Partition}
+			byKey[key] = work
+			keys = append(keys, key)
+		}
+		work.segments = append(work.segments, seg)
+	}
+	sort.Strings(keys)
+	out := make([]partitionWork, 0, len(keys))
+	for _, key := range keys {
+		work := byKey[key]
+		sort.SliceStable(work.segments, func(i, j int) bool {
+			return work.segments[i].BaseOffset < work.segments[j].BaseOffset
+		})
+		out = append(out, *work)
+	}
+	return out
+}
+
+func (p *Processor) logUnmapped(topic string) {
+	if p.unmapped == nil {
+		p.unmapped = map[string]bool{}
+	}
+	if p.unmapped[topic] {
+		return
+	}
+	p.unmapped[topic] = true
+	log.Printf("skipping topic %q: no table mapping", topic)
+}
+
+func (p *Processor) processPartition(ctx context.Context, work partitionWork, lease checkpoint.Lease, leaseLost <-chan error) error {
+	state, err := p.store.LoadOffset(ctx, work.topic, work.partition)
+	if err != nil {
+		if ctx.Err() == nil {
+			metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+		}
+		return nil
+	}
+	committed := state.Offset
+	for i, seg := range work.segments {
+		if leaseIsLost(leaseLost) || ctx.Err() != nil {
+			return nil
+		}
+		if i+1 < len(work.segments) && work.segments[i+1].BaseOffset <= committed+1 {
+			continue
+		}
+		if end, ok := p.segmentEnd[seg.SegmentKey]; ok && end <= committed {
+			continue
+		}
+
+		decoded, err := p.decode.Decode(ctx, seg.SegmentKey, seg.IndexKey, seg.Topic, seg.Partition)
+		if err != nil {
+			if ctx.Err() == nil {
+				metrics.ErrorsTotal.WithLabelValues("decode").Inc()
+			}
+			return nil
+		}
+
+		p.rememberSegmentEnd(seg, decoded)
+		records := filterRecords(mapRecords(decoded), committed)
+		if len(records) == 0 {
+			continue
+		}
+		highest := records[len(records)-1].Offset
+		for _, record := range records {
+			if record.Offset > highest {
+				highest = record.Offset
+			}
+		}
+		resolved, err := p.resolveLfsRecords(ctx, records, p.mappingByTopic[seg.Topic].Lfs, seg.Topic)
+		if err != nil {
+			if ctx.Err() == nil {
+				metrics.ErrorsTotal.WithLabelValues("lfs").Inc()
+			}
+			return nil
+		}
+		records, invalid, err := validateRecords(ctx, resolved, p.validator)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			metrics.ErrorsTotal.WithLabelValues("schema").Inc()
+			if errors.Is(err, schema.ErrInvalidRecord) {
+				return err
+			}
+			log.Printf("schema validation topic=%s partition=%d failed, retrying next poll: %v", work.topic, work.partition, err)
+			return nil
+		}
+		if invalid > 0 {
+			metrics.RecordsTotal.WithLabelValues(seg.Topic, "invalid").Add(float64(invalid))
+		}
+		if len(records) == 0 {
+			if !p.commit(ctx, lease, work, highest) {
+				return nil
+			}
+			committed = highest
+			continue
+		}
+
+		start := time.Now()
+		if err := p.sink.Write(ctx, records); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			first := records[0]
+			last := records[len(records)-1]
+			log.Printf("sink write failed topic=%s partition=%d offsets=%d-%d: %T %v", first.Topic, first.Partition, first.Offset, last.Offset, err, err)
+			log.Printf("sink write error details: %+v", err)
+			metrics.ErrorsTotal.WithLabelValues("sink").Inc()
+			return nil
+		}
+		metrics.WriteLatency.WithLabelValues(seg.Topic).Observe(float64(time.Since(start).Milliseconds()))
+		if leaseIsLost(leaseLost) {
+			return nil
+		}
+
+		if !p.commit(ctx, lease, work, highest) {
+			return nil
+		}
+		committed = highest
+		last := records[len(records)-1]
+		metrics.RecordsTotal.WithLabelValues(seg.Topic, "written").Add(float64(len(records)))
+		metrics.BatchesTotal.WithLabelValues(seg.Topic).Inc()
+		metrics.LastOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(highest))
+		metrics.WatermarkOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(highest))
+		metrics.WatermarkTimestamp.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(last.Timestamp))
+	}
+	return nil
+}
+
+func (p *Processor) commit(ctx context.Context, lease checkpoint.Lease, work partitionWork, offset int64) bool {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
+	err := p.store.CommitOffset(cctx, lease, checkpoint.OffsetState{
+		Topic:     work.topic,
+		Partition: work.partition,
+		Offset:    offset,
+		Timestamp: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		log.Printf("commit offset topic=%s partition=%d offset=%d failed: %v", work.topic, work.partition, offset, err)
+		metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+		return false
+	}
+	return true
 }
 
 func filterRecords(records []sink.Record, offset int64) []sink.Record {
@@ -294,7 +423,7 @@ func validateRecords(ctx context.Context, records []sink.Record, validator schem
 	invalid := 0
 	for _, record := range records {
 		if err := validator.Validate(ctx, record.Topic, record.Value); err != nil {
-			if validator.Mode() == schema.ModeStrict {
+			if !errors.Is(err, schema.ErrInvalidRecord) || validator.Mode() == schema.ModeStrict {
 				return nil, invalid, err
 			}
 			invalid++
@@ -305,7 +434,7 @@ func validateRecords(ctx context.Context, records []sink.Record, validator schem
 	return valid, invalid, nil
 }
 
-func (p *Processor) startLeaseRenewal(ctx context.Context, lease checkpoint.Lease, leaseLost chan<- error) func() {
+func (p *Processor) startLeaseRenewal(ctx context.Context, lease checkpoint.Lease, leaseLost chan<- error, onLost func()) func() {
 	renewCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 
@@ -323,6 +452,7 @@ func (p *Processor) startLeaseRenewal(ctx context.Context, lease checkpoint.Leas
 					case leaseLost <- err:
 					default:
 					}
+					onLost()
 					return
 				}
 			}
@@ -333,13 +463,4 @@ func (p *Processor) startLeaseRenewal(ctx context.Context, lease checkpoint.Leas
 		cancel()
 		<-done
 	}
-}
-
-func containsLeaseSegments(segments []discovery.SegmentRef, lease checkpoint.Lease) bool {
-	for _, segment := range segments {
-		if segment.CheckpointTopic() == lease.Topic && segment.Partition == lease.Partition {
-			return true
-		}
-	}
-	return false
 }

@@ -27,7 +27,10 @@ import (
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/config"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/decoder"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/discovery"
+	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/metrics"
+	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/schema"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/sink"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestFilterRecords(t *testing.T) {
@@ -57,9 +60,14 @@ type testStore struct {
 	claimed      []checkpoint.Lease
 	renewCalls   int32
 	releaseCalls int32
+	released     []checkpoint.Lease
+	claimErr     map[string]error
 }
 
 func (s *testStore) ClaimLease(ctx context.Context, topic string, partition int32, ownerID string) (checkpoint.Lease, error) {
+	if err := s.claimErr[offsetKey(topic, partition)]; err != nil {
+		return checkpoint.Lease{}, err
+	}
 	lease := checkpoint.Lease{Topic: topic, Partition: partition, OwnerID: ownerID}
 	s.mu.Lock()
 	s.claimed = append(s.claimed, lease)
@@ -74,6 +82,9 @@ func (s *testStore) RenewLease(ctx context.Context, lease checkpoint.Lease) erro
 
 func (s *testStore) ReleaseLease(ctx context.Context, lease checkpoint.Lease) error {
 	atomic.AddInt32(&s.releaseCalls, 1)
+	s.mu.Lock()
+	s.released = append(s.released, lease)
+	s.mu.Unlock()
 	return nil
 }
 
@@ -91,7 +102,7 @@ func (s *testStore) LoadOffset(ctx context.Context, topic string, partition int3
 	return checkpoint.OffsetState{Topic: topic, Partition: partition, Offset: offset}, nil
 }
 
-func (s *testStore) CommitOffset(ctx context.Context, state checkpoint.OffsetState) error {
+func (s *testStore) CommitOffset(ctx context.Context, lease checkpoint.Lease, state checkpoint.OffsetState) error {
 	key := offsetKey(state.Topic, state.Partition)
 	s.mu.Lock()
 	if s.offsets == nil {
@@ -111,11 +122,25 @@ func (l *testLister) ListCompleted(ctx context.Context) ([]discovery.SegmentRef,
 }
 
 type testDecoder struct {
+	mu      sync.Mutex
 	records map[string][]decoder.Record
+	calls   map[string]int
 }
 
 func (d *testDecoder) Decode(ctx context.Context, segmentKey string, indexKey string, topic string, partition int32) ([]decoder.Record, error) {
-	return d.records[segmentKey], nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.calls == nil {
+		d.calls = map[string]int{}
+	}
+	d.calls[segmentKey]++
+	return append([]decoder.Record(nil), d.records[segmentKey]...), nil
+}
+
+func (d *testDecoder) decoded(key string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls[key] > 0
 }
 
 type testSink struct {
@@ -150,7 +175,7 @@ func TestStartLeaseRenewal(t *testing.T) {
 	p := &Processor{store: store}
 
 	leaseLost := make(chan error, 1)
-	stop := p.startLeaseRenewal(context.Background(), checkpoint.Lease{Topic: "orders", Partition: 0}, leaseLost)
+	stop := p.startLeaseRenewal(context.Background(), checkpoint.Lease{Topic: "orders", Partition: 0}, leaseLost, func() {})
 	time.Sleep(35 * time.Millisecond)
 	stop()
 
@@ -159,86 +184,136 @@ func TestStartLeaseRenewal(t *testing.T) {
 	}
 }
 
-func TestProcessorPinsLeaseToSinglePartition(t *testing.T) {
+var ordersMapping = map[string]config.Mapping{"orders": {Topic: "orders", Table: "prod.orders", Lfs: config.LfsConfig{Mode: "off"}}}
+
+func TestProcessorOneReplicaProcessesEveryPartition(t *testing.T) {
 	segments := []discovery.SegmentRef{
-		{
-			Topic:      "orders",
-			Partition:  0,
-			BaseOffset: 0,
-			SegmentKey: "segment-0",
-			IndexKey:   "index-0",
-		},
-		{
-			Topic:      "orders",
-			Partition:  1,
-			BaseOffset: 0,
-			SegmentKey: "segment-1",
-			IndexKey:   "index-1",
-		},
+		{Topic: "cli-events", Partition: 0, SegmentKey: "cli-0"},
+		{Topic: "orders", Partition: 0, SegmentKey: "segment-0"},
+		{Topic: "orders", Partition: 1, SegmentKey: "segment-1"},
 	}
 	records := map[string][]decoder.Record{
-		"segment-0": {
-			{Topic: "orders", Partition: 0, Offset: 10, Timestamp: 1},
-		},
-		"segment-1": {
-			{Topic: "orders", Partition: 1, Offset: 20, Timestamp: 1},
-		},
+		"cli-0":     {{Topic: "cli-events", Partition: 0, Offset: 0}},
+		"segment-0": {{Topic: "orders", Partition: 0, Offset: 10, Timestamp: 1}},
+		"segment-1": {{Topic: "orders", Partition: 1, Offset: 20, Timestamp: 1}},
 	}
-
 	store := &testStore{}
-	sinkWriter := &testSink{writes: make(chan struct{}, 1)}
+	sinkWriter := &testSink{writes: make(chan struct{}, 2)}
+	dec := &testDecoder{records: records}
 	p := &Processor{
-		cfg: config.Config{
-			Processor: config.ProcessorConfig{PollIntervalSeconds: 1},
-		},
-		discover:  &testLister{segments: segments},
-		decode:    &testDecoder{records: records},
-		store:     store,
-		sink:      sinkWriter,
-		validator: nil,
+		cfg:            config.Config{Processor: config.ProcessorConfig{PollIntervalSeconds: 1}},
+		discover:       &testLister{segments: segments},
+		decode:         dec,
+		store:          store,
+		sink:           sinkWriter,
+		mappingByTopic: ordersMapping,
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	done := make(chan error, 1)
-	go func() {
-		done <- p.Run(ctx)
-	}()
-
-	select {
-	case <-sinkWriter.writes:
-		cancel()
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for write")
+	go func() { done <- p.Run(ctx) }()
+	for range 2 {
+		select {
+		case <-sinkWriter.writes:
+		case <-ctx.Done():
+			t.Fatal("one replica did not process every partition")
+		}
 	}
-
+	cancel()
 	if err := <-done; err != nil {
-		t.Fatalf("processor run failed: %v", err)
+		t.Fatal(err)
 	}
-
 	store.mu.Lock()
-	claimed := append([]checkpoint.Lease(nil), store.claimed...)
-	store.mu.Unlock()
-
-	if len(claimed) != 1 {
-		t.Fatalf("expected 1 lease claim, got %d", len(claimed))
+	defer store.mu.Unlock()
+	if store.offsets[offsetKey("orders", 0)] != 10 || store.offsets[offsetKey("orders", 1)] != 20 {
+		t.Fatalf("offsets = %v", store.offsets)
 	}
-	if claimed[0].Partition != 0 {
-		t.Fatalf("expected partition 0 to be claimed, got %d", claimed[0].Partition)
+	for _, lease := range store.claimed {
+		if lease.Topic == "cli-events" {
+			t.Fatal("claimed a lease for an unmapped topic")
+		}
 	}
-	if atomic.LoadInt32(&store.releaseCalls) != 1 {
-		t.Fatalf("expected 1 lease release, got %d", atomic.LoadInt32(&store.releaseCalls))
+	if int(atomic.LoadInt32(&store.releaseCalls)) != len(store.claimed) {
+		t.Fatalf("claims %d releases %d", len(store.claimed), atomic.LoadInt32(&store.releaseCalls))
 	}
-
+	if dec.decoded("cli-0") {
+		t.Fatal("decoded a segment of an unmapped topic")
+	}
 	sinkWriter.mu.Lock()
 	defer sinkWriter.mu.Unlock()
 	for _, record := range sinkWriter.all {
-		if record.Partition != 0 {
-			t.Fatalf("unexpected write for partition %d", record.Partition)
+		if record.Topic != "orders" {
+			t.Fatalf("wrote unmapped topic %q", record.Topic)
 		}
 	}
 }
+
+func TestProcessPartitionSkipsSegmentsBeforeCommittedOffset(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{
+		"segment-0":  {{Topic: "orders", Offset: 0}},
+		"segment-10": {{Topic: "orders", Offset: 15}, {Topic: "orders", Offset: 16}},
+	}}
+	store := &testStore{offsets: map[string]int64{offsetKey("orders", 0): 15}}
+	sinkWriter := &testSink{writes: make(chan struct{}, 1)}
+	p := &Processor{decode: dec, store: store, sink: sinkWriter, mappingByTopic: ordersMapping}
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{
+		{Topic: "orders", BaseOffset: 0, SegmentKey: "segment-0"},
+		{Topic: "orders", BaseOffset: 10, SegmentKey: "segment-10"},
+	}}
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+	if dec.decoded("segment-0") {
+		t.Fatal("decoded a segment that is fully committed")
+	}
+	if len(sinkWriter.all) != 1 || sinkWriter.all[0].Offset != 16 {
+		t.Fatalf("writes = %+v", sinkWriter.all)
+	}
+}
+
+func TestProcessPartitionStopsWhenLeaseIsLost(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Offset: 0}}}}
+	p := &Processor{decode: dec, store: &testStore{}, sink: &testSink{}, mappingByTopic: ordersMapping}
+	lost := make(chan error, 1)
+	lost <- fmt.Errorf("lease expired")
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, lost); err != nil {
+		t.Fatal(err)
+	}
+	if dec.decoded("segment-0") {
+		t.Fatal("kept processing after the lease was lost")
+	}
+}
+
+func TestProcessPartitionStopsAtFailedSegment(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{
+		"segment-0": {{Topic: "orders", Offset: 0}},
+		"segment-1": {{Topic: "orders", Offset: 1}},
+	}}
+	store := &testStore{}
+	p := &Processor{decode: dec, store: store, sink: &failingSink{}, mappingByTopic: ordersMapping}
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{
+		{Topic: "orders", BaseOffset: 0, SegmentKey: "segment-0"},
+		{Topic: "orders", BaseOffset: 1, SegmentKey: "segment-1"},
+	}}
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+	if dec.decoded("segment-1") {
+		t.Fatal("moved past a segment that failed to write")
+	}
+	if _, ok := store.offsets[offsetKey("orders", 0)]; ok {
+		t.Fatal("committed an offset after a failed write")
+	}
+}
+
+type failingSink struct{}
+
+func (failingSink) Write(ctx context.Context, records []sink.Record) error {
+	return fmt.Errorf("catalog unavailable")
+}
+
+func (failingSink) Close(ctx context.Context) error { return nil }
 
 func offsetKey(topic string, partition int32) string {
 	return fmt.Sprintf("%s:%d", topic, partition)
@@ -258,6 +333,8 @@ func TestProcessorCheckpointsRecreatedTopicByStorageName(t *testing.T) {
 		decode:   &testDecoder{records: records},
 		store:    store,
 		sink:     sinkWriter,
+
+		mappingByTopic: ordersMapping,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -297,10 +374,10 @@ func (l *changingGenerationLister) ListCompleted(ctx context.Context) ([]discove
 	}
 	return []discovery.SegmentRef{{Topic: "orders", StorageTopic: storageTopic, Partition: 0, SegmentKey: storageTopic}}, nil
 }
-func TestProcessorReleasesRetiredGenerationLease(t *testing.T) {
+func TestProcessorClaimsNewGenerationAfterTopicRecreate(t *testing.T) {
 	store := &testStore{}
 	writer := &testSink{writes: make(chan struct{}, 2)}
-	p := &Processor{cfg: config.Config{Processor: config.ProcessorConfig{PollIntervalSeconds: 1}}, discover: &changingGenerationLister{}, decode: &testDecoder{records: map[string][]decoder.Record{"orders": {{Topic: "orders", Partition: 0, Offset: 0}}, "orders@1": {{Topic: "orders", Partition: 0, Offset: 0}}}}, store: store, sink: writer}
+	p := &Processor{cfg: config.Config{Processor: config.ProcessorConfig{PollIntervalSeconds: 1}}, discover: &changingGenerationLister{}, decode: &testDecoder{records: map[string][]decoder.Record{"orders": {{Topic: "orders", Partition: 0, Offset: 0}}, "orders@1": {{Topic: "orders", Partition: 0, Offset: 0}}}}, store: store, sink: writer, mappingByTopic: ordersMapping}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -324,14 +401,209 @@ func TestProcessorReleasesRetiredGenerationLease(t *testing.T) {
 	if atomic.LoadInt32(&store.releaseCalls) != 2 {
 		t.Fatal("retired lease was not released")
 	}
-	if containsLeaseSegments([]discovery.SegmentRef{{Topic: "orders", Partition: 1}}, checkpoint.Lease{Topic: "orders", Partition: 0}) {
-		t.Fatal("matched wrong partition")
+}
+
+func TestGroupByPartitionUsesCurrentGeneration(t *testing.T) {
+	p := &Processor{mappingByTopic: ordersMapping}
+	work := p.groupByPartition([]discovery.SegmentRef{
+		{Topic: "orders", StorageTopic: "orders@2", Partition: 0, BaseOffset: 5, SegmentKey: "b"},
+		{Topic: "orders", StorageTopic: "orders@2", Partition: 0, BaseOffset: 0, SegmentKey: "a"},
+		{Topic: "orders", Partition: 1, SegmentKey: "c"},
+	})
+	if len(work) != 2 || work[0].topic != "orders" || work[0].partition != 1 || work[1].topic != "orders@2" {
+		t.Fatalf("work = %+v", work)
+	}
+	if work[1].segments[0].SegmentKey != "a" || work[1].segments[1].SegmentKey != "b" {
+		t.Fatalf("segments not in offset order: %+v", work[1].segments)
 	}
 }
 
-func TestLeaseSegmentsMatchCurrentGeneration(t *testing.T) {
-	segments := []discovery.SegmentRef{{Topic: "orders", StorageTopic: "orders@2", Partition: 0}}
-	if !containsLeaseSegments(segments, checkpoint.Lease{Topic: "orders@2", Partition: 0}) {
-		t.Fatal("current generation lease not found")
+func TestProcessPartitionDecodesCommittedSegmentOnce(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Offset: 0}, {Topic: "orders", Offset: 1}}}}
+	store := &testStore{}
+	writer := &testSink{writes: make(chan struct{}, 1)}
+	p := &Processor{decode: dec, store: store, sink: writer, mappingByTopic: ordersMapping}
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	for range 3 {
+		if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dec.calls["segment-0"] != 1 {
+		t.Fatalf("segment decoded %d times", dec.calls["segment-0"])
+	}
+	if len(writer.all) != 2 {
+		t.Fatalf("writes = %+v", writer.all)
+	}
+	p.forgetSegments(nil)
+	if len(p.segmentEnd) != 0 {
+		t.Fatalf("segment ends kept for unlisted segments: %v", p.segmentEnd)
+	}
+}
+
+type lossOnWriteSink struct{ lost chan error }
+
+func (s lossOnWriteSink) Write(ctx context.Context, records []sink.Record) error {
+	s.lost <- checkpoint.ErrLeaseLost
+	return nil
+}
+
+func (lossOnWriteSink) Close(ctx context.Context) error { return nil }
+
+func TestProcessPartitionSkipsCommitWhenLeaseLostDuringWrite(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Offset: 0}}}}
+	store := &testStore{}
+	lost := make(chan error, 1)
+	p := &Processor{decode: dec, store: store, sink: lossOnWriteSink{lost: lost}, mappingByTopic: ordersMapping}
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, lost); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.offsets[offsetKey("orders", 0)]; ok {
+		t.Fatal("committed an offset after the lease was lost")
+	}
+}
+
+func runOnePoll(t *testing.T, store *testStore) *testSink {
+	t.Helper()
+	writer := &testSink{writes: make(chan struct{}, 2)}
+	p := &Processor{
+		discover: &testLister{segments: []discovery.SegmentRef{
+			{Topic: "orders", Partition: 0, SegmentKey: "segment-0"},
+			{Topic: "orders", Partition: 1, SegmentKey: "segment-1"},
+		}},
+		decode: &testDecoder{records: map[string][]decoder.Record{
+			"segment-0": {{Topic: "orders", Partition: 0, Offset: 0}},
+			"segment-1": {{Topic: "orders", Partition: 1, Offset: 0}},
+		}},
+		store:          store,
+		sink:           writer,
+		mappingByTopic: ordersMapping,
+	}
+	if err := p.poll(context.Background(), "worker"); err != nil {
+		t.Fatal(err)
+	}
+	return writer
+}
+
+func TestPollSkipsPartitionHeldByAnotherPod(t *testing.T) {
+	store := &testStore{claimErr: map[string]error{offsetKey("orders", 0): checkpoint.ErrLeaseHeld}}
+	before := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint"))
+	writer := runOnePoll(t, store)
+	if len(writer.all) != 1 || writer.all[0].Partition != 1 {
+		t.Fatalf("writes = %+v", writer.all)
+	}
+	if len(store.released) != 1 || store.released[0].Partition != 1 {
+		t.Fatalf("released = %+v", store.released)
+	}
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint")); got != before {
+		t.Fatalf("held lease counted as error: %v -> %v", before, got)
+	}
+}
+
+func TestPollCountsClaimFailures(t *testing.T) {
+	store := &testStore{claimErr: map[string]error{offsetKey("orders", 0): fmt.Errorf("etcd unavailable")}}
+	before := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint"))
+	writer := runOnePoll(t, store)
+	if len(writer.all) != 1 || writer.all[0].Partition != 1 {
+		t.Fatalf("writes = %+v", writer.all)
+	}
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint")); got != before+1 {
+		t.Fatalf("claim failure not counted: %v -> %v", before, got)
+	}
+}
+
+type rejectValidator struct{ bad map[string]bool }
+
+func (v rejectValidator) Mode() schema.Mode { return schema.ModeLenient }
+
+func (v rejectValidator) Validate(ctx context.Context, topic string, payload []byte) error {
+	if v.bad[string(payload)] {
+		return fmt.Errorf("bad payload: %w", schema.ErrInvalidRecord)
+	}
+	return nil
+}
+
+func TestProcessPartitionCommitsPastTrailingInvalidRecords(t *testing.T) {
+	cases := map[string][]decoder.Record{
+		"last invalid": {{Topic: "orders", Offset: 0, Value: []byte("ok")}, {Topic: "orders", Offset: 1, Value: []byte("bad")}},
+		"all invalid":  {{Topic: "orders", Offset: 0, Value: []byte("bad")}, {Topic: "orders", Offset: 1, Value: []byte("bad")}},
+	}
+	for name, records := range cases {
+		t.Run(name, func(t *testing.T) {
+			dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": records}}
+			store := &testStore{}
+			p := &Processor{decode: dec, store: store, sink: &testSink{writes: make(chan struct{}, 1)}, validator: rejectValidator{bad: map[string]bool{"bad": true}}, mappingByTopic: ordersMapping}
+			work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+			for range 3 {
+				if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if dec.calls["segment-0"] != 1 {
+				t.Fatalf("segment decoded %d times", dec.calls["segment-0"])
+			}
+			if store.offsets[offsetKey("orders", 0)] != 1 {
+				t.Fatalf("offsets = %v", store.offsets)
+			}
+		})
+	}
+}
+
+func TestProcessPartitionCommitsWorkPartition(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Partition: 7, Offset: 3}}}}
+	store := &testStore{}
+	p := &Processor{decode: dec, store: store, sink: &testSink{writes: make(chan struct{}, 1)}, mappingByTopic: ordersMapping}
+	work := partitionWork{topic: "orders@1", partition: 2, segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+	if store.offsets[offsetKey("orders@1", 2)] != 3 || len(store.offsets) != 1 {
+		t.Fatalf("offsets = %v", store.offsets)
+	}
+}
+
+type cancelOnWriteSink struct{ cancel context.CancelFunc }
+
+func (s cancelOnWriteSink) Write(ctx context.Context, records []sink.Record) error {
+	s.cancel()
+	return ctx.Err()
+}
+
+func (cancelOnWriteSink) Close(ctx context.Context) error { return nil }
+
+type cancelOnDecode struct{ cancel context.CancelFunc }
+
+func (d cancelOnDecode) Decode(ctx context.Context, segmentKey string, indexKey string, topic string, partition int32) ([]decoder.Record, error) {
+	d.cancel()
+	return nil, ctx.Err()
+}
+
+func TestProcessPartitionCancelledWorkIsNotCountedAsError(t *testing.T) {
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	sinkBefore := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("sink"))
+	decodeBefore := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("decode"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &testStore{}
+	p := &Processor{decode: &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Offset: 0}}}}, store: store, sink: cancelOnWriteSink{cancel: cancel}, mappingByTopic: ordersMapping}
+	if err := p.processPartition(ctx, work, checkpoint.Lease{}, make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.offsets[offsetKey("orders", 0)]; ok {
+		t.Fatal("committed after a cancelled write")
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	p = &Processor{decode: cancelOnDecode{cancel: cancel}, store: &testStore{}, sink: &testSink{}, mappingByTopic: ordersMapping}
+	if err := p.processPartition(ctx, work, checkpoint.Lease{}, make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("sink")); got != sinkBefore {
+		t.Fatalf("cancelled write counted as sink error: %v -> %v", sinkBefore, got)
+	}
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("decode")); got != decodeBefore {
+		t.Fatalf("cancelled decode counted as decode error: %v -> %v", decodeBefore, got)
 	}
 }

@@ -24,6 +24,7 @@ iceberg:
     type: rest
     uri: https://iceberg-catalog.example.com
     token: ""
+    manages_locations: false
   warehouse: s3://iceberg-warehouse/production
 
 offsets:
