@@ -48,7 +48,7 @@ Why it fits KafScale:
 
 - A Cloudflare account with R2 turned on. R2 asks for a payment method even for the free tier.
 - A Kubernetes cluster with Helm 3, and `kubectl` access.
-- KafScale v2.1.0 or later. This guide was tested with v2.1.0, 2 brokers, 2 proxy replicas and operator-managed etcd on kind.
+- A KafScale release newer than v2.1.0. The steps follow the current main branch. The test results below are from v2.1.0, with 2 brokers, 2 proxy replicas and operator-managed etcd on kind.
 
 ## 1. Create an R2 bucket and an API token
 
@@ -96,7 +96,7 @@ proxy:
 ```
 
 ```bash
-git clone --branch v2.1.0 --depth 1 https://github.com/KafScale/platform.git kafscale
+git clone --branch <release tag> --depth 1 https://github.com/KafScale/platform.git kafscale
 helm upgrade --install kafscale kafscale/deploy/helm/kafscale \
   -n kafscale -f values-r2.yaml
 ```
@@ -145,25 +145,27 @@ Running the broker outside Kubernetes uses the same values as environment variab
 
 ## 4. Keep etcd snapshots in the same bucket
 
-With operator-managed etcd, the operator backs up etcd every hour. By default it writes to a separate bucket called `kafscale-etcd-<namespace>-<cluster>`. A token scoped to one bucket can't write there, and a token that can create buckets makes the operator create that second bucket by itself.
+With operator-managed etcd, the operator backs up etcd every hour. By default the snapshots go to the cluster's own bucket, `spec.s3.bucket`, under `_kafscale/etcd-snapshots/<namespace>/<cluster>/`. The snapshot jobs reuse `spec.s3.endpoint` and the `kafscale-s3` Secret, so the bucket-scoped token from step 1 is all they need. For the cluster above, that's `_kafscale/etcd-snapshots/kafscale/kafscale/` in `kafscale-data`.
 
-To keep snapshots in your R2 bucket under a prefix, set two variables on the operator:
+Only change this if you want the snapshots somewhere else. The chart has values for it:
 
-```bash
-kubectl -n kafscale set env deploy/kafscale-operator \
-  KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET=kafscale-data \
-  KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX=etcd-snapshots
+```yaml
+operator:
+  etcdSnapshot:
+    prefix: backups/etcd
 ```
 
-The snapshot jobs reuse `spec.s3.endpoint` and the `kafscale-s3` Secret. The operator restarts the etcd pods once to apply the change. The chart has no values for these variables yet, and a later `helm upgrade` can drop them, so check the operator Deployment after each upgrade. [#464](https://github.com/KafScale/platform/issues/464) tracks a default that uses the data bucket, plus chart values.
-
-Don't set `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET=1` on R2. It turns on bucket versioning, which R2 doesn't implement, and the snapshot job then stops before uploading ([#465](https://github.com/KafScale/platform/issues/465)).
+- `prefix` is a base prefix. The operator always adds `<namespace>/<cluster>`, so the example writes to `backups/etcd/kafscale/kafscale/`.
+- `bucket` sets a separate snapshot bucket. The token then needs access to that bucket too. Leave `createBucket` off unless the token is allowed to create buckets.
+- `protectBucket` has no effect on R2. R2 doesn't implement bucket versioning or the public access block, so the snapshot job logs that and continues.
 
 Run a snapshot once to check:
 
 ```bash
 kubectl -n kafscale create job snap-check --from=cronjob/kafscale-etcd-snapshot
 kubectl -n kafscale logs job/snap-check --all-containers | tail -3
+aws s3 ls s3://kafscale-data/_kafscale/etcd-snapshots/kafscale/kafscale/ \
+  --endpoint-url https://<ACCOUNT_ID>.r2.cloudflarestorage.com
 ```
 
 ## 5. Produce, consume and check the bucket
@@ -175,7 +177,7 @@ printf 'k1:hello\nk2:r2\n' | kcat -b $BOOTSTRAP -P -t orders -K: -X acks=all
 kcat -b $BOOTSTRAP -C -t orders -o beginning -e -f '%k:%s\n'
 ```
 
-The create command above is what was tested with v2.1.0. In the next release you can omit `--partitions` and `--replication-factor`. The defaults are `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive) and replication factor 1.
+`--partitions` and `--replication-factor` are optional. Without them the topic gets `KAFSCALE_AUTO_CREATE_PARTITIONS` partitions (1 if unset or not positive) and replication factor 1.
 
 The segments show up in R2 under `<namespace>/<topic>/<partition>/`:
 
@@ -306,7 +308,6 @@ Class A includes `PutObject` and `ListObjects`, and a `PutObject` that gets `412
 - With sync flush, a producer that sends one request per second to one partition makes about 2 × 86,400 × 30 = 5.2 million writes a month. That's well over the free 1 million.
 - Batch on the producer, or use fewer, busier partitions. `KAFSCALE_PRODUCE_SYNC_FLUSH=false` with a longer `KAFSCALE_FLUSH_INTERVAL_MS` cuts writes further, but records acknowledged since the last flush are lost if a broker stops. See the produce flush policy in [Operations](/operations/).
 - Partition restore after a broker restart lists objects, which is Class A on R2.
-- The operator's snapshot access check writes a small health object on each reconcile and doesn't remove it ([#463](https://github.com/KafScale/platform/issues/463)). Clear `etcd-snapshots/health/` from time to time until that's fixed.
 
 ### Retention and cleanup
 
@@ -315,8 +316,8 @@ Class A includes `PutObject` and `ListObjects`, and a `PutObject` that gets `412
 
 ### Not available on R2
 
-- Bucket versioning and public access block settings return `NotImplemented`. Leave `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET` off ([#465](https://github.com/KafScale/platform/issues/465)).
-- KMS server-side encryption (`KAFSCALE_S3_KMS_ARN`) is an AWS feature. R2 encrypts objects at rest itself, so leave the setting empty.
+- Bucket versioning and public access block settings return `NotImplemented`. The snapshot job skips them, so `operator.etcdSnapshot.protectBucket` has no effect on R2.
+- KMS server-side encryption is an AWS feature. R2 encrypts objects at rest itself, so leave `spec.s3.kmsKeyArn` unset.
 
 ## Related
 
