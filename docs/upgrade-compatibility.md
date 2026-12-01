@@ -47,6 +47,9 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
   `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET=1`. `kafscale-cli` commands
   that list segments now fail on a missing bucket instead of reporting no
   segments.
+- Produce responses now return `LogAppendTime` `-1` and, from v5, the real log
+  start offset of the partition. Fetch returns the same log start offset. See
+  [Produce and Fetch responses](protocol.md#produce-and-fetch-responses).
 
 ## Upgrading from v2.0.1 to v2.1.0
 

@@ -1146,7 +1146,6 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 		h.recordProduceLatency(time.Since(start))
 	}()
 	topicResponses := make([]kmsg.ProduceResponseTopic, 0, len(req.Topics))
-	now := time.Now().UnixMilli()
 	var producedMessages int64
 	principal := principalFromContext(ctx, header)
 
@@ -1296,8 +1295,7 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 			p.Partition = part.Partition
 			p.ErrorCode = 0
 			p.BaseOffset = result.BaseOffset
-			p.LogAppendTime = now
-			p.LogStartOffset = 0
+			p.LogStartOffset = plog.EarliestOffset()
 			partitionResponses = append(partitionResponses, p)
 			if !duplicate {
 				for _, batch := range batches {
@@ -2226,7 +2224,9 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			if req.IsolationLevel == 1 {
 				p.AbortedTransactions = make([]kmsg.FetchResponseTopicPartitionAbortedTransaction, 0)
 			}
-			p.LogStartOffset = 0
+			if errorCode == protocol.NONE {
+				p.LogStartOffset = plog.EarliestOffset()
+			}
 			p.PreferredReadReplica = -1
 			if recordSet == nil {
 				recordSet = []byte{}

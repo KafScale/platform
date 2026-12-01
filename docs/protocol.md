@@ -63,6 +63,17 @@ restart persistence requires etcd.
 | 37 | CreatePartitions | 0-3 | Scale partitions |
 | 42 | DeleteGroups | 0-2 | Consumer group cleanup |
 
+### Produce and Fetch responses
+
+Produce responses return `LogAppendTime` `-1`, as Kafka does for CreateTime
+topics, so clients keep the producer timestamps. From v5 they also return the
+log start offset of the partition: the first offset of the oldest segment the
+broker has loaded, which is the offset an earliest `ListOffsets` lookup
+returns, or `0` for a partition without segments. Fetch returns the same log
+start offset, and `-1` for a partition that returned an error. Segments that S3
+lifecycle rules expire after the broker loaded the partition still count until
+the partition is loaded again.
+
 ### Creating topics with the Apache Kafka CLI
 
 KafScale supports CreateTopics v0 through v7 on brokers and proxies. With v4+
