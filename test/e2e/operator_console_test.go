@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -88,6 +89,7 @@ func TestOperatorConsoleEndToEnd(t *testing.T) {
 
 	scheme := k8sruntime.NewScheme()
 	utilruntime.Must(kafscalev1.AddToScheme(scheme))
+	utilruntime.Must(appsv1.AddToScheme(scheme))
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(cluster, topic).
