@@ -41,6 +41,7 @@ type fakeS3 struct {
 	getModified  *time.Time
 	deleteKey    *string
 	putErr       error
+	deleteErr    error
 	getErr       error
 	headErr      error
 	createErr    error
@@ -72,7 +73,7 @@ func (f *fakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFn
 
 func (f *fakeS3) DeleteObject(ctx context.Context, params *s3.DeleteObjectInput, optFns ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
 	f.deleteKey = params.Key
-	return &s3.DeleteObjectOutput{}, nil
+	return &s3.DeleteObjectOutput{}, f.deleteErr
 }
 
 func (f *fakeS3) HeadBucket(ctx context.Context, params *s3.HeadBucketInput, optFns ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
@@ -467,12 +468,53 @@ func TestAWSUploadIndexIfAbsent(t *testing.T) {
 	if err := client.UploadIndexIfAbsent(context.Background(), "k", []byte("v")); err == nil || errors.Is(err, ErrPreconditionFailed) || errors.Is(err, ErrConditionalConflict) {
 		t.Fatalf("network error gave %v", err)
 	}
-	api.putErr = &fakeAPIError{code: "PreconditionFailed"}
-	if err := newAWSClientWithAPI("test-bucket", "us-east-1", "", api).UploadIndex(context.Background(), "k", []byte("v")); err == nil || errors.Is(err, ErrPreconditionFailed) {
-		t.Fatalf("unconditional put mapped to %v", err)
+}
+
+func TestAWSUploadIndexDoesNotOverwrite(t *testing.T) {
+	api := &fakeS3{}
+	client := newAWSClientWithAPI("test-bucket", "us-east-1", "", api)
+	if err := client.UploadIndex(context.Background(), "k", []byte("v")); err != nil {
+		t.Fatal(err)
 	}
-	if aws.ToString(api.putInputs[len(api.putInputs)-1].IfNoneMatch) != "" {
-		t.Fatal("unconditional put sent IfNoneMatch")
+	if got := aws.ToString(api.putInputs[0].IfNoneMatch); got != "*" {
+		t.Fatalf("index write IfNoneMatch = %q, want *", got)
+	}
+	api.putErr = &fakeAPIError{code: "PreconditionFailed"}
+	if err := client.UploadIndex(context.Background(), "k", []byte("v")); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("existing index gave %v, want ErrPreconditionFailed", err)
+	}
+	m := NewMemoryS3Client()
+	if err := m.UploadIndex(context.Background(), "k", []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.UploadIndex(context.Background(), "k", []byte("b")); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("memory second index write gave %v", err)
+	}
+	if data, _ := m.DownloadIndex(context.Background(), "k"); string(data) != "a" {
+		t.Fatalf("memory index overwritten with %s", data)
+	}
+}
+
+func TestAWSObjectLockedByBucketPolicyHasItsOwnError(t *testing.T) {
+	api := &fakeS3{}
+	client := newAWSClientWithAPI("test-bucket", "us-east-1", "", api)
+	api.putErr = &fakeAPIError{code: "ObjectLockedByBucketPolicy"}
+	for name, put := range map[string]func() error{
+		"segment": func() error { return client.UploadSegment(context.Background(), "k", []byte("v")) },
+		"index":   func() error { return client.UploadIndex(context.Background(), "k", []byte("v")) },
+	} {
+		err := put()
+		if !errors.Is(err, ErrObjectLocked) || errors.Is(err, ErrConditionUnsupported) || errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("%s put gave %v, want only ErrObjectLocked", name, err)
+		}
+	}
+	api.deleteErr = &fakeAPIError{code: "ObjectLockedByBucketPolicy"}
+	if err := client.DeleteSegment(context.Background(), "k"); !errors.Is(err, ErrObjectLocked) {
+		t.Fatalf("delete gave %v, want ErrObjectLocked", err)
+	}
+	api.deleteErr = &fakeAPIError{code: "AccessDenied"}
+	if err := client.DeleteIndex(context.Background(), "k"); err == nil || errors.Is(err, ErrObjectLocked) {
+		t.Fatalf("AccessDenied delete gave %v", err)
 	}
 }
 
@@ -492,8 +534,8 @@ func TestAWSConditionalPutUnsupported(t *testing.T) {
 		} else if !errors.Is(err, ErrConditionRejected) {
 			t.Fatalf("%s gave %v, want ErrConditionRejected", code, err)
 		}
-		if err := client.UploadIndex(context.Background(), "k", []byte("v")); err == nil || errors.Is(err, ErrConditionUnsupported) || errors.Is(err, ErrConditionRejected) {
-			t.Fatalf("unconditional put with %s gave %v", code, err)
+		if err := client.UploadIndex(context.Background(), "k", []byte("v")); !errors.Is(err, ErrConditionUnsupported) {
+			t.Fatalf("index put with %s gave %v", code, err)
 		}
 	}
 	api.putErr = &awshttp.ResponseError{ResponseError: &smithyhttp.ResponseError{Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusNotImplemented}}, Err: errors.New("status")}}

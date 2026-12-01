@@ -66,10 +66,7 @@ func (m *MemoryS3Client) UploadSegment(ctx context.Context, key string, body []b
 }
 
 func (m *MemoryS3Client) UploadIndex(ctx context.Context, key string, body []byte) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.putIndexLocked(key, body)
-	return nil
+	return m.UploadIndexIfAbsent(ctx, key, body)
 }
 
 func (m *MemoryS3Client) putIndexLocked(key string, body []byte) {

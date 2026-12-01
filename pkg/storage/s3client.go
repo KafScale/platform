@@ -30,6 +30,8 @@ var ErrConditionalConflict = errors.New("conditional request conflict")
 
 var ErrConditionUnsupported = errors.New("conditional request not supported")
 
+var ErrObjectLocked = errors.New("object locked by bucket policy")
+
 type conditionRejectedError struct{}
 
 func (conditionRejectedError) Error() string {
