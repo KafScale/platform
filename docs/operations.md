@@ -214,7 +214,7 @@ operator:
 ```
 The chart passes `configJson` and `configFile` to the operator as quoted strings, so JSON quotes need no escaping in the values file.
 - **Health / metrics**: Prometheus can scrape `/metrics` on the brokers and operator for early detection of S3 pressure or degraded nodes. The operator exposes metrics on port `8080` and the Helm chart can create a metrics Service, ServiceMonitor, and PrometheusRule.
-- **Startup gating**: Before opening listeners, brokers check metadata access and S3 conditional writes. They write a unique probe key under `KAFSCALE_S3_PROBE_PREFIX` (default `__health/`) twice and require the second `PutObject` with `If-None-Match: *` to return `412 Precondition Failed`; ignored or rejected conditions fail startup with an error. A first write that fails with `501` or the error code `NotImplemented` fails startup at once with `backend rejects If-None-Match: *`. A first write that fails with the error code `InvalidArgument` or `InvalidRequest` fails startup at once with `backend rejected the conditional PutObject (If-None-Match: *)`. Other initial S3 write failures retry until `KAFSCALE_STARTUP_TIMEOUT_SEC` expires. Probe objects are deleted after each attempt with a bounded cleanup request; cleanup failures are logged and need `s3:DeleteObject` on the probe prefix. A delete refused with `ObjectLockedByBucketPolicy` is logged at info level and does not fail startup. Set `KAFSCALE_S3_PROBE_SKIP_DELETE=true` (Helm `operator.s3Probe.skipDelete`) to keep probe objects instead, for example when Object Lock or a bucket policy denies deletes. Set `KAFSCALE_S3_PROBE_PREFIX` (Helm `operator.s3Probe.prefix`) to move probes to a prefix your policy allows. Write failures caused by `ObjectLockedByBucketPolicy` are reported as `object locked by bucket policy`, separate from other access errors. Index objects are written with `If-None-Match: *`, the same as segments, so an existing index is never overwritten.
+- **Startup gating**: Before opening listeners, brokers check metadata access and S3 conditional writes. They write a unique probe key under `KAFSCALE_S3_PROBE_PREFIX` (default `__health/`) twice and require the second `PutObject` with `If-None-Match: *` to return `412 Precondition Failed`; ignored or rejected conditions fail startup with an error. A first write that fails with `501` or the error code `NotImplemented` fails startup at once with `backend rejects If-None-Match: *`. A first write that fails with the error code `InvalidArgument` or `InvalidRequest` fails startup at once with `backend rejected the conditional PutObject (If-None-Match: *)`. Other initial S3 write failures retry until `KAFSCALE_STARTUP_TIMEOUT_SEC` expires. Probe objects are deleted after each attempt with a bounded cleanup request; cleanup failures are logged and need `s3:DeleteObject` on the probe prefix. A delete refused with `ObjectLockedByBucketPolicy` is logged at info level and does not fail startup. Set `KAFSCALE_S3_PROBE_SKIP_DELETE=true` (Helm `operator.s3Probe.skipDelete`) to keep probe objects instead, for example when Object Lock or a bucket policy denies deletes. Set `KAFSCALE_S3_PROBE_PREFIX` (Helm `operator.s3Probe.prefix`) to move probes to a prefix your policy allows. Write failures caused by `ObjectLockedByBucketPolicy` are reported as `object locked by bucket policy`, separate from other access errors. Index objects are written with `If-None-Match: *`, the same as segments, so an existing index is never overwritten. A retried write that finds an index with the same bytes counts as written; an index with other bytes fails the write and fences the partition log, the same as a segment conflict.
 - **Leader IDs**: Each broker advertises a numeric `NodeID` in etcd. In the single-node demo you’ll always see `Leader=0` in the Console’s topic detail because the only broker has ID `0`. In real clusters those IDs align with the broker addresses the operator published; if you see `Leader=3`, look for the broker with `NodeID 3` in the metadata payload.
 
 ### Proxy TLS via LoadBalancer
@@ -313,18 +313,24 @@ keys present in the secret. When one of those keys changes, those pods roll,
 also while the etcd snapshot check fails. Other keys in the secret do not roll
 them.
 
-The Helm chart passes only the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
-keys of the Secret named by `schemaRegistry.s3.credentialsSecret` to the schema
-registry, as environment variables. It passes no session token, so temporary
-credentials from that Secret are not supported. The registry reads the keys
-once at startup.
+The Helm chart loads the whole Secret named by `schemaRegistry.s3.credentialsSecret`
+into the schema registry with `envFrom`, so `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` all reach it and temporary
+credentials work. The `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY` and
+`KAFSCALE_S3_SESSION_TOKEN` names work too, with the precedence described above.
+The chart also mounts the Secret read-only at `/etc/kafscale/s3-credentials`
+and sets `KAFSCALE_S3_CREDENTIALS_DIR` to it. The registry reads the keys from
+those files and reads them again every minute, so keys rotated in the Secret are
+used without a restart once the kubelet has updated the mounted files. That
+usually takes one to two minutes.
 
-When the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys in that Secret
-change, the registry does not roll. Pointing `schemaRegistry.s3.credentialsSecret`
-at a different Secret changes the pod template, so `helm upgrade` rolls the
-registry without a manual restart.
+The registry pod template carries a `kafscale.io/s3-credentials-checksum`
+annotation over the Secret data, read with Helm `lookup`. A `helm upgrade` after
+the Secret changed rolls the registry. `helm template` and `--dry-run` cannot
+read the Secret and render `unavailable`. Pointing
+`schemaRegistry.s3.credentialsSecret` at a different Secret also rolls it.
 
-Until the restart the registry keeps using the old keys. Once those keys are
+Until it has read the new files the registry keeps using the old keys. Once those keys are
 revoked, deleted or expire, every request that has to read or write S3 fails
 with HTTP 500, error code 50001 and `Error in the backend data store: <S3 error>`.
 The S3 error depends on the provider and on how the key was retired, for example
@@ -349,7 +355,7 @@ registering such a schema again when it is the latest version of the subject.
 
 Rotate the keys in this order. The order matters.
 
-1. Update `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the Secret. Set the namespace and Secret name below to your release's values. This patches only these two keys and preserves other keys, labels, and annotations:
+1. Update `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the Secret. Set the namespace and Secret name below to your release's values. This patches only these two keys and preserves other keys, labels, and annotations. If the Secret holds an `AWS_SESSION_TOKEN` that belongs to the old keys, update or remove it as well:
 
    ```bash
    (
@@ -376,14 +382,14 @@ Rotate the keys in this order. The order matters.
        kubectl -n "$namespace" patch secret "$secret_name" --type=merge --patch-file=/dev/stdin
    )
    ```
-2. Find the registry Deployment by its labels and restart it:
+2. Wait about two minutes for the registry to read the new files, or find the registry Deployment by its labels and restart it to switch at once:
 
    ```bash
    DEPLOY=$(kubectl get deployment -n '<namespace>' -l 'app.kubernetes.io/instance=<release>,app.kubernetes.io/component=schema-registry' -o name)
    kubectl rollout restart "$DEPLOY" -n '<namespace>'
    ```
 
-3. Check that the rollout finished:
+3. After a restart, check that the rollout finished:
 
    ```bash
    kubectl rollout status "$DEPLOY" -n '<namespace>'
@@ -1025,7 +1031,8 @@ advertised address.
 - `KAFSCALE_S3_READ_ENDPOINT`: Optional read replica endpoint override.
 - `KAFSCALE_S3_PATH_STYLE`: Force path-style addressing (`true/false`).
 - `KAFSCALE_S3_KMS_ARN`: KMS key ARN for SSE-KMS on segment and index writes. The operator sets it from `spec.s3.kmsKeyArn`. The credentials need `kms:GenerateDataKey` and `kms:Decrypt` on the key.
-- `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY`, `KAFSCALE_S3_SESSION_TOKEN`: S3 credentials.
+- `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY`, `KAFSCALE_S3_SESSION_TOKEN`: S3 credentials. Without them the AWS SDK default chain is used, which reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
+- `KAFSCALE_S3_CREDENTIALS_DIR`: Directory with one file per credential key, usually a mounted Secret. The files are named `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN`, or `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY` and `KAFSCALE_S3_SESSION_TOKEN`, with the same precedence as the operator uses for `spec.s3.credentialsSecretRef`. The files are read again every minute, so rotated keys are used without a restart. When set, it takes precedence over the credential env vars. Startup fails when the directory has no access key and secret key. Mount the Secret as a directory, not with `subPath`, because the kubelet does not update `subPath` mounts. No default.
 - `KAFSCALE_S3_CONCURRENCY`: Broker-wide cap on concurrent S3 operations (default `64`, `0` to disable). Lower for slower S3-compatible backends. The `kafscale-cli` tool reads the same variable with a default of `16`.
 
 Read replica example (multi-region reads):
@@ -1103,7 +1110,7 @@ See [Schema Registry](schema-registry.md) for what the registry does.
 - `KAFSCALE_SCHEMA_REGISTRY_SHUTDOWN_DRAIN`: How long the registry keeps serving after SIGTERM or SIGINT, with `/readyz` failing, before it stops accepting connections, as a Go duration (default `5s`, `0` or `0s` turns it off). See [Shutdown](schema-registry.md#shutdown).
 - `KAFSCALE_SCHEMA_REGISTRY_SHUTDOWN_TIMEOUT`: How long in-flight requests get to finish after the drain period, as a Go duration (default `10s`). Requests still running then are cut off and the registry exits with an error.
 - `KAFSCALE_SCHEMA_REGISTRY_INLINE_LIMIT_BYTES`: Schema text above this size is stored in S3 instead of etcd (default `65536`).
-- `KAFSCALE_S3_BUCKET`, `KAFSCALE_S3_REGION`, `KAFSCALE_S3_ENDPOINT`, `KAFSCALE_S3_PATH_STYLE`, `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY`, `KAFSCALE_S3_SESSION_TOKEN`, `KAFSCALE_S3_KMS_ARN`, `KAFSCALE_S3_NAMESPACE`: Same meaning as for the broker.
+- `KAFSCALE_S3_BUCKET`, `KAFSCALE_S3_REGION`, `KAFSCALE_S3_ENDPOINT`, `KAFSCALE_S3_PATH_STYLE`, `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY`, `KAFSCALE_S3_SESSION_TOKEN`, `KAFSCALE_S3_CREDENTIALS_DIR`, `KAFSCALE_S3_KMS_ARN`, `KAFSCALE_S3_NAMESPACE`: Same meaning as for the broker. The Helm chart sets `KAFSCALE_S3_CREDENTIALS_DIR` when `schemaRegistry.s3.credentialsSecret` is set.
   - Used for schema text above the inline limit and for the schema id records described in [schema-registry.md](schema-registry.md#storage).
   - Without a bucket, schemas above the inline limit are rejected.
   - With a bucket, the backend must support `PutObject` with `If-None-Match: *`, otherwise the registry exits at startup.
@@ -1128,7 +1135,9 @@ See [Schema Registry](schema-registry.md) for what the registry does.
 - `KAFSCALE_CONSOLE_KAFKA_BROKERS`: Comma-separated brokers used to consume the LFS tracker topic.
 - `KAFSCALE_LFS_TRACKER_TOPIC`: Tracker topic to read (default `__lfs_ops_state`).
 - `KAFSCALE_CONSOLE_LFS_S3_BUCKET`, `KAFSCALE_CONSOLE_LFS_S3_REGION`, `KAFSCALE_CONSOLE_LFS_S3_ENDPOINT`: S3 location for browsing LFS objects. Path-style addressing is used when an endpoint is set.
-- `KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY`, `KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY`: S3 credentials for the console. The console also signs presigned LFS download links with them. When `spec.s3.kmsKeyArn` is set, these credentials need `kms:Decrypt` on the key.
+- `KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY`, `KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY`: S3 credentials for the console. The console also signs presigned LFS download links with them. When `spec.s3.kmsKeyArn` is set, these credentials need `kms:Decrypt` on the key. Without them the AWS SDK default chain is used, which reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
+- `KAFSCALE_CONSOLE_LFS_S3_SESSION_TOKEN`: Session token sent with `KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY` and `KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY`, for temporary credentials. No default.
+- `KAFSCALE_CONSOLE_LFS_S3_CREDENTIALS_DIR`: Directory with the console LFS credential files, read the same way as `KAFSCALE_S3_CREDENTIALS_DIR` and again every minute. Takes precedence over the other console LFS credential settings. The Helm chart sets it when `console.lfs.s3.credentialsSecret` is set. No default.
 - `KAFSCALE_CONSOLE_LFS_S3_PRESIGN_TTL`: Presigned URL lifetime in seconds (default `300`).
 
 These topic endpoints require a console session cookie, not HTTP basic auth. A request with basic auth, or with no session, returns `401` `unauthorized`. The Helm release name `kafscale` creates the console Service `kafscale-console` on port 80. In a second terminal, forward that Service, then sign in with `POST /ui/api/auth/login`:

@@ -150,8 +150,9 @@ console:
       bucket: ""
       region: "us-east-1"
       endpoint: ""
-      accessKey: ""
-      secretKey: ""
+      credentialsSecret: ""  # Name of an existing Secret with AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and optional AWS_SESSION_TOKEN keys, loaded with envFrom and mounted so rotated keys are read without a restart
+      accessKey: ""  # Deprecated, use credentialsSecret. Ignored when credentialsSecret is set.
+      secretKey: ""  # Deprecated, use credentialsSecret. Ignored when credentialsSecret is set.
       presignTTL: 300
   podAnnotations: {}
   resources: {}
@@ -359,7 +360,7 @@ schemaRegistry:
     namespace: default
     endpoint: ""
     pathStyle: ""  # true or false, as a boolean or a string, sets path style addressing, empty uses path style when endpoint is set
-    credentialsSecret: ""  # Name of existing Secret with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY keys
+    credentialsSecret: ""  # Name of an existing Secret with AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and optional AWS_SESSION_TOKEN keys, loaded with envFrom and mounted so rotated keys are read without a restart
   podAnnotations: {}
   podDisruptionBudget:
     enabled: true

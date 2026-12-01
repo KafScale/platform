@@ -159,13 +159,15 @@ type S3PresignResponse struct {
 
 // LFSConfig holds configuration for LFS console features
 type LFSConfig struct {
-	Enabled      bool
-	TrackerTopic string
-	KafkaBrokers []string
-	S3Bucket     string
-	S3Region     string
-	S3Endpoint   string
-	S3AccessKey  string
-	S3SecretKey  string
-	PresignTTL   int // seconds
+	Enabled          bool
+	TrackerTopic     string
+	KafkaBrokers     []string
+	S3Bucket         string
+	S3Region         string
+	S3Endpoint       string
+	S3AccessKey      string
+	S3SecretKey      string
+	S3SessionToken   string
+	S3CredentialsDir string
+	PresignTTL       int // seconds
 }

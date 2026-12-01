@@ -2727,7 +2727,8 @@ func buildS3ConfigsFromEnv() (storage.S3Config, storage.S3Config, bool, bool, bo
 	accessKey := s3env.Trim(os.Getenv("KAFSCALE_S3_ACCESS_KEY"))
 	secretKey := s3env.Trim(os.Getenv("KAFSCALE_S3_SECRET_KEY"))
 	sessionToken := s3env.Trim(os.Getenv("KAFSCALE_S3_SESSION_TOKEN"))
-	credsProvided := accessKey != "" && secretKey != ""
+	credentialsDir := strings.TrimSpace(os.Getenv("KAFSCALE_S3_CREDENTIALS_DIR"))
+	credsProvided := (accessKey != "" && secretKey != "") || credentialsDir != ""
 	normalizeAWSCredentialEnv()
 	s3Concurrency := parseEnvInt("KAFSCALE_S3_CONCURRENCY", defaultS3Concurrency)
 	writeCfg := storage.S3Config{
@@ -2738,6 +2739,7 @@ func buildS3ConfigsFromEnv() (storage.S3Config, storage.S3Config, bool, bool, bo
 		AccessKeyID:     accessKey,
 		SecretAccessKey: secretKey,
 		SessionToken:    sessionToken,
+		CredentialsDir:  credentialsDir,
 		KMSKeyARN:       kmsARN,
 		MaxConnections:  s3Concurrency,
 	}
@@ -2763,6 +2765,7 @@ func buildS3ConfigsFromEnv() (storage.S3Config, storage.S3Config, bool, bool, bo
 		AccessKeyID:     accessKey,
 		SecretAccessKey: secretKey,
 		SessionToken:    sessionToken,
+		CredentialsDir:  credentialsDir,
 		KMSKeyARN:       kmsARN,
 		MaxConnections:  s3Concurrency,
 	}

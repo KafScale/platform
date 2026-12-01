@@ -252,24 +252,7 @@ func (r *ClusterReconciler) loadS3CredentialsVersion(ctx context.Context, cluste
 }
 
 func selectSnapshotS3Credentials(lookup func(string) (string, bool)) (accessKey, secretKey, sessionToken string) {
-	value := func(key string) string {
-		val, _ := lookup(key)
-		return s3env.Trim(val)
-	}
-	kafscaleToken := func() string {
-		if _, ok := lookup(s3SessionTokenEnv); ok {
-			return value(s3SessionTokenEnv)
-		}
-		return value(awsSessionTokenEnv)
-	}
-	switch {
-	case value(s3AccessKeyEnv) != "" && value(s3SecretKeyEnv) != "":
-		return value(s3AccessKeyEnv), value(s3SecretKeyEnv), kafscaleToken()
-	case value(awsAccessKeyEnv) != "" && value(awsSecretKeyEnv) != "":
-		return value(awsAccessKeyEnv), value(awsSecretKeyEnv), value(awsSessionTokenEnv)
-	default:
-		return firstNonBlank(value(s3AccessKeyEnv), value(awsAccessKeyEnv)), firstNonBlank(value(s3SecretKeyEnv), value(awsSecretKeyEnv)), kafscaleToken()
-	}
+	return s3env.SelectCredentials(lookup)
 }
 
 func firstSecretValue(secret *corev1.Secret, keys ...string) string {
@@ -279,15 +262,6 @@ func firstSecretValue(secret *corev1.Secret, keys ...string) string {
 			if trimmed != "" {
 				return trimmed
 			}
-		}
-	}
-	return ""
-}
-
-func firstNonBlank(values ...string) string {
-	for _, val := range values {
-		if val != "" {
-			return val
 		}
 	}
 	return ""

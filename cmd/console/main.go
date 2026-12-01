@@ -145,15 +145,17 @@ func buildLFSComponents(ctx context.Context) (*consolepkg.LFSHandlers, *consolep
 
 	// LFS configuration
 	lfsCfg := consolepkg.LFSConfig{
-		Enabled:      true,
-		TrackerTopic: envOrDefault("KAFSCALE_LFS_TRACKER_TOPIC", "__lfs_ops_state"),
-		KafkaBrokers: splitCSV(os.Getenv("KAFSCALE_CONSOLE_KAFKA_BROKERS")),
-		S3Bucket:     strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_BUCKET")),
-		S3Region:     strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_REGION")),
-		S3Endpoint:   strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_ENDPOINT")),
-		S3AccessKey:  strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY")),
-		S3SecretKey:  strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY")),
-		PresignTTL:   300, // 5 minutes default
+		Enabled:          true,
+		TrackerTopic:     envOrDefault("KAFSCALE_LFS_TRACKER_TOPIC", "__lfs_ops_state"),
+		KafkaBrokers:     splitCSV(os.Getenv("KAFSCALE_CONSOLE_KAFKA_BROKERS")),
+		S3Bucket:         strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_BUCKET")),
+		S3Region:         strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_REGION")),
+		S3Endpoint:       strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_ENDPOINT")),
+		S3AccessKey:      strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_ACCESS_KEY")),
+		S3SecretKey:      strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_SECRET_KEY")),
+		S3SessionToken:   strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_SESSION_TOKEN")),
+		S3CredentialsDir: strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_CREDENTIALS_DIR")),
+		PresignTTL:       300, // 5 minutes default
 	}
 
 	if ttl := strings.TrimSpace(os.Getenv("KAFSCALE_CONSOLE_LFS_S3_PRESIGN_TTL")); ttl != "" {
@@ -173,6 +175,8 @@ func buildLFSComponents(ctx context.Context) (*consolepkg.LFSHandlers, *consolep
 			Endpoint:       lfsCfg.S3Endpoint,
 			AccessKey:      lfsCfg.S3AccessKey,
 			SecretKey:      lfsCfg.S3SecretKey,
+			SessionToken:   lfsCfg.S3SessionToken,
+			CredentialsDir: lfsCfg.S3CredentialsDir,
 			ForcePathStyle: lfsCfg.S3Endpoint != "",
 		}
 		if s3Client, err := consolepkg.NewLFSS3Client(ctx, s3Cfg, log.Default()); err == nil && s3Client != nil {

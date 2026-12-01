@@ -18,3 +18,7 @@ limitations under the License.
 WARNING: console.etcdEndpoints is set but console.s3Namespace is empty.
 The console refuses to delete topics until you set console.s3Namespace to the KafscaleCluster namespace.
 {{- end }}
+{{- if and .Values.console.enabled .Values.console.lfs.enabled (or .Values.console.lfs.s3.accessKey .Values.console.lfs.s3.secretKey) (not .Values.console.lfs.s3.credentialsSecret) }}
+WARNING: console.lfs.s3.accessKey and console.lfs.s3.secretKey are deprecated.
+Put the keys in a Secret and set console.lfs.s3.credentialsSecret instead.
+{{- end }}

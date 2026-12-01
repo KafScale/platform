@@ -44,6 +44,15 @@ func TestSchemaRegistryS3RotationRestartDocumented(t *testing.T) {
 			t.Errorf("docs/%s still restarts the registry by a fixed Deployment name", doc)
 		}
 		checkRotationWording(t, "docs/"+doc, text)
+		flat := strings.Join(strings.Fields(text), " ")
+		for _, want := range []string{"`AWS_SESSION_TOKEN` all reach it", "`KAFSCALE_S3_CREDENTIALS_DIR`", "without a restart", "kafscale.io/s3-credentials-checksum"} {
+			if !strings.Contains(flat, want) {
+				t.Errorf("docs/%s does not say %q about the registry credentials", doc, want)
+			}
+		}
+		if strings.Contains(flat, "no session token") {
+			t.Errorf("docs/%s still says the chart passes no session token to the registry", doc)
+		}
 	}
 	notes, err := os.ReadFile(filepath.Join(root, "docs", "releases", "v2.0.0.md"))
 	if err != nil {
@@ -59,6 +68,9 @@ func TestSchemaRegistryS3RotationRestartDocumented(t *testing.T) {
 		t.Fatal("docs/releases/v2.0.0.md has no #361 note about schemaRegistry.s3.credentialsSecret")
 	}
 	checkRotationWording(t, "docs/releases/v2.0.0.md", note)
+	if !strings.Contains(note, "no session token") {
+		t.Error("the v2.0.0 note describes the v2.0.0 chart, which passed no session token")
+	}
 }
 
 func checkRotationWording(t *testing.T, doc, text string) {
@@ -77,9 +89,6 @@ func checkRotationWording(t *testing.T, doc, text string) {
 	}
 	if !strings.Contains(text, "keeps using the old keys") || !strings.Contains(text, "revoked") || !strings.Contains(text, "expire") {
 		t.Errorf("%s does not say the registry keeps using the old keys until they are revoked or expire", doc)
-	}
-	if !strings.Contains(text, "no session token") {
-		t.Errorf("%s does not say the chart passes no session token to the registry", doc)
 	}
 }
 
