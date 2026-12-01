@@ -19,8 +19,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -71,17 +73,28 @@ type fileProvider struct {
 	dir     string
 	now     func() time.Time
 	refresh time.Duration
+	logf    func(format string, args ...any)
+
+	mu       sync.Mutex
+	lastGood *aws.Credentials
+	warned   bool
 }
 
-func (p fileProvider) Retrieve(context.Context) (aws.Credentials, error) {
-	lookup := func(key string) (string, bool) {
-		raw, err := os.ReadFile(filepath.Join(p.dir, key))
-		if err != nil {
-			return "", false
-		}
-		return string(raw), true
+func (p *fileProvider) read() (aws.Credentials, error) {
+	dir := p.dir
+	if resolved, err := filepath.EvalSymlinks(filepath.Join(p.dir, "..data")); err == nil {
+		dir = resolved
 	}
-	accessKey, secretKey, sessionToken := SelectCredentials(lookup)
+	values := map[string]string{}
+	for _, key := range []string{KafscaleAccessKey, KafscaleSecretKey, KafscaleSessionToken, AWSAccessKey, AWSSecretKey, AWSSessionToken} {
+		if raw, err := os.ReadFile(filepath.Join(dir, key)); err == nil {
+			values[key] = string(raw)
+		}
+	}
+	accessKey, secretKey, sessionToken := SelectCredentials(func(key string) (string, bool) {
+		v, ok := values[key]
+		return v, ok
+	})
 	if accessKey == "" || secretKey == "" {
 		return aws.Credentials{}, fmt.Errorf("no S3 access key and secret key in %s; expected files %s and %s or %s and %s", p.dir, AWSAccessKey, AWSSecretKey, KafscaleAccessKey, KafscaleSecretKey)
 	}
@@ -95,11 +108,34 @@ func (p fileProvider) Retrieve(context.Context) (aws.Credentials, error) {
 	}, nil
 }
 
+func (p *fileProvider) Retrieve(context.Context) (aws.Credentials, error) {
+	creds, err := p.read()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err == nil {
+		p.lastGood = &creds
+		p.warned = false
+		return creds, nil
+	}
+	if p.lastGood == nil {
+		return aws.Credentials{}, err
+	}
+	if !p.warned {
+		p.warned = true
+		if p.logf != nil {
+			p.logf("s3 credentials: reloading from %s failed, keeping the last good credentials: %v", p.dir, err)
+		}
+	}
+	kept := *p.lastGood
+	kept.Expires = p.now().Add(p.refresh)
+	return kept, nil
+}
+
 func FileCredentials(ctx context.Context, dir string) (aws.CredentialsProvider, error) {
 	if dir == "" {
 		return nil, errors.New("credentials directory is empty")
 	}
-	cache := aws.NewCredentialsCache(fileProvider{dir: dir, now: time.Now, refresh: CredentialsRefresh}, func(o *aws.CredentialsCacheOptions) {
+	cache := aws.NewCredentialsCache(&fileProvider{dir: dir, now: time.Now, refresh: CredentialsRefresh, logf: log.Printf}, func(o *aws.CredentialsCacheOptions) {
 		o.ExpiryWindow = 0
 	})
 	if _, err := cache.Retrieve(ctx); err != nil {

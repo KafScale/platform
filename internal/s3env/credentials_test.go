@@ -17,6 +17,7 @@ package s3env
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,7 +59,7 @@ func TestFileCredentialsReadStandardAWSNamesWithSessionToken(t *testing.T) {
 func TestFileCredentialsPickUpRotatedSecretWithoutRestart(t *testing.T) {
 	dir := t.TempDir()
 	writeCreds(t, dir, map[string]string{KafscaleAccessKey: "old-ak", KafscaleSecretKey: "old-sk"})
-	cache := aws.NewCredentialsCache(fileProvider{dir: dir, now: time.Now, refresh: 20 * time.Millisecond}, func(o *aws.CredentialsCacheOptions) {
+	cache := aws.NewCredentialsCache(&fileProvider{dir: dir, now: time.Now, refresh: 20 * time.Millisecond}, func(o *aws.CredentialsCacheOptions) {
 		o.ExpiryWindow = 0
 	})
 	first, err := cache.Retrieve(context.Background())
@@ -89,7 +90,7 @@ func TestFileCredentialsRefreshWithinAMinute(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	dir := t.TempDir()
 	writeCreds(t, dir, map[string]string{AWSAccessKey: "ak", AWSSecretKey: "sk"})
-	creds, err := fileProvider{dir: dir, now: func() time.Time { return now }, refresh: CredentialsRefresh}.Retrieve(context.Background())
+	creds, err := (&fileProvider{dir: dir, now: func() time.Time { return now }, refresh: CredentialsRefresh}).Retrieve(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,5 +127,57 @@ func TestSelectCredentialsPrecedence(t *testing.T) {
 				t.Fatalf("got %q %q", ak, tok)
 			}
 		})
+	}
+}
+
+func TestFileCredentialsReadThroughResolvedDataDir(t *testing.T) {
+	dir := t.TempDir()
+	current := filepath.Join(dir, "..2026_12_01_new")
+	if err := os.Mkdir(current, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCreds(t, current, map[string]string{AWSAccessKey: "new-ak", AWSSecretKey: "new-sk"})
+	if err := os.Symlink(filepath.Base(current), filepath.Join(dir, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	writeCreds(t, dir, map[string]string{AWSAccessKey: "stale-ak", AWSSecretKey: "stale-sk"})
+	creds, err := (&fileProvider{dir: dir, now: time.Now, refresh: CredentialsRefresh}).Retrieve(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds.AccessKeyID != "new-ak" || creds.SecretAccessKey != "new-sk" {
+		t.Fatalf("credentials = %q %q, want both keys from the resolved ..data directory", creds.AccessKeyID, creds.SecretAccessKey)
+	}
+}
+
+func TestFileCredentialsKeepLastGoodOnFailedRefresh(t *testing.T) {
+	dir := t.TempDir()
+	writeCreds(t, dir, map[string]string{AWSAccessKey: "key-id-1234", AWSSecretKey: "secret-5678"})
+	var logs []string
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	p := &fileProvider{dir: dir, now: func() time.Time { return now }, refresh: CredentialsRefresh, logf: func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}}
+	if _, err := p.Retrieve(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, AWSSecretKey)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		now = now.Add(time.Minute)
+		creds, err := p.Retrieve(context.Background())
+		if err != nil || creds.AccessKeyID != "key-id-1234" || creds.SecretAccessKey != "secret-5678" {
+			t.Fatalf("refresh %d: %q %v, want the last good credentials", i, creds.AccessKeyID, err)
+		}
+		if !creds.Expires.Equal(now.Add(CredentialsRefresh)) {
+			t.Fatalf("kept credentials expire at %v", creds.Expires)
+		}
+	}
+	if len(logs) != 1 {
+		t.Fatalf("logs = %q, want exactly one line", logs)
+	}
+	if strings.Contains(logs[0], "key-id-1234") || strings.Contains(logs[0], "secret-5678") {
+		t.Fatalf("log leaks a credential: %q", logs[0])
 	}
 }
