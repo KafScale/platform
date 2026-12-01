@@ -39,7 +39,18 @@ type ignoringS3 struct {
 }
 
 func (s *ignoringS3) UploadIndexIfAbsent(ctx context.Context, key string, body []byte) error {
-	return s.UploadIndex(ctx, key, body)
+	return overwriteIndex(ctx, s.MemoryS3Client, key, body)
+}
+
+func overwriteIndex(ctx context.Context, m *storage.MemoryS3Client, key string, body []byte) error {
+	for {
+		if err := m.DeleteIndex(ctx, key); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return err
+		}
+		if err := m.UploadIndex(ctx, key, body); !errors.Is(err, storage.ErrPreconditionFailed) {
+			return err
+		}
+	}
 }
 
 type conflictS3 struct {
