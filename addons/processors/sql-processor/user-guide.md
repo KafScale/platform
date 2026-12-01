@@ -329,7 +329,11 @@ failed check, closes the client connection and logs the error in the proxy. The
 proxy never falls back to plain text. The executor must serve TLS, so set
 `tls.existingSecret` too; the chart refuses to render without it. The chart
 upstream address is `<fullname>-executor`, so the executor certificate needs
-that DNS name. The proxy reads the CA file at startup and fails to start when
+a DNS SAN for that short Service name. The cluster FQDN alone is not enough.
+Also add `<fullname>-executor.<namespace>.svc.cluster.local` if clients use
+`sslmode=verify-full` with the FQDN, or if you override
+`KAFSQL_PROXY_UPSTREAMS` to that host; the proxy checks the host of the
+address it dials. The proxy reads the CA file at startup and fails to start when
 it is missing or holds no certificate, so a rotated CA Secret needs
 `kubectl rollout restart` of the proxy, like the executor TLS Secret.
 
@@ -464,6 +468,10 @@ Helm values:
 For TLS, create the Secrets from your PEM files, for example
 `kubectl -n kafscale create secret tls kafsql-tls --cert=tls.crt --key=tls.key`,
 and set `tls.existingSecret` or `proxy.tls.existingSecret` to their names.
+The executor certificate must include a DNS SAN for `<fullname>-executor` when
+`proxy.upstreamTLS.enabled` is true. Create the CA Secret with
+`kubectl -n kafscale create secret generic kafsql-executor-ca --from-file=ca.crt=ca.crt`
+and set `proxy.upstreamTLS.caSecret.name` to its name.
 
 Keep S3 keys in a Kubernetes Secret and point `envFromSecret` at it.
 The Secret needs `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Do not pass

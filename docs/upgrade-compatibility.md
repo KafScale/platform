@@ -113,7 +113,13 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
   `proxy.upstreamTLS.caSecret` (`KAFSQL_PROXY_UPSTREAM_CA_FILE`); with it the
   proxy checks the executor certificate and never falls back to plain text.
   Without it, an executor with both `tls.existingSecret` and a password refuses
-  the proxy with `FATAL 28000`. See the SQL processor user guide.
+  the proxy with `FATAL 28000`. The chart upstream address is
+  `<fullname>-executor`, so the executor certificate needs a DNS SAN for that
+  short Service name. The cluster FQDN alone is not enough. Also add
+  `<fullname>-executor.<namespace>.svc.cluster.local` if clients use
+  `sslmode=verify-full` with the FQDN, or if you override
+  `KAFSQL_PROXY_UPSTREAMS` to that host; the proxy checks the host of the
+  address it dials. See the SQL processor user guide.
 
 ## Upgrading from v2.0.1 to v2.1.0
 
