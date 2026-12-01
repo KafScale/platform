@@ -74,12 +74,19 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
 - Index objects are written with `If-None-Match: *`, like segments. A write
   that finds an index with other bytes fails and fences the partition log
   instead of overwriting it. A retry that finds the same bytes succeeds.
+  Custom storage.S3Client implementations must make UploadIndex a create-only
+  write: return storage.ErrPreconditionFailed when the key holds other bytes,
+  and nil when it holds the same bytes.
   S3 errors with the code `ObjectLockedByBucketPolicy` are now reported as
   `object locked by bucket policy`.
 - Buckets with Object Lock or a policy that denies deletes can set
   `operator.s3Probe.skipDelete` (`KAFSCALE_S3_PROBE_SKIP_DELETE`) and
   `operator.s3Probe.prefix` (`KAFSCALE_S3_PROBE_PREFIX`). The operator snapshot
-  access probe now writes a new `access-probe-<random>.txt` key on every check.
+  access probe now writes a new `access-probe-<random>.txt` key on every check,
+  without a write condition. With skipDelete or Object Lock the probe objects
+  stay. Add a bucket lifecycle rule that expires objects under
+  `<prefix>/<namespace>/<cluster>/health/` and under the broker probe prefix
+  (`__health/` by default) after one day.
 - The schema registry chart now loads the whole
   `schemaRegistry.s3.credentialsSecret` with `envFrom`, mounts it, and reads
   rotated keys without a restart. Every key in that Secret becomes an env var
@@ -88,7 +95,10 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
   `kafscale.io/s3-credentials-checksum` annotation, so the upgrade rolls the
   registry once.
 - `console.lfs.s3.accessKey` and `console.lfs.s3.secretKey` are deprecated.
-  Use `console.lfs.s3.credentialsSecret`.
+  Use `console.lfs.s3.credentialsSecret`. The console chart loads the whole
+  console.lfs.s3.credentialsSecret with envFrom, so keep only S3 credentials in
+  it. The console pod template gains a kafscale.io/s3-credentials-checksum
+  annotation, so the upgrade rolls the console once when the Secret is set.
 - The Iceberg processor chart default for `config.schema.registry.base_url` is
   now empty. Releases that relied on the example URL must set it. The pod
   template gains `checksum/config` and, with referenced Secrets,
@@ -96,7 +106,8 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
 - The SQL processor answers an `SSLRequest` with `N`, or upgrades to TLS when
   `server.tls` is set, and can require a password. With
   `KAFSQL_METADATA_DISCOVERY=s3` it no longer lists generation folders such as
-  `orders@1` as topics. See the SQL processor user guide.
+  `orders@1` as topics. A rotated TLS Secret needs kubectl rollout restart.
+  See the SQL processor user guide.
 
 ## Upgrading from v2.0.1 to v2.1.0
 
