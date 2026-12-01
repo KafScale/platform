@@ -148,6 +148,8 @@ type ProxyConfig struct {
 	CacheMaxEntries int            `yaml:"cache_max_entries"`
 	ACL             ProxyACLConfig `yaml:"acl"`
 	TLS             TLSConfig      `yaml:"tls"`
+	UpstreamTLS     bool           `yaml:"-"`
+	UpstreamCAFile  string         `yaml:"-"`
 }
 
 type ProxyACLConfig struct {
@@ -204,6 +206,9 @@ func Load(path string) (Config, error) {
 
 	applyDefaults(&cfg)
 	applyEnvOverrides(&cfg)
+	if err := applyUpstreamTLSEnv(&cfg.Proxy); err != nil {
+		return Config{}, err
+	}
 
 	if cfg.S3.Bucket == "" {
 		return Config{}, fmt.Errorf("s3.bucket is required")
@@ -377,6 +382,21 @@ func applyEnvOverrides(cfg *Config) {
 	setCSV(&cfg.Proxy.ACL.Deny, "KAFSQL_PROXY_ACL_DENY")
 	setString(&cfg.Proxy.TLS.CertFile, "KAFSQL_PROXY_TLS_CERT_FILE")
 	setString(&cfg.Proxy.TLS.KeyFile, "KAFSQL_PROXY_TLS_KEY_FILE")
+	setString(&cfg.Proxy.UpstreamCAFile, "KAFSQL_PROXY_UPSTREAM_CA_FILE")
+}
+
+func applyUpstreamTLSEnv(proxy *ProxyConfig) error {
+	if val, ok := os.LookupEnv("KAFSQL_PROXY_UPSTREAM_TLS"); ok {
+		parsed, err := strconv.ParseBool(val)
+		if err != nil {
+			return fmt.Errorf("KAFSQL_PROXY_UPSTREAM_TLS must be true or false, got %q", val)
+		}
+		proxy.UpstreamTLS = parsed
+	}
+	if proxy.UpstreamCAFile != "" && !proxy.UpstreamTLS {
+		return fmt.Errorf("KAFSQL_PROXY_UPSTREAM_CA_FILE is set but KAFSQL_PROXY_UPSTREAM_TLS is not true")
+	}
+	return nil
 }
 
 func validateTLS(name string, tls TLSConfig) error {

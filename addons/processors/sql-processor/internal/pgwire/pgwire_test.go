@@ -174,3 +174,25 @@ func writeSelfSigned(t *testing.T) (string, string) {
 	}
 	return certFile, keyFile
 }
+
+func TestLoadClientTLS(t *testing.T) {
+	cfg, err := LoadClientTLS("")
+	if err != nil || cfg.RootCAs != nil || cfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("no ca file: cfg=%+v err=%v", cfg, err)
+	}
+	if _, err := LoadClientTLS(filepath.Join(t.TempDir(), "absent.crt")); err == nil {
+		t.Fatal("a missing ca file must fail")
+	}
+	junk := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(junk, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadClientTLS(junk); err == nil {
+		t.Fatal("a ca file without certificates must fail")
+	}
+	certFile, _ := writeSelfSigned(t)
+	cfg, err = LoadClientTLS(certFile)
+	if err != nil || cfg.RootCAs == nil || cfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("valid ca file: cfg=%+v err=%v", cfg, err)
+	}
+}

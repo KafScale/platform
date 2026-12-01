@@ -231,3 +231,36 @@ func TestLoadRejectsIncompleteTLSAndAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadProxyUpstreamTLSFromEnv(t *testing.T) {
+	t.Setenv("KAFSQL_S3_BUCKET", "b")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxy.UpstreamTLS || cfg.Proxy.UpstreamCAFile != "" {
+		t.Fatalf("upstream tls must be off by default: %+v", cfg.Proxy)
+	}
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_TLS", "true")
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_CA_FILE", "/etc/kafsql/upstream-ca/ca.crt")
+	cfg, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Proxy.UpstreamTLS || cfg.Proxy.UpstreamCAFile != "/etc/kafsql/upstream-ca/ca.crt" {
+		t.Fatalf("upstream tls = %+v", cfg.Proxy)
+	}
+}
+
+func TestLoadRejectsAnUnreadableUpstreamTLSSetting(t *testing.T) {
+	t.Setenv("KAFSQL_S3_BUCKET", "b")
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_TLS", "yes please")
+	if _, err := Load(""); err == nil {
+		t.Fatal("a value that is not a boolean must fail instead of turning upstream TLS off")
+	}
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_TLS", "false")
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_CA_FILE", "/etc/kafsql/upstream-ca/ca.crt")
+	if _, err := Load(""); err == nil {
+		t.Fatal("a CA file without upstream TLS must fail")
+	}
+}

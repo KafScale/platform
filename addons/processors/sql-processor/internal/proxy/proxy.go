@@ -39,6 +39,7 @@ type Server struct {
 
 	rrCounter               uint32
 	tlsConfig               *tls.Config
+	upstreamTLS             *tls.Config
 	warnedPlaintextPassword atomic.Bool
 	dialer                  func(ctx context.Context, addr string) (net.Conn, error)
 }
@@ -68,6 +69,13 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("proxy tls: %w", err)
 	}
 	s.tlsConfig = tlsConfig
+	if s.cfg.UpstreamTLS {
+		upstreamTLS, err := pgwire.LoadClientTLS(s.cfg.UpstreamCAFile)
+		if err != nil {
+			return fmt.Errorf("proxy upstream tls: %w", err)
+		}
+		s.upstreamTLS = upstreamTLS
+	}
 	ln, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("proxy listen: %w", err)
@@ -213,7 +221,24 @@ func (s *Server) dialUpstream(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dial upstream %s: %w", addr, err)
 	}
-	return conn, nil
+	if s.upstreamTLS == nil {
+		return conn, nil
+	}
+	_ = conn.SetDeadline(time.Now().Add(pgwire.StartupTimeout))
+	tlsConn, err := pgwire.ClientTLS(ctx, conn, s.upstreamTLS, upstreamHost(addr))
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("upstream %s: %w", addr, err)
+	}
+	return tlsConn, nil
+}
+
+func upstreamHost(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return host
 }
 
 func sendStartup(conn net.Conn, startup *pgproto3.StartupMessage) error {
