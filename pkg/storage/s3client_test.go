@@ -507,7 +507,7 @@ func TestAWSUploadIndexDoesNotOverwrite(t *testing.T) {
 	}
 	oldBackoff := indexVerifyBackoff
 	t.Cleanup(func() { indexVerifyBackoff = oldBackoff })
-	indexVerifyBackoff = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	indexVerifyBackoff = []time.Duration{time.Millisecond, time.Millisecond}
 	api.getErrs = []error{errors.New("slow down")}
 	if err := client.UploadIndex(context.Background(), "k", []byte("v")); err != nil {
 		t.Fatalf("GET failing once and then returning the same bytes gave %v", err)

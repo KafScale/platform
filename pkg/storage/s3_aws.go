@@ -169,7 +169,7 @@ func (c *awsS3Client) UploadSegment(ctx context.Context, key string, body []byte
 	return c.put(ctx, key, body, true, "")
 }
 
-var indexVerifyBackoff = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
+var indexVerifyBackoff = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
 
 func (c *awsS3Client) UploadIndex(ctx context.Context, key string, body []byte) error {
 	err := c.put(ctx, key, body, true, "")
@@ -177,7 +177,7 @@ func (c *awsS3Client) UploadIndex(ctx context.Context, key string, body []byte) 
 		return err
 	}
 	retried := false
-	for i, wait := range indexVerifyBackoff {
+	for i := 0; i <= len(indexVerifyBackoff); i++ {
 		existing, getErr := c.DownloadIndexObject(ctx, key)
 		switch {
 		case getErr == nil && bytes.Equal(existing.Body, body):
@@ -194,13 +194,12 @@ func (c *awsS3Client) UploadIndex(ctx context.Context, key string, body []byte) 
 				return err
 			}
 		}
-		if i == len(indexVerifyBackoff)-1 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("put object %s: %w: %w", key, err, ctx.Err())
-		case <-time.After(wait):
+		if i < len(indexVerifyBackoff) {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("put object %s: %w: %w", key, err, ctx.Err())
+			case <-time.After(indexVerifyBackoff[i]):
+			}
 		}
 	}
 	return err
