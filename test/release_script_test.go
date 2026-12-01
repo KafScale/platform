@@ -96,6 +96,12 @@ func (f *releaseFixture) write(path, content string) {
 	}
 }
 
+func (f *releaseFixture) setMainChartVersion(version string) {
+	path := "deploy/helm/kafscale/Chart.yaml"
+	f.write(path, regexp.MustCompile(`(?m)^version: .*$`).ReplaceAllString(f.read(path), "version: "+version))
+	f.git(f.dir, "commit", "-am", "main chart version")
+}
+
 func (f *releaseFixture) read(path string) string {
 	f.t.Helper()
 	data, err := os.ReadFile(filepath.Join(f.dir, path))
@@ -192,6 +198,23 @@ func TestReleaseScriptRejects(t *testing.T) {
 			f.write(path, regexp.MustCompile(`(?m)^version: .*$`).ReplaceAllString(f.read(path), "version: 0.3"))
 			f.git(f.dir, "commit", "-am", "short version")
 		}},
+		{"short_main_version", "v2.1.1", "Chart version in deploy/helm/kafscale/Chart.yaml must match X.Y.Z, got: 2.1", func(f *releaseFixture) {
+			f.setMainChartVersion("2.1")
+		}},
+		{"prerelease_main_version", "v2.1.1", "must match X.Y.Z, got: 2.1.1-rc1", func(f *releaseFixture) {
+			f.setMainChartVersion("2.1.1-rc1")
+		}},
+		{"empty_main_version", "v2.1.1", "must match X.Y.Z, got: ", func(f *releaseFixture) {
+			f.setMainChartVersion("")
+		}},
+		{"no_processor_charts", "v2.1.1", "No processor charts found", func(f *releaseFixture) {
+			f.git(f.dir, "rm", "-q", "-r", "addons/processors/iceberg-processor/deploy", "addons/processors/sql-processor/deploy", "addons/processors/skeleton/deploy")
+			f.git(f.dir, "commit", "-m", "no charts")
+		}},
+		{"no_processor_modules", "v2.1.1", "No processor go.mod files found", func(f *releaseFixture) {
+			f.git(f.dir, "rm", "-q", "addons/processors/iceberg-processor/go.mod", "addons/processors/sql-processor/go.mod", "addons/processors/skeleton/go.mod")
+			f.git(f.dir, "commit", "-m", "no modules")
+		}},
 		{"dirty_tree", "v2.1.1", "Working tree is dirty", func(f *releaseFixture) {
 			f.write("untracked.txt", "x\n")
 		}},
@@ -202,6 +225,7 @@ func TestReleaseScriptRejects(t *testing.T) {
 				tc.setup(f)
 			}
 			head := f.git(f.dir, "rev-parse", "HEAD")
+			chartBefore := f.read("deploy/helm/kafscale/Chart.yaml")
 			out, err := f.release(tc.tag)
 			if err == nil || !strings.Contains(out, tc.message) {
 				t.Fatalf("release %s: err=%v\n%s", tc.tag, err, out)
@@ -209,7 +233,10 @@ func TestReleaseScriptRejects(t *testing.T) {
 			if branch := f.git(f.dir, "branch", "--show-current"); branch != "main" || f.git(f.dir, "rev-parse", "HEAD") != head {
 				t.Fatalf("failed release moved to %s", branch)
 			}
-			if chart := f.read("deploy/helm/kafscale/Chart.yaml"); chart != f.files["deploy/helm/kafscale/Chart.yaml"] {
+			if branches := f.git(f.dir, "branch", "--list", "prep-*"); branches != "" {
+				t.Fatalf("failed release created %s", branches)
+			}
+			if chart := f.read("deploy/helm/kafscale/Chart.yaml"); chart != chartBefore {
 				t.Fatalf("failed release changed the chart:\n%s", chart)
 			}
 		})

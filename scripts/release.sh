@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 set -euo pipefail
+shopt -s nullglob
 
 usage() {
   cat <<'EOF'
@@ -61,6 +62,7 @@ fi
 chart_version="${tag#v}"
 main_chart="deploy/helm/kafscale/Chart.yaml"
 addon_charts=(addons/processors/*/deploy/helm/*/Chart.yaml)
+modfiles=(addons/processors/*/go.mod)
 branch="prep-${tag}"
 release_file="docs/releases/${tag}.md"
 
@@ -74,7 +76,22 @@ rewrite() {
   printf '%s\n' "$updated" > "$file"
 }
 
+if [[ ${#addon_charts[@]} -eq 0 ]]; then
+  echo "No processor charts found under addons/processors." >&2
+  exit 1
+fi
+
+if [[ ${#modfiles[@]} -eq 0 ]]; then
+  echo "No processor go.mod files found under addons/processors." >&2
+  exit 1
+fi
+
 current_chart_version="$(chart_field "$main_chart" version)"
+if [[ ! "$current_chart_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Chart version in $main_chart must match X.Y.Z, got: $current_chart_version" >&2
+  exit 1
+fi
+
 if [[ "$current_chart_version" == "$chart_version" || "$(printf '%s\n%s\n' "$current_chart_version" "$chart_version" | sort -V | tail -n 1)" != "$chart_version" ]]; then
   echo "Chart version $chart_version must be newer than the current $current_chart_version in $main_chart." >&2
   exit 1
@@ -108,7 +125,6 @@ for i in "${!addon_charts[@]}"; do
   rewrite "${addon_charts[$i]}" "s/^version: .*/version: ${addon_chart_versions[$i]}/; s/^appVersion: .*/appVersion: \"${tag}\"/"
 done
 
-modfiles=(addons/processors/*/go.mod)
 for modfile in "${modfiles[@]}"; do
   rewrite "$modfile" "s|(github.com/KafScale/platform/v2) v[0-9]+\.[0-9]+\.[0-9]+|\\1 ${tag}|g"
 done
