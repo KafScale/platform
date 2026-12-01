@@ -216,6 +216,16 @@ kubectl -n kafscale create secret generic kafscale-s3 \
 
 **Note:** Replace `<ACCOUNT_ID>` with your Cloudflare account ID.
 
+### Etcd snapshots on R2
+
+Operator-managed etcd snapshots go to the same R2 bucket, endpoint and token
+under `_kafscale/etcd-snapshots/<namespace>/<cluster>/`, so R2 needs no extra
+operator settings. R2 answers `NotImplemented` to bucket versioning and to the
+public access block, so `operator.etcdSnapshot.protectBucket` has no effect on
+R2. The snapshot Job logs that and still uploads. R2 does not support SSE-KMS,
+so leave `spec.s3.kmsKeyArn` empty. See
+[Etcd snapshot bucket protection](#etcd-snapshot-bucket-protection).
+
 ---
 
 ## Backblaze B2
@@ -421,6 +431,33 @@ Place your storage in the same region as your Kubernetes cluster. KafScale's ~50
 ### Bucket Lifecycle
 
 KafScale manages segment files in `.kfs` format. Configure bucket lifecycle policies carefully. Avoid auto-deletion rules that could remove active segments.
+
+### Etcd Snapshots
+
+The operator stores managed etcd snapshots in the cluster bucket under
+`_kafscale/etcd-snapshots/<namespace>/<cluster>/` with the cluster endpoint and
+credentials. A separate bucket is optional. Lifecycle rules that cover the
+whole bucket also apply to snapshots. See
+[Snapshot storage](operations.md#snapshot-storage).
+
+### Etcd Snapshot Bucket Protection
+
+`operator.etcdSnapshot.protectBucket` (`KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET=1`)
+asks the provider to apply the public access block before each snapshot
+upload. It also enables bucket versioning, but only for a separate snapshot
+bucket. With the default shared bucket, versioning stays off so deleted
+segments do not pile up as billed noncurrent versions.
+
+| Provider | Bucket versioning | Public access block |
+|----------|-------------------|---------------------|
+| AWS S3 | Supported | Supported |
+| MinIO | Supported | Not checked |
+| Cloudflare R2 | `NotImplemented` | `NotImplemented` |
+| Other providers | Not checked | Not checked |
+
+A `NotImplemented` answer to bucket versioning is logged and the snapshot is
+still uploaded. Any other versioning error fails the snapshot Job. Errors from
+the public access block are always logged and skipped.
 
 ### Testing Your Backend
 

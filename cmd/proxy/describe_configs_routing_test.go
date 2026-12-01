@@ -191,7 +191,21 @@ func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
 						result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{{Name: "retention.ms", Value: kmsg.StringPtr("1000")}}
 					}
 				} else if resource.ResourceName != "" {
-					result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{{Name: "advertised.listeners", Value: kmsg.StringPtr("INTERNAL://internal-broker:9092,EXTERNAL://internal-broker:9093")}}
+					result.Configs = []kmsg.DescribeConfigsResponseResourceConfig{
+						{
+							Name:  "advertised.listeners",
+							Value: kmsg.StringPtr("INTERNAL://internal-broker:9092,EXTERNAL://internal-broker:9093"),
+							ConfigSynonyms: []kmsg.DescribeConfigsResponseResourceConfigConfigSynonym{
+								{Name: "advertised.listeners", Value: kmsg.StringPtr("internal-broker:9092")},
+								{Name: "advertised.listeners", Value: nil},
+							},
+						},
+						{
+							Name:           "listeners",
+							Value:          kmsg.StringPtr("PLAINTEXT://internal-broker:9092"),
+							ConfigSynonyms: []kmsg.DescribeConfigsResponseResourceConfigConfigSynonym{{Name: "listeners", Value: kmsg.StringPtr("PLAINTEXT://internal-broker:9092")}},
+						},
+					}
 				}
 				response.Resources = append(response.Resources, result)
 			}
@@ -246,8 +260,16 @@ func TestDescribeConfigsBatchesTopicsAndDefaults(t *testing.T) {
 				t.Fatal(result)
 			}
 			if result.ResourceType == kmsg.ConfigResourceTypeBroker && result.ResourceName == "0" {
-				if len(result.Configs) != 1 || result.Configs[0].Value == nil || *result.Configs[0].Value != "INTERNAL://public.example:19092,EXTERNAL://public.example:19092" {
+				if len(result.Configs) != 2 || result.Configs[0].Value == nil || *result.Configs[0].Value != "INTERNAL://public.example:19092,EXTERNAL://public.example:19092" {
 					t.Fatalf("backend listener leaked: %+v", result)
+				}
+				synonyms := result.Configs[0].ConfigSynonyms
+				if len(synonyms) != 2 || synonyms[0].Value == nil || *synonyms[0].Value != "PLAINTEXT://public.example:19092" || synonyms[1].Value != nil {
+					t.Fatalf("backend listener leaked through synonyms: %+v", synonyms)
+				}
+				other := result.Configs[1]
+				if *other.Value != "PLAINTEXT://internal-broker:9092" || *other.ConfigSynonyms[0].Value != "PLAINTEXT://internal-broker:9092" {
+					t.Fatalf("only advertised.listeners is rewritten: %+v", other)
 				}
 			}
 		}

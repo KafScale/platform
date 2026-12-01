@@ -99,12 +99,16 @@ func TestCreateTopicsVersionedDefaults(t *testing.T) {
 						if result.NumPartitions != tc.want || result.ReplicationFactor != 1 || result.ConfigErrorCode != 0 {
 							t.Fatal(result)
 						}
-						expectedConfigs := map[string]string{"retention.ms": "-1", "retention.bytes": "-1", "segment.bytes": strconv.FormatInt(int64(h.segmentBytes), 10)}
+						expectedConfigs := map[string]string{
+							"cleanup.policy": "delete", "compression.type": "producer", "message.timestamp.type": "CreateTime", "min.insync.replicas": "1",
+							"retention.ms": "-1", "retention.bytes": "-1", "segment.bytes": strconv.FormatInt(int64(h.segmentBytes), 10),
+						}
+						readOnly := map[string]bool{"cleanup.policy": true, "compression.type": true, "message.timestamp.type": true, "min.insync.replicas": true}
 						if len(result.Configs) != len(expectedConfigs) {
 							t.Fatal(result.Configs)
 						}
 						for _, cfg := range result.Configs {
-							if cfg.Value == nil || *cfg.Value != expectedConfigs[cfg.Name] || cfg.Source != int8(kmsg.ConfigSourceDefaultConfig) || cfg.ReadOnly || cfg.IsSensitive {
+							if cfg.Value == nil || *cfg.Value != expectedConfigs[cfg.Name] || cfg.Source != int8(kmsg.ConfigSourceDefaultConfig) || cfg.ReadOnly != readOnly[cfg.Name] || cfg.IsSensitive {
 								t.Fatal(cfg)
 							}
 						}
@@ -217,7 +221,7 @@ func TestCreateTopicsReportsWrittenConfigs(t *testing.T) {
 			req.ValidateOnly = dry
 			req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: "created", NumPartitions: -1, ReplicationFactor: -1}}
 			result := createTopicsWireResponse(t, h, 7, req).Topics[0]
-			if result.ErrorCode != 0 || result.ConfigErrorCode != 0 || result.NumPartitions != 1 || result.ReplicationFactor != 1 || len(result.Configs) != 3 || store.reads != 0 {
+			if result.ErrorCode != 0 || result.ConfigErrorCode != 0 || result.NumPartitions != 1 || result.ReplicationFactor != 1 || len(result.Configs) != 7 || store.reads != 0 {
 				t.Fatal(result, store.reads)
 			}
 		})
@@ -340,13 +344,21 @@ func TestCreateTopicsConfigOverrides(t *testing.T) {
 				}
 			}
 			if version >= 5 {
-				want := map[string]string{"retention.ms": "60000", "retention.bytes": "10000", "segment.bytes": "1024"}
+				want := map[string]string{
+					"cleanup.policy": "delete", "compression.type": "producer", "message.timestamp.type": "CreateTime", "min.insync.replicas": "1",
+					"retention.ms": "60000", "retention.bytes": "10000", "segment.bytes": "1024",
+				}
 				for _, cfg := range result.Configs {
-					if cfg.Value == nil || *cfg.Value != want[cfg.Name] {
+					stored := cfg.Name == "retention.ms" || cfg.Name == "retention.bytes" || cfg.Name == "segment.bytes"
+					source := int8(kmsg.ConfigSourceDefaultConfig)
+					if stored {
+						source = int8(kmsg.ConfigSourceDynamicTopicConfig)
+					}
+					if cfg.Value == nil || *cfg.Value != want[cfg.Name] || cfg.Source != source || cfg.ReadOnly == stored {
 						t.Fatalf("resolved config: %+v", cfg)
 					}
 				}
-				if len(result.Configs) != 3 {
+				if len(result.Configs) != len(want) {
 					t.Fatal(result)
 				}
 			}
@@ -500,6 +512,7 @@ func TestCreateTopicsAcceptsStreamsRepartitionConfigs(t *testing.T) {
 	for _, configs := range [][]kmsg.CreateTopicsRequestTopicConfig{
 		createTopicConfigs("cleanup.policy", "delete", "segment.bytes", "52428800", "retention.ms", "-1", "message.timestamp.type", "CreateTime"),
 		createTopicConfigs("cleanup.policy", "delete", "message.timestamp.type", "CreateTime", "min.insync.replicas", "2"),
+		createTopicConfigs("compression.type", " producer "),
 	} {
 		for _, dry := range []bool{false, true} {
 			store := metadata.NewInMemoryStore(defaultMetadata())
@@ -516,7 +529,7 @@ func TestCreateTopicsAcceptsStreamsRepartitionConfigs(t *testing.T) {
 			for _, config := range result.Configs {
 				reported[config.Name] = *config.Value
 			}
-			if _, ok := reported["cleanup.policy"]; ok || len(reported) != 3 {
+			if len(reported) != 7 || reported["cleanup.policy"] != "delete" || reported["compression.type"] != "producer" || reported["min.insync.replicas"] != "1" {
 				t.Fatal(reported)
 			}
 		}
@@ -534,6 +547,9 @@ func TestCreateTopicsRejectsUnsupportedCompatibilityConfigs(t *testing.T) {
 		{"message.timestamp.type", "LogAppendTime", "KafScale stores CreateTime"},
 		{"min.insync.replicas", "0", "at least 1"},
 		{"min.insync.replicas", "two", "at least 1"},
+		{"compression.type", "gzip", "only producer is accepted"},
+		{"compression.type", "", "only producer is accepted"},
+		{"compression.type", "PRODUCER", "only producer is accepted"},
 	} {
 		for _, dry := range []bool{false, true} {
 			store := metadata.NewInMemoryStore(defaultMetadata())

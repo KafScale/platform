@@ -58,13 +58,16 @@ type ClusterReconciler struct {
 	Client    client.Client
 	Scheme    *runtime.Scheme
 	Publisher *SnapshotPublisher
+
+	snapshotAccess *snapshotAccessCache
 }
 
 func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *ClusterReconciler {
 	return &ClusterReconciler{
-		Client:    mgr.GetClient(),
-		Scheme:    mgr.GetScheme(),
-		Publisher: publisher,
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		Publisher:      publisher,
+		snapshotAccess: &snapshotAccessCache{},
 	}
 }
 
@@ -72,6 +75,9 @@ func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *Clust
 func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var cluster kafscalev1.KafscaleCluster
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.snapshotAccess.forget(req.String())
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 

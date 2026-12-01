@@ -46,4 +46,5 @@ const (
 	NOT_LEADER_OR_FOLLOWER       int16 = 6
 	NOT_COORDINATOR              int16 = 16
 	KAFKA_STORAGE_ERROR          int16 = 56
+	SECURITY_DISABLED            int16 = 54
 )

@@ -95,6 +95,8 @@ func adminAPIName(apiKey int16) string {
 		return "DescribeConfigs"
 	case protocol.APIKeyAlterConfigs:
 		return "AlterConfigs"
+	case protocol.APIKeyDescribeAcls:
+		return "DescribeAcls"
 	default:
 		return fmt.Sprintf("api_%d", apiKey)
 	}

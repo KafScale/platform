@@ -297,7 +297,7 @@ To stay Kafka-compatible we track every protocol key + version that upstream exp
 | 26 | EndTxn | 3 | ❌ Transactions out of scope |
 | 27 | WriteTxnMarkers | 0 | ❌ Transactions out of scope |
 | 28 | TxnOffsetCommit | 3 | ❌ Transactions out of scope |
-| 29 | DescribeAcls | 1 | ❌ Not supported |
+| 29 | DescribeAcls | 3 | ✅ Implemented (v0-3), read-only |
 | 30 | CreateAcls | 1 | ❌ Not supported |
 | 31 | DeleteAcls | 1 | ❌ Not supported |
 | 32 | DescribeConfigs | 4 | ✅ Implemented |

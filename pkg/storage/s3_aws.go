@@ -233,16 +233,7 @@ func (c *awsS3Client) put(ctx context.Context, key string, body []byte, ifAbsent
 			return fmt.Errorf("put object %s: %w: %w", key, cond, err)
 		}
 		if isBucketMissingErr(err) {
-			if ensureErr := c.EnsureBucket(ctx); ensureErr == nil {
-				if _, retryErr := c.api.PutObject(ctx, input); retryErr == nil {
-					return nil
-				} else {
-					err = retryErr
-				}
-			}
-		}
-		if cond := conditionalErr(err); conditional && cond != nil {
-			return fmt.Errorf("put object %s: %w: %w", key, cond, err)
+			return fmt.Errorf("put object %s: bucket %s does not exist: %w", key, c.bucket, err)
 		}
 		return fmt.Errorf("put object %s: %w", key, err)
 	}
@@ -364,9 +355,7 @@ func (c *awsS3Client) ListSegments(ctx context.Context, prefix string) ([]S3Obje
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
 			if isBucketMissingErr(err) {
-				if ensureErr := c.EnsureBucket(ctx); ensureErr == nil {
-					return []S3Object{}, nil
-				}
+				return nil, fmt.Errorf("list objects %s: bucket %s does not exist: %w", prefix, c.bucket, err)
 			}
 			return nil, fmt.Errorf("list objects %s: %w", prefix, err)
 		}

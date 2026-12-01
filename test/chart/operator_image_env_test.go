@@ -154,3 +154,47 @@ func TestOperatorEtcdAndSnapshotImageEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestOperatorEtcdSnapshotValuesEnv(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	chart := filepath.Join("..", "..", "deploy", "helm", "kafscale")
+	names := []string{
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE",
+	}
+	if got := envMap(renderOperatorDeployment(t, chart), names...); len(got) != 0 {
+		t.Fatalf("defaults must leave snapshot env unset so the operator uses the cluster S3 target, got %v", got)
+	}
+	values := filepath.Join(t.TempDir(), "snapshot-values.yaml")
+	body := "operator:\n" +
+		"  etcdSnapshot:\n" +
+		"    bucket: kafscale-etcd-backups\n" +
+		"    prefix: backups/etcd\n" +
+		"    endpoint: https://account.r2.cloudflarestorage.com\n" +
+		"    createBucket: true\n" +
+		"    protectBucket: true\n" +
+		"    schedule: \"*/30 * * * *\"\n"
+	if err := os.WriteFile(values, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := envMap(renderOperatorDeployment(t, chart, "--values", values), names...)
+	want := map[string]string{
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_BUCKET":         "kafscale-etcd-backups",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX":         "backups/etcd",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_S3_ENDPOINT":    "https://account.r2.cloudflarestorage.com",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET":  "1",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET": "1",
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_SCHEDULE":       "*/30 * * * *",
+	}
+	for name, value := range want {
+		if got[name] != value {
+			t.Errorf("%s = %q, want %q", name, got[name], value)
+		}
+	}
+}

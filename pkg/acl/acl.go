@@ -17,6 +17,8 @@ package acl
 
 import "strings"
 
+const AnonymousPrincipal = "anonymous"
+
 type Action string
 
 type Resource string
@@ -92,7 +94,7 @@ func (a *Authorizer) Allows(principal string, action Action, resource Resource, 
 	}
 	principal = strings.TrimSpace(principal)
 	if principal == "" {
-		principal = "anonymous"
+		principal = AnonymousPrincipal
 	}
 	rules, ok := a.principals[principal]
 	if !ok {

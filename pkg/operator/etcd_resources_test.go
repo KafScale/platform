@@ -169,7 +169,7 @@ func TestEnsureEtcdEnvOverrides(t *testing.T) {
 	if got := envValue(env, "SNAPSHOT_BUCKET"); got != "snap-bucket" {
 		t.Fatalf("expected snapshot bucket override, got %q", got)
 	}
-	if got := envValue(env, "SNAPSHOT_PREFIX"); got != "snap-prefix" {
+	if got := envValue(env, "SNAPSHOT_PREFIX"); got != "snap-prefix/default/override" {
 		t.Fatalf("expected snapshot prefix override, got %q", got)
 	}
 	if got := envValue(env, "AWS_ENDPOINT_URL"); got != "http://minio.local" {
@@ -585,8 +585,8 @@ func TestSnapshotDownloadUsesAWSCLITimeouts(t *testing.T) {
 	if !strings.Contains(script, "aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3 cp") {
 		t.Fatalf("s3 cp missing AWS CLI inactivity timeouts: %q", script)
 	}
-	if !strings.Contains(script, "*.db)") {
-		t.Fatalf("download script must accept only keys ending in .db: %q", script)
+	if strings.Count(script, `re.match(r"[0-9]{14}\.db\Z", key[len(prefix):])`) != 2 || strings.Count(script, "--delimiter /") != 2 {
+		t.Fatalf("both snapshot listings must accept only timestamp keys directly under the prefix: %q", script)
 	}
 	if got := envValue(download.Env, "AWS_MAX_ATTEMPTS"); got != "1" {
 		t.Fatalf("AWS_MAX_ATTEMPTS = %q, want 1", got)
