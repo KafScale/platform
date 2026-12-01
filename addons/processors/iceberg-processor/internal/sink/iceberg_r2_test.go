@@ -159,11 +159,15 @@ func TestWriteDropsCachedTableAfterFailedCommit(t *testing.T) {
 
 type failingCommitCatalog struct {
 	*fakeCatalog
+	onCommit func()
 }
 
 func (f *failingCommitCatalog) CommitTable(ctx context.Context, identifier table.Identifier, requirements []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
 	for _, u := range updates {
 		if u.Action() == "add-snapshot" {
+			if f.onCommit != nil {
+				f.onCommit()
+			}
 			return nil, "", errors.New("ServiceFailure: storage unavailable")
 		}
 	}
@@ -265,5 +269,28 @@ func TestCommitHTTPConflictIsRetryableWithoutBody(t *testing.T) {
 	_, _, err = cat.CommitTable(context.Background(), table.Identifier{"kafscale", "orders"}, nil, nil)
 	if err == nil || !isCommitConflict(err) {
 		t.Fatalf("409 without body not treated as conflict: %v", err)
+	}
+}
+
+func TestWriteDropsCachedTableWhenCancelledDuringRetry(t *testing.T) {
+	ident := table.Identifier{"kafscale", "orders"}
+	cat := &failingCommitCatalog{fakeCatalog: &fakeCatalog{fs: io.LocalFS{}}}
+	writer := &icebergWriter{
+		catalog:   cat,
+		warehouse: "file://" + t.TempDir(),
+		mappings:  map[string]tableMapping{"orders": r2Mapping(ident)},
+		schemas:   map[string]*topicSchema{},
+		tables:    map[string]*table.Table{},
+	}
+	if _, _, err := writer.loadTable(context.Background(), "orders"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cat.onCommit = cancel
+	if err := writer.Write(ctx, r2Records(0)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, ok := writer.tables["orders"]; ok {
+		t.Fatal("table kept in cache after a cancelled write")
 	}
 }

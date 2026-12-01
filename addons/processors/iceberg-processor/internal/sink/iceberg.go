@@ -160,53 +160,56 @@ func (w *icebergWriter) Write(ctx context.Context, records []Record) error {
 			return err
 		}
 
-		var lastErr error
-		for attempt := 0; attempt < commitAttempts; attempt++ {
-			recordReader, err := recordsToArrow(schema.arrow, schema.columns, topicRecords)
-			if err != nil {
-				return err
-			}
-			updated, err := tbl.Append(ctx, recordReader, iceberg.Properties{
-				"kafscale.commit.attempt": fmt.Sprintf("%d", attempt+1),
-			})
-			recordReader.Release()
-			if err == nil {
-				tbl = updated
-				if hasSnapshotDataFiles(tbl) == false {
-					return fmt.Errorf("iceberg commit produced no data files for topic %q", topic)
-				}
-				if reloaded, loadErr := loadTableWithRetry(ctx, w.catalog, w.mappings[topic].identifier, 3, 150*time.Millisecond); loadErr == nil {
-					tbl = reloaded
-				}
-				w.mu.Lock()
-				w.tables[topic] = tbl
-				w.mu.Unlock()
-				lastErr = nil
-				break
-			}
-			lastErr = err
-			if isCommitConflict(err) {
-				reloaded, loadErr := loadTableWithRetry(ctx, w.catalog, w.mappings[topic].identifier, 5, 200*time.Millisecond)
-				if loadErr == nil {
-					tbl = reloaded
-					w.mu.Lock()
-					w.tables[topic] = tbl
-					w.mu.Unlock()
-				}
-			}
-			if err := sleepWithContext(ctx, time.Duration(attempt+1)*200*time.Millisecond); err != nil {
-				return err
-			}
-		}
-		if lastErr != nil {
+		if err := w.appendWithRetry(ctx, topic, tbl, schema, topicRecords); err != nil {
 			w.mu.Lock()
 			delete(w.tables, topic)
 			w.mu.Unlock()
-			return lastErr
+			return err
 		}
 	}
 
 	return nil
+}
+
+func (w *icebergWriter) appendWithRetry(ctx context.Context, topic string, tbl *table.Table, schema *topicSchema, topicRecords []Record) error {
+	var lastErr error
+	for attempt := 0; attempt < commitAttempts; attempt++ {
+		recordReader, err := recordsToArrow(schema.arrow, schema.columns, topicRecords)
+		if err != nil {
+			return err
+		}
+		updated, err := tbl.Append(ctx, recordReader, iceberg.Properties{
+			"kafscale.commit.attempt": fmt.Sprintf("%d", attempt+1),
+		})
+		recordReader.Release()
+		if err == nil {
+			tbl = updated
+			if !hasSnapshotDataFiles(tbl) {
+				return fmt.Errorf("iceberg commit produced no data files for topic %q", topic)
+			}
+			if reloaded, loadErr := loadTableWithRetry(ctx, w.catalog, w.mappings[topic].identifier, 3, 150*time.Millisecond); loadErr == nil {
+				tbl = reloaded
+			}
+			w.mu.Lock()
+			w.tables[topic] = tbl
+			w.mu.Unlock()
+			return nil
+		}
+		lastErr = err
+		if isCommitConflict(err) {
+			reloaded, loadErr := loadTableWithRetry(ctx, w.catalog, w.mappings[topic].identifier, 5, 200*time.Millisecond)
+			if loadErr == nil {
+				tbl = reloaded
+				w.mu.Lock()
+				w.tables[topic] = tbl
+				w.mu.Unlock()
+			}
+		}
+		if err := sleepWithContext(ctx, time.Duration(attempt+1)*200*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	return lastErr
 }
 
 func (w *icebergWriter) Close(ctx context.Context) error {

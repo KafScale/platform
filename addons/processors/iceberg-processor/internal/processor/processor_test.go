@@ -28,6 +28,7 @@ import (
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/decoder"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/discovery"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/metrics"
+	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/schema"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/sink"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -509,5 +510,100 @@ func TestPollCountsClaimFailures(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint")); got != before+1 {
 		t.Fatalf("claim failure not counted: %v -> %v", before, got)
+	}
+}
+
+type rejectValidator struct{ bad map[string]bool }
+
+func (v rejectValidator) Mode() schema.Mode { return schema.ModeLenient }
+
+func (v rejectValidator) Validate(ctx context.Context, topic string, payload []byte) error {
+	if v.bad[string(payload)] {
+		return fmt.Errorf("invalid record")
+	}
+	return nil
+}
+
+func TestProcessPartitionCommitsPastTrailingInvalidRecords(t *testing.T) {
+	cases := map[string][]decoder.Record{
+		"last invalid": {{Topic: "orders", Offset: 0, Value: []byte("ok")}, {Topic: "orders", Offset: 1, Value: []byte("bad")}},
+		"all invalid":  {{Topic: "orders", Offset: 0, Value: []byte("bad")}, {Topic: "orders", Offset: 1, Value: []byte("bad")}},
+	}
+	for name, records := range cases {
+		t.Run(name, func(t *testing.T) {
+			dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": records}}
+			store := &testStore{}
+			p := &Processor{decode: dec, store: store, sink: &testSink{writes: make(chan struct{}, 1)}, validator: rejectValidator{bad: map[string]bool{"bad": true}}, mappingByTopic: ordersMapping}
+			work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+			for range 3 {
+				if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if dec.calls["segment-0"] != 1 {
+				t.Fatalf("segment decoded %d times", dec.calls["segment-0"])
+			}
+			if store.offsets[offsetKey("orders", 0)] != 1 {
+				t.Fatalf("offsets = %v", store.offsets)
+			}
+		})
+	}
+}
+
+func TestProcessPartitionCommitsWorkPartition(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Partition: 7, Offset: 3}}}}
+	store := &testStore{}
+	p := &Processor{decode: dec, store: store, sink: &testSink{writes: make(chan struct{}, 1)}, mappingByTopic: ordersMapping}
+	work := partitionWork{topic: "orders@1", partition: 2, segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+	if store.offsets[offsetKey("orders@1", 2)] != 3 || len(store.offsets) != 1 {
+		t.Fatalf("offsets = %v", store.offsets)
+	}
+}
+
+type cancelOnWriteSink struct{ cancel context.CancelFunc }
+
+func (s cancelOnWriteSink) Write(ctx context.Context, records []sink.Record) error {
+	s.cancel()
+	return ctx.Err()
+}
+
+func (cancelOnWriteSink) Close(ctx context.Context) error { return nil }
+
+type cancelOnDecode struct{ cancel context.CancelFunc }
+
+func (d cancelOnDecode) Decode(ctx context.Context, segmentKey string, indexKey string, topic string, partition int32) ([]decoder.Record, error) {
+	d.cancel()
+	return nil, ctx.Err()
+}
+
+func TestProcessPartitionCancelledWorkIsNotCountedAsError(t *testing.T) {
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	sinkBefore := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("sink"))
+	decodeBefore := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("decode"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &testStore{}
+	p := &Processor{decode: &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Offset: 0}}}}, store: store, sink: cancelOnWriteSink{cancel: cancel}, mappingByTopic: ordersMapping}
+	if err := p.processPartition(ctx, work, checkpoint.Lease{}, make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.offsets[offsetKey("orders", 0)]; ok {
+		t.Fatal("committed after a cancelled write")
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	p = &Processor{decode: cancelOnDecode{cancel: cancel}, store: &testStore{}, sink: &testSink{}, mappingByTopic: ordersMapping}
+	if err := p.processPartition(ctx, work, checkpoint.Lease{}, make(chan error)); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("sink")); got != sinkBefore {
+		t.Fatalf("cancelled write counted as sink error: %v -> %v", sinkBefore, got)
+	}
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("decode")); got != decodeBefore {
+		t.Fatalf("cancelled decode counted as decode error: %v -> %v", decodeBefore, got)
 	}
 }

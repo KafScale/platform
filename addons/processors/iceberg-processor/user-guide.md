@@ -194,7 +194,7 @@ Supported column types:
 
 `schema.mode` controls JSON validation against the registry:
 - `off`: no validation.
-- `lenient`: drops invalid records and continues.
+- `lenient`: drops invalid records and continues. The committed offset moves past them, so they are not read again.
 - `strict`: stops on validation errors.
 
 Validation fetches schemas from `schema.registry.base_url/<topic>.json`.
@@ -366,7 +366,7 @@ spec:
 - Catalog errors: verify REST endpoint and credentials. A failed table create
   logs the catalog error type and message, for example
   `iceberg: create table [kafscale orders] failed, attempting load: InvalidTableLocation: ...`.
-  Response bodies are not logged unless ICEBERG_PROCESSOR_REST_DEBUG is set.
+  Response bodies are not logged unless `ICEBERG_PROCESSOR_REST_DEBUG` is set.
   That mode logs the body of every error response, up to 8 KB, so do not turn
   it on in production.
 - `InvalidTableLocation` or `FailedToSetProperties` on create or write: the

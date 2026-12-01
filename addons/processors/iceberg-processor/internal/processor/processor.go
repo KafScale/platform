@@ -284,15 +284,28 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 
 		decoded, err := p.decode.Decode(ctx, seg.SegmentKey, seg.IndexKey, seg.Topic, seg.Partition)
 		if err != nil {
-			metrics.ErrorsTotal.WithLabelValues("decode").Inc()
+			if ctx.Err() == nil {
+				metrics.ErrorsTotal.WithLabelValues("decode").Inc()
+			}
 			return nil
 		}
 
 		p.rememberSegmentEnd(seg, decoded)
 		records := filterRecords(mapRecords(decoded), committed)
+		if len(records) == 0 {
+			continue
+		}
+		highest := records[len(records)-1].Offset
+		for _, record := range records {
+			if record.Offset > highest {
+				highest = record.Offset
+			}
+		}
 		resolved, err := p.resolveLfsRecords(ctx, records, p.mappingByTopic[seg.Topic].Lfs, seg.Topic)
 		if err != nil {
-			metrics.ErrorsTotal.WithLabelValues("lfs").Inc()
+			if ctx.Err() == nil {
+				metrics.ErrorsTotal.WithLabelValues("lfs").Inc()
+			}
 			return nil
 		}
 		records, invalid, err := validateRecords(ctx, resolved, p.validator)
@@ -304,11 +317,18 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 			metrics.RecordsTotal.WithLabelValues(seg.Topic, "invalid").Add(float64(invalid))
 		}
 		if len(records) == 0 {
+			if !p.commit(ctx, lease, work, highest) {
+				return nil
+			}
+			committed = highest
 			continue
 		}
 
 		start := time.Now()
 		if err := p.sink.Write(ctx, records); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			first := records[0]
 			last := records[len(records)-1]
 			log.Printf("sink write failed topic=%s partition=%d offsets=%d-%d: %T %v", first.Topic, first.Partition, first.Offset, last.Offset, err, err)
@@ -321,25 +341,33 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 			return nil
 		}
 
-		last := records[len(records)-1]
-		if err := p.store.CommitOffset(ctx, lease, checkpoint.OffsetState{
-			Topic:     work.topic,
-			Partition: last.Partition,
-			Offset:    last.Offset,
-			Timestamp: time.Now().UnixMilli(),
-		}); err != nil {
-			log.Printf("commit offset topic=%s partition=%d offset=%d failed: %v", work.topic, last.Partition, last.Offset, err)
-			metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+		if !p.commit(ctx, lease, work, highest) {
 			return nil
 		}
-		committed = last.Offset
+		committed = highest
+		last := records[len(records)-1]
 		metrics.RecordsTotal.WithLabelValues(seg.Topic, "written").Add(float64(len(records)))
 		metrics.BatchesTotal.WithLabelValues(seg.Topic).Inc()
-		metrics.LastOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(last.Offset))
-		metrics.WatermarkOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(last.Offset))
+		metrics.LastOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(highest))
+		metrics.WatermarkOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(highest))
 		metrics.WatermarkTimestamp.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(last.Timestamp))
 	}
 	return nil
+}
+
+func (p *Processor) commit(ctx context.Context, lease checkpoint.Lease, work partitionWork, offset int64) bool {
+	err := p.store.CommitOffset(ctx, lease, checkpoint.OffsetState{
+		Topic:     work.topic,
+		Partition: work.partition,
+		Offset:    offset,
+		Timestamp: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		log.Printf("commit offset topic=%s partition=%d offset=%d failed: %v", work.topic, work.partition, offset, err)
+		metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+		return false
+	}
+	return true
 }
 
 func filterRecords(records []sink.Record, offset int64) []sink.Record {
