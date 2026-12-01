@@ -211,12 +211,13 @@ Anyone holding an Admin Read & Write token can remove a lock rule. Never give on
 
 R2 can derive [temporary credentials](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/) from a parent token. When you sign them yourself, you can pass an `actions` list and leave out `DeleteObject` and `DeleteObjects`. Brokers need `GetObject`, `HeadObject`, `ListObjectsV2` and `PutObject`. Add the multipart actions if you run the LFS proxy.
 
-Put the three values in the Secret from step 2 as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. If you use the `KAFSCALE_S3_ACCESS_KEY` and `KAFSCALE_S3_SECRET_KEY` pair instead, the session token goes in `KAFSCALE_S3_SESSION_TOKEN`. The credentials expire, so a job has to sign new ones and update the Secret before they do. That job holds the parent token, so run it apart from the KafScale pods. When the Secret changes, the operator rolls the brokers and the LFS proxy onto the new values.
+Put the three values in the Secret from step 2 as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, the same names AWS and MinIO use. The credentials expire, so a job has to sign new ones and update the Secret before they do. That job holds the parent token, so run it apart from the KafScale pods. When the Secret changes, the operator rolls the brokers and the LFS proxy onto the new values.
 
 Before you rely on it:
 
 - These credentials can still overwrite objects. Use them together with bucket locks.
 - Brokers log a warning when they can't remove their startup probe object from `__health/`, and the LFS proxy can't clean up failed uploads. `kafscale-cli prune` needs other credentials.
+- The schema registry and the console from the Helm chart don't pass a session token yet, so they can't use temporary credentials.
 - Brokers call `HeadBucket` at startup, and that isn't in Cloudflare's actions list. This setup wasn't part of the test run below, so restart a broker once to check it.
 
 ### Make topic data immutable with bucket locks
@@ -233,7 +234,7 @@ This fits how KafScale writes. Brokers never delete segments, retention runs thr
 
    The prefix is a plain string match. It also covers `kafscale/orders@1/`, where a recreated `orders` topic writes, and any topic whose name starts with `orders`, such as `orders-dlq`.
 
-2. Lock only the timestamped etcd snapshot files. They're named by UTC time, like `20261201140000.db`. With the setup in step 4, lock `etcd-snapshots/2`. From the next release the default location is `_kafscale/etcd-snapshots/<namespace>/<cluster>/`, so lock `_kafscale/etcd-snapshots/<namespace>/<cluster>/2`.
+2. Lock only the timestamped etcd snapshot files. They're named by UTC time, like `20261201140000.db`, so lock `_kafscale/etcd-snapshots/<namespace>/<cluster>/2`.
 
 3. Add an [object lifecycle rule](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) on each locked prefix that expires objects no earlier than the lock does. A lock beats a lifecycle rule, so nothing goes before the lock ends. Add a 1 day expiry on `__health/` for startup probe objects a broker couldn't remove.
 
@@ -245,7 +246,7 @@ Don't lock these:
 | --- | --- |
 | The whole bucket, or `__health/` | Each broker writes a probe object twice at startup and expects `412` on the second write. A lock answers `409`, so the broker exits and keeps restarting. |
 | All of `kafscale/` | It also covers the schema registry (`kafscale/@schemas/`) and large file storage (`kafscale/@lfs/`), which replace and delete objects. |
-| The snapshot `health/` path | The operator's snapshot access check writes there. |
+| `_kafscale/etcd-snapshots/<namespace>/<cluster>/health/` | The operator's snapshot access check writes there. |
 | `__r2_data_catalog/` | Catalog compaction rewrites and removes files there. |
 
 ## What was tested
