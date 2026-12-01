@@ -93,6 +93,8 @@ See [values.yaml](values.yaml) for the full list of configurable parameters.
 |---------|-------------|
 | `operator.*` | KafScale operator settings |
 | `operator.etcdSnapshot.*` | Managed etcd snapshot target. Empty `bucket`, `prefix` and `endpoint` use each cluster's `spec.s3.bucket`, `_kafscale/etcd-snapshots` and `spec.s3.endpoint`; the operator appends `<namespace>/<cluster>` to the prefix. `createBucket` creates a missing snapshot bucket. `protectBucket` applies the public access block and, for a separate snapshot bucket only, enables bucket versioning. It continues when the provider answers `NotImplemented` (Cloudflare R2). `schedule` sets the CronJob schedule, `0 * * * *` when empty. Credentials always come from `spec.s3.credentialsSecretRef`. See [Snapshot storage](../../../docs/operations.md#snapshot-storage) |
+| `operator.s3Probe.prefix` | Prefix for the broker startup S3 probe, `__health/` when empty. Sets `KAFSCALE_S3_PROBE_PREFIX` on the operator, which passes it to brokers. |
+| `operator.s3Probe.skipDelete` | Keeps broker startup probes and operator snapshot access probes instead of deleting them, for buckets with Object Lock or a policy that denies deletes. Sets `KAFSCALE_S3_PROBE_SKIP_DELETE`. |
 | `console.*` | Console UI settings. `console.auth.existingSecret` names a Secret with `username` and `password` keys for `KAFSCALE_UI_USERNAME` and `KAFSCALE_UI_PASSWORD`. Inline `console.auth.username` and `console.auth.password` are the fallback when `existingSecret` is empty. `console.etcd.existingSecret` names a Secret with `ETCD_USERNAME` and `ETCD_PASSWORD` keys |
 | `proxy.*` | Kafka proxy settings (external entrypoint) |
 | `mcp.*` | MCP server settings |

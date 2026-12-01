@@ -1063,6 +1063,8 @@ func TestBrokerContainerAllOptions(t *testing.T) {
 	t.Setenv("KAFSCALE_PROXY_PROTOCOL", "true")
 	t.Setenv("KAFSCALE_LOG_LEVEL", "debug")
 	t.Setenv("KAFSCALE_TRACE_KAFKA", "1")
+	t.Setenv("KAFSCALE_S3_PROBE_PREFIX", "probes/")
+	t.Setenv("KAFSCALE_S3_PROBE_SKIP_DELETE", "true")
 
 	replicas := int32(1) // single replica to exercise advertisedHost branch
 	port := int32(19092)
@@ -1107,6 +1109,9 @@ func TestBrokerContainerAllOptions(t *testing.T) {
 	envMap := make(map[string]string)
 	for _, e := range container.Env {
 		envMap[e.Name] = e.Value
+	}
+	if envMap["KAFSCALE_S3_PROBE_PREFIX"] != "probes/" || envMap["KAFSCALE_S3_PROBE_SKIP_DELETE"] != "true" {
+		t.Fatalf("operator must pass the S3 probe settings to brokers, got prefix=%q skip=%q", envMap["KAFSCALE_S3_PROBE_PREFIX"], envMap["KAFSCALE_S3_PROBE_SKIP_DELETE"])
 	}
 
 	// Single replica with advertised host => host should be set

@@ -69,6 +69,11 @@ the condition is not honored. The broker writes the same unique probe key twice
 and requires the second write to return `412 Precondition Failed`. Probe objects
 use the `__health/` prefix and are deleted after each attempt; allow
 `s3:DeleteObject` on this prefix to avoid leaving probe objects behind.
+With Object Lock or a bucket policy that denies deletes, set
+`operator.s3Probe.skipDelete` (`KAFSCALE_S3_PROBE_SKIP_DELETE=true`) to keep the
+probes, or `operator.s3Probe.prefix` (`KAFSCALE_S3_PROBE_PREFIX`) to move them to
+a prefix the policy allows. Errors caused by `ObjectLockedByBucketPolicy` are
+reported as `object locked by bucket policy`.
 
 ---
 

@@ -2551,13 +2551,22 @@ func (h *handler) verifyMetadata(ctx context.Context) error {
 	return nil
 }
 
+func s3ProbePrefix() string {
+	prefix := strings.TrimSpace(os.Getenv("KAFSCALE_S3_PROBE_PREFIX"))
+	if prefix == "" {
+		return "__health/"
+	}
+	return strings.TrimSuffix(prefix, "/") + "/"
+}
+
 func (h *handler) verifyS3(ctx context.Context) error {
 	payload := []byte("kafscale-startup-probe")
 	backoff := 500 * time.Millisecond
+	prefix := s3ProbePrefix()
 
 	for {
 		// A lost response may leave the previous immutable probe object behind.
-		probeKey := "__health/startup_probe_" + rand.Text()
+		probeKey := prefix + "startup_probe_" + rand.Text()
 		start := time.Now()
 		err := h.s3.UploadSegment(ctx, probeKey, payload)
 		h.recordS3Op("startup_probe", time.Since(start), err)
@@ -2592,10 +2601,18 @@ func (h *handler) verifyS3(ctx context.Context) error {
 }
 
 func (h *handler) cleanupS3Probe(ctx context.Context, key string) {
+	if parseEnvBool("KAFSCALE_S3_PROBE_SKIP_DELETE", false) {
+		return
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := h.s3.DeleteSegment(cleanupCtx, key); err != nil && !errors.Is(err, storage.ErrNotFound) {
-		h.logger.Warn("failed to delete startup S3 probe; s3:DeleteObject is needed on __health/", "error", err, "key", key)
+	err := h.s3.DeleteSegment(cleanupCtx, key)
+	switch {
+	case err == nil, errors.Is(err, storage.ErrNotFound):
+	case errors.Is(err, storage.ErrObjectLocked):
+		h.logger.Info("startup S3 probe is kept because the bucket locks objects; set KAFSCALE_S3_PROBE_SKIP_DELETE=true to skip the delete", "key", key)
+	default:
+		h.logger.Warn("failed to delete startup S3 probe; s3:DeleteObject is needed on the probe prefix", "error", err, "key", key, "prefix", s3ProbePrefix())
 	}
 }
 

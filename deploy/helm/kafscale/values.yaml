@@ -60,6 +60,11 @@ operator:
     protectBucket: false
     # Cron schedule for the snapshot CronJob. Empty uses "0 * * * *".
     schedule: ""
+  s3Probe:
+    # Prefix for the broker startup probe and nothing else. Empty uses __health/. Point it at a prefix your bucket policy allows to delete.
+    prefix: ""
+    # Leaves the probe objects in place instead of deleting them. Use with a bucket policy that denies deletes, such as Object Lock.
+    skipDelete: false
   etcdReplicas: 3
   etcdStorageSize: ""
   etcdStorageClass: ""

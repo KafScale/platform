@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -325,5 +326,50 @@ func TestStartupProbeBackendRejectsConditionFailsFast(t *testing.T) {
 				t.Fatalf("PUTs=%d, want 1 with no retry", puts)
 			}
 		})
+	}
+}
+
+func TestStartupProbeUsesConfiguredPrefixAndCanSkipDelete(t *testing.T) {
+	t.Setenv("KAFSCALE_S3_PROBE_PREFIX", "locked-ok/probes")
+	t.Setenv("KAFSCALE_S3_PROBE_SKIP_DELETE", "true")
+	s3 := &startupProbeS3{MemoryS3Client: storage.NewMemoryS3Client()}
+	deletes := 0
+	s3.remove = func(context.Context, string) error { deletes++; return nil }
+	h := newHandler(metadata.NewInMemoryStore(defaultMetadata()), s3, protocol.MetadataBroker{}, testLogger())
+	t.Cleanup(h.coordinator.Stop)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := h.verifyS3(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if deletes != 0 {
+		t.Fatalf("DELETE calls=%d with KAFSCALE_S3_PROBE_SKIP_DELETE=true", deletes)
+	}
+	objects, err := s3.ListSegments(ctx, "locked-ok/probes/startup_probe_")
+	if err != nil || len(objects) != 1 {
+		t.Fatalf("probe objects under the configured prefix: %+v, %v", objects, err)
+	}
+	if others, _ := s3.ListSegments(ctx, "__health/"); len(others) != 0 {
+		t.Fatalf("probe still wrote under __health/: %+v", others)
+	}
+}
+
+func TestStartupProbeObjectLockedDeleteIsNotAWarning(t *testing.T) {
+	var logs strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{}))
+	s3 := &startupProbeS3{MemoryS3Client: storage.NewMemoryS3Client()}
+	s3.remove = func(context.Context, string) error {
+		return fmt.Errorf("delete object k: %w", storage.ErrObjectLocked)
+	}
+	h := newHandler(metadata.NewInMemoryStore(defaultMetadata()), s3, protocol.MetadataBroker{}, logger)
+	t.Cleanup(h.coordinator.Stop)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := h.verifyS3(ctx); err != nil {
+		t.Fatal(err)
+	}
+	out := logs.String()
+	if strings.Contains(out, "level=WARN") || !strings.Contains(out, "bucket locks objects") {
+		t.Fatalf("object-locked probe delete logged:\n%s", out)
 	}
 }

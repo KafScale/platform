@@ -17,7 +17,9 @@ package operator
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -46,6 +48,8 @@ const (
 	awsAccessKeyEnv                      = "AWS_ACCESS_KEY_ID"
 	awsSecretKeyEnv                      = "AWS_SECRET_ACCESS_KEY"
 	awsSessionTokenEnv                   = "AWS_SESSION_TOKEN"
+	s3ProbePrefixEnv                     = "KAFSCALE_S3_PROBE_PREFIX"
+	s3ProbeSkipDeleteEnv                 = "KAFSCALE_S3_PROBE_SKIP_DELETE"
 )
 
 const (
@@ -112,6 +116,11 @@ func (c *snapshotAccessCache) forget(clusterKey string) {
 
 func snapshotAccessProbeKey(cluster *kafscalev1.KafscaleCluster) string {
 	return path.Join(snapshotPrefix(cluster), "health", snapshotAccessProbeName)
+}
+
+func uniqueProbeKey(base string) string {
+	ext := path.Ext(base)
+	return strings.TrimSuffix(base, ext) + "-" + strings.ToLower(rand.Text()) + ext
 }
 
 func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster *kafscalev1.KafscaleCluster, resolution EtcdResolution) error {
@@ -181,12 +190,15 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 			return fail(err)
 		}
 	}
-	if err := client.UploadIndex(checkCtx, probeKey, []byte("ok")); err != nil {
+	objectKey := uniqueProbeKey(probeKey)
+	if err := client.UploadIndex(checkCtx, objectKey, []byte("ok")); err != nil {
 		return fail(err)
 	}
-	if err := client.DeleteIndex(checkCtx, probeKey); err != nil {
-		ctrl.LoggerFrom(ctx).Info("could not delete etcd snapshot access probe; the next check overwrites it",
-			"cluster", clusterKey, "bucket", bucket, "key", probeKey, "error", err.Error())
+	if !parseBoolEnv(s3ProbeSkipDeleteEnv) {
+		if err := client.DeleteIndex(checkCtx, objectKey); err != nil {
+			ctrl.LoggerFrom(ctx).Info("could not delete etcd snapshot access probe; it stays in the bucket",
+				"cluster", clusterKey, "bucket", bucket, "key", objectKey, "objectLocked", errors.Is(err, storage.ErrObjectLocked), "error", err.Error())
+		}
 	}
 	r.snapshotAccess.record(clusterKey, fingerprint, now)
 	r.markSnapshotAccessOK(ctx, cluster, clusterKey, now)

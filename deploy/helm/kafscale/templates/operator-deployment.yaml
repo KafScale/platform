@@ -106,6 +106,16 @@ spec:
               value: {{ .schedule | quote }}
 {{- end }}
 {{- end }}
+{{- with .Values.operator.s3Probe }}
+{{- if .prefix }}
+            - name: KAFSCALE_S3_PROBE_PREFIX
+              value: {{ .prefix | quote }}
+{{- end }}
+{{- if .skipDelete }}
+            - name: KAFSCALE_S3_PROBE_SKIP_DELETE
+              value: "true"
+{{- end }}
+{{- end }}
             - name: KAFSCALE_OPERATOR_ETCD_REPLICAS
               value: "{{ .Values.operator.etcdReplicas }}"
 {{- if .Values.operator.etcdStorageSize }}
