@@ -59,8 +59,8 @@ spec:
             - name: KAFSCALE_ICEBERG_CATALOG_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.catalogToken.secretName }}
-                  key: {{ .Values.catalogToken.secretKey }}
+                  name: {{ .Values.catalogToken.secretName | quote }}
+                  key: {{ required "catalogToken.secretKey is required when catalogToken.secretName is set" .Values.catalogToken.secretKey | quote }}
             {{- end }}
             {{- with .Values.env }}
 {{ toYaml . | indent 12 }}

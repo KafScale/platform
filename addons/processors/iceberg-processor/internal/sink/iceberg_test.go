@@ -319,6 +319,7 @@ type fakeCatalog struct {
 	fs          io.IO
 	conflictErr error
 	loadCalls   int
+	loadErr     error
 }
 
 func (f *fakeCatalog) fsF(context.Context) (io.IO, error) { return f.fs, nil }
@@ -369,6 +370,9 @@ func (f *fakeCatalog) ListTables(ctx context.Context, namespace table.Identifier
 
 func (f *fakeCatalog) LoadTable(ctx context.Context, identifier table.Identifier) (*table.Table, error) {
 	f.loadCalls++
+	if f.loadErr != nil {
+		return nil, f.loadErr
+	}
 	if f.meta == nil {
 		return nil, catalog.ErrNoSuchTable
 	}

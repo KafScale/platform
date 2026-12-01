@@ -27,7 +27,9 @@ import (
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/config"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/decoder"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/discovery"
+	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/metrics"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/sink"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestFilterRecords(t *testing.T) {
@@ -57,9 +59,14 @@ type testStore struct {
 	claimed      []checkpoint.Lease
 	renewCalls   int32
 	releaseCalls int32
+	released     []checkpoint.Lease
+	claimErr     map[string]error
 }
 
 func (s *testStore) ClaimLease(ctx context.Context, topic string, partition int32, ownerID string) (checkpoint.Lease, error) {
+	if err := s.claimErr[offsetKey(topic, partition)]; err != nil {
+		return checkpoint.Lease{}, err
+	}
 	lease := checkpoint.Lease{Topic: topic, Partition: partition, OwnerID: ownerID}
 	s.mu.Lock()
 	s.claimed = append(s.claimed, lease)
@@ -74,6 +81,9 @@ func (s *testStore) RenewLease(ctx context.Context, lease checkpoint.Lease) erro
 
 func (s *testStore) ReleaseLease(ctx context.Context, lease checkpoint.Lease) error {
 	atomic.AddInt32(&s.releaseCalls, 1)
+	s.mu.Lock()
+	s.released = append(s.released, lease)
+	s.mu.Unlock()
 	return nil
 }
 
@@ -91,7 +101,7 @@ func (s *testStore) LoadOffset(ctx context.Context, topic string, partition int3
 	return checkpoint.OffsetState{Topic: topic, Partition: partition, Offset: offset}, nil
 }
 
-func (s *testStore) CommitOffset(ctx context.Context, state checkpoint.OffsetState) error {
+func (s *testStore) CommitOffset(ctx context.Context, lease checkpoint.Lease, state checkpoint.OffsetState) error {
 	key := offsetKey(state.Topic, state.Partition)
 	s.mu.Lock()
 	if s.offsets == nil {
@@ -249,7 +259,7 @@ func TestProcessPartitionSkipsSegmentsBeforeCommittedOffset(t *testing.T) {
 		{Topic: "orders", BaseOffset: 0, SegmentKey: "segment-0"},
 		{Topic: "orders", BaseOffset: 10, SegmentKey: "segment-10"},
 	}}
-	if err := p.processPartition(context.Background(), work, make(chan error)); err != nil {
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
 		t.Fatal(err)
 	}
 	if dec.decoded("segment-0") {
@@ -266,7 +276,7 @@ func TestProcessPartitionStopsWhenLeaseIsLost(t *testing.T) {
 	lost := make(chan error, 1)
 	lost <- fmt.Errorf("lease expired")
 	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
-	if err := p.processPartition(context.Background(), work, lost); err != nil {
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, lost); err != nil {
 		t.Fatal(err)
 	}
 	if dec.decoded("segment-0") {
@@ -285,7 +295,7 @@ func TestProcessPartitionStopsAtFailedSegment(t *testing.T) {
 		{Topic: "orders", BaseOffset: 0, SegmentKey: "segment-0"},
 		{Topic: "orders", BaseOffset: 1, SegmentKey: "segment-1"},
 	}}
-	if err := p.processPartition(context.Background(), work, make(chan error)); err != nil {
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
 		t.Fatal(err)
 	}
 	if dec.decoded("segment-1") {
@@ -363,7 +373,7 @@ func (l *changingGenerationLister) ListCompleted(ctx context.Context) ([]discove
 	}
 	return []discovery.SegmentRef{{Topic: "orders", StorageTopic: storageTopic, Partition: 0, SegmentKey: storageTopic}}, nil
 }
-func TestProcessorReleasesRetiredGenerationLease(t *testing.T) {
+func TestProcessorClaimsNewGenerationAfterTopicRecreate(t *testing.T) {
 	store := &testStore{}
 	writer := &testSink{writes: make(chan struct{}, 2)}
 	p := &Processor{cfg: config.Config{Processor: config.ProcessorConfig{PollIntervalSeconds: 1}}, discover: &changingGenerationLister{}, decode: &testDecoder{records: map[string][]decoder.Record{"orders": {{Topic: "orders", Partition: 0, Offset: 0}}, "orders@1": {{Topic: "orders", Partition: 0, Offset: 0}}}}, store: store, sink: writer, mappingByTopic: ordersMapping}
@@ -404,5 +414,100 @@ func TestGroupByPartitionUsesCurrentGeneration(t *testing.T) {
 	}
 	if work[1].segments[0].SegmentKey != "a" || work[1].segments[1].SegmentKey != "b" {
 		t.Fatalf("segments not in offset order: %+v", work[1].segments)
+	}
+}
+
+func TestProcessPartitionDecodesCommittedSegmentOnce(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Offset: 0}, {Topic: "orders", Offset: 1}}}}
+	store := &testStore{}
+	writer := &testSink{writes: make(chan struct{}, 1)}
+	p := &Processor{decode: dec, store: store, sink: writer, mappingByTopic: ordersMapping}
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	for range 3 {
+		if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dec.calls["segment-0"] != 1 {
+		t.Fatalf("segment decoded %d times", dec.calls["segment-0"])
+	}
+	if len(writer.all) != 2 {
+		t.Fatalf("writes = %+v", writer.all)
+	}
+	p.forgetSegments(nil)
+	if len(p.segmentEnd) != 0 {
+		t.Fatalf("segment ends kept for unlisted segments: %v", p.segmentEnd)
+	}
+}
+
+type lossOnWriteSink struct{ lost chan error }
+
+func (s lossOnWriteSink) Write(ctx context.Context, records []sink.Record) error {
+	s.lost <- checkpoint.ErrLeaseLost
+	return nil
+}
+
+func (lossOnWriteSink) Close(ctx context.Context) error { return nil }
+
+func TestProcessPartitionSkipsCommitWhenLeaseLostDuringWrite(t *testing.T) {
+	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {{Topic: "orders", Offset: 0}}}}
+	store := &testStore{}
+	lost := make(chan error, 1)
+	p := &Processor{decode: dec, store: store, sink: lossOnWriteSink{lost: lost}, mappingByTopic: ordersMapping}
+	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
+	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, lost); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.offsets[offsetKey("orders", 0)]; ok {
+		t.Fatal("committed an offset after the lease was lost")
+	}
+}
+
+func runOnePoll(t *testing.T, store *testStore) *testSink {
+	t.Helper()
+	writer := &testSink{writes: make(chan struct{}, 2)}
+	p := &Processor{
+		discover: &testLister{segments: []discovery.SegmentRef{
+			{Topic: "orders", Partition: 0, SegmentKey: "segment-0"},
+			{Topic: "orders", Partition: 1, SegmentKey: "segment-1"},
+		}},
+		decode: &testDecoder{records: map[string][]decoder.Record{
+			"segment-0": {{Topic: "orders", Partition: 0, Offset: 0}},
+			"segment-1": {{Topic: "orders", Partition: 1, Offset: 0}},
+		}},
+		store:          store,
+		sink:           writer,
+		mappingByTopic: ordersMapping,
+	}
+	if err := p.poll(context.Background(), "worker"); err != nil {
+		t.Fatal(err)
+	}
+	return writer
+}
+
+func TestPollSkipsPartitionHeldByAnotherPod(t *testing.T) {
+	store := &testStore{claimErr: map[string]error{offsetKey("orders", 0): checkpoint.ErrLeaseHeld}}
+	before := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint"))
+	writer := runOnePoll(t, store)
+	if len(writer.all) != 1 || writer.all[0].Partition != 1 {
+		t.Fatalf("writes = %+v", writer.all)
+	}
+	if len(store.released) != 1 || store.released[0].Partition != 1 {
+		t.Fatalf("released = %+v", store.released)
+	}
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint")); got != before {
+		t.Fatalf("held lease counted as error: %v -> %v", before, got)
+	}
+}
+
+func TestPollCountsClaimFailures(t *testing.T) {
+	store := &testStore{claimErr: map[string]error{offsetKey("orders", 0): fmt.Errorf("etcd unavailable")}}
+	before := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint"))
+	writer := runOnePoll(t, store)
+	if len(writer.all) != 1 || writer.all[0].Partition != 1 {
+		t.Fatalf("writes = %+v", writer.all)
+	}
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("checkpoint")); got != before+1 {
+		t.Fatalf("claim failure not counted: %v -> %v", before, got)
 	}
 }

@@ -214,7 +214,16 @@ Offsets are tracked per topic partition with a TTL lease:
   claims the lease, writes all records past the committed offset up to the
   newest completed segment, and releases the lease again. Partitions held by
   another pod are skipped until the next poll.
-- Segments that end at or before the committed offset are not read again.
+- A pod remembers the last offset of every segment it has decoded. Segments
+  that end at or before the committed offset are not downloaded or decoded
+  again, and records at or below the committed offset are not counted as
+  dropped. After a pod restart, the newest segment of each partition is decoded
+  once more.
+- Lease renewal, release and offset commits only act on the pod's own etcd
+  lease. A pod whose lease expired cannot remove or overwrite the lease of the
+  pod that took over, and it does not commit offsets. If the lease is lost
+  while a batch is being written, the pod stops before committing the offset,
+  so the new holder writes that batch again (at-least-once).
 - If a write fails, the pod stops on that partition, releases the lease, and
   retries from the committed offset on the next poll. Later segments of that
   partition wait, so no offsets are skipped.
@@ -356,8 +365,9 @@ spec:
 - Catalog errors: verify REST endpoint and credentials. A failed table create
   logs the catalog error type and message, for example
   `iceberg: create table [kafscale orders] failed, attempting load: InvalidTableLocation: ...`.
-  Response bodies are not logged, so vended storage credentials stay out of
-  the logs.
+  Response bodies are not logged unless ICEBERG_PROCESSOR_REST_DEBUG is set.
+  That mode logs the body of every error response, up to 8 KB, so do not turn
+  it on in production.
 - `InvalidTableLocation` or `FailedToSetProperties` on create or write: the
   catalog manages table locations. Set `iceberg.catalog.manages_locations: true`.
 - Offsets not advancing: check etcd connectivity and lease TTL.
@@ -427,12 +437,22 @@ catalogToken:
   secretName: r2-catalog
   secretKey: token
 config:
+  s3:
+    bucket: <bucket>
+    namespace: <kafscale namespace>
+    endpoint: https://<account_id>.r2.cloudflarestorage.com
+    region: auto
   iceberg:
     catalog:
       type: rest
       uri: https://catalog.cloudflarestorage.com/<account_id>/<bucket>
       manages_locations: true
     warehouse: <account_id>_<bucket>
+  mappings:
+    - topic: orders
+      table: kafscale.orders
+      mode: append
+      create_table_if_missing: true
 ```
 
 Several replicas can write to the same table. R2 reports concurrent commits as
@@ -672,7 +692,7 @@ Variables (set them in front of `make`):
 | `ICEBERG_PROCESSOR_IMAGE` | `iceberg-processor:dev` | Processor image to build and load. |
 | `ICEBERG_PROCESSOR_BUILD_FLAGS` | empty | Extra Go build flags for the processor image. |
 | `ICEBERG_PROCESSOR_RELEASE` | `iceberg-processor-dev` | Helm release name. |
-| `ICEBERG_PROCESSOR_REST_DEBUG` | empty | Non-empty turns on REST catalog request logging in the processor. |
+| `ICEBERG_PROCESSOR_REST_DEBUG` | empty | Non-empty logs each REST catalog request and the body of error responses. |
 | `E2E_CLIENT_IMAGE` | `ghcr.io/kafscale/kafscale-e2e-client:dev` | Producer image. |
 | `MINIO_REGION` | `us-east-1` | S3 region. |
 | `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Makefile demo defaults | MinIO keys. The script writes them to a mode-600 file and creates Secret `iceberg-s3-credentials` from it. |

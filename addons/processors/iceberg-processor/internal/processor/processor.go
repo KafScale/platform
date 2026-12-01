@@ -17,6 +17,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -35,6 +36,8 @@ import (
 
 var leaseRenewInterval = 10 * time.Second
 
+const leaseReleaseTimeout = 5 * time.Second
+
 // Processor wires discovery, decoding, checkpointing, and sink writing.
 type Processor struct {
 	cfg            config.Config
@@ -46,6 +49,7 @@ type Processor struct {
 	lfsS3          lfs.S3Reader
 	mappingByTopic map[string]config.Mapping
 	unmapped       map[string]bool
+	segmentEnd     map[string]int64
 }
 
 func New(cfg config.Config) (*Processor, error) {
@@ -146,24 +150,76 @@ func (p *Processor) poll(ctx context.Context, ownerID string) error {
 		metrics.ErrorsTotal.WithLabelValues("discover").Inc()
 		return nil
 	}
+	p.forgetSegments(segments)
 	for _, work := range p.groupByPartition(segments) {
 		if ctx.Err() != nil {
 			return nil
 		}
 		lease, err := p.store.ClaimLease(ctx, work.topic, work.partition, ownerID)
+		if errors.Is(err, checkpoint.ErrLeaseHeld) {
+			continue
+		}
 		if err != nil {
+			log.Printf("claim lease topic=%s partition=%d failed: %v", work.topic, work.partition, err)
+			metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
 			continue
 		}
 		leaseLost := make(chan error, 1)
 		stopRenew := p.startLeaseRenewal(ctx, lease, leaseLost)
-		err = p.processPartition(ctx, work, leaseLost)
+		err = p.processPartition(ctx, work, lease, leaseLost)
 		stopRenew()
-		_ = p.store.ReleaseLease(context.WithoutCancel(ctx), lease)
+		p.releaseLease(ctx, lease)
 		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (p *Processor) releaseLease(ctx context.Context, lease checkpoint.Lease) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
+	defer cancel()
+	if err := p.store.ReleaseLease(releaseCtx, lease); err != nil {
+		log.Printf("release lease topic=%s partition=%d failed: %v", lease.Topic, lease.Partition, err)
+	}
+}
+
+func (p *Processor) forgetSegments(segments []discovery.SegmentRef) {
+	listed := make(map[string]bool, len(segments))
+	for _, seg := range segments {
+		listed[seg.SegmentKey] = true
+	}
+	for key := range p.segmentEnd {
+		if !listed[key] {
+			delete(p.segmentEnd, key)
+		}
+	}
+}
+
+func (p *Processor) rememberSegmentEnd(seg discovery.SegmentRef, records []decoder.Record) {
+	if p.segmentEnd == nil {
+		p.segmentEnd = map[string]int64{}
+	}
+	end := seg.BaseOffset - 1
+	for _, record := range records {
+		if record.Offset > end {
+			end = record.Offset
+		}
+	}
+	p.segmentEnd[seg.SegmentKey] = end
+}
+
+func leaseIsLost(leaseLost <-chan error) bool {
+	select {
+	case err := <-leaseLost:
+		if err != nil {
+			log.Printf("lease renewal failed: %v", err)
+		}
+		metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *Processor) groupByPartition(segments []discovery.SegmentRef) []partitionWork {
@@ -206,7 +262,7 @@ func (p *Processor) logUnmapped(topic string) {
 	log.Printf("skipping topic %q: no table mapping", topic)
 }
 
-func (p *Processor) processPartition(ctx context.Context, work partitionWork, leaseLost <-chan error) error {
+func (p *Processor) processPartition(ctx context.Context, work partitionWork, lease checkpoint.Lease, leaseLost <-chan error) error {
 	state, err := p.store.LoadOffset(ctx, work.topic, work.partition)
 	if err != nil {
 		metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
@@ -214,19 +270,13 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 	}
 	committed := state.Offset
 	for i, seg := range work.segments {
-		select {
-		case err := <-leaseLost:
-			if err != nil {
-				log.Printf("lease renewal failed: %v", err)
-			}
-			metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
-			return nil
-		default:
-		}
-		if ctx.Err() != nil {
+		if leaseIsLost(leaseLost) || ctx.Err() != nil {
 			return nil
 		}
 		if i+1 < len(work.segments) && work.segments[i+1].BaseOffset <= committed+1 {
+			continue
+		}
+		if end, ok := p.segmentEnd[seg.SegmentKey]; ok && end <= committed {
 			continue
 		}
 
@@ -236,14 +286,8 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 			return nil
 		}
 
-		records := mapRecords(decoded)
-		if dropped := len(records); dropped > 0 {
-			records = filterRecords(records, committed)
-			dropped -= len(records)
-			if dropped > 0 {
-				metrics.RecordsTotal.WithLabelValues(seg.Topic, "dropped").Add(float64(dropped))
-			}
-		}
+		p.rememberSegmentEnd(seg, decoded)
+		records := filterRecords(mapRecords(decoded), committed)
 		resolved, err := p.resolveLfsRecords(ctx, records, p.mappingByTopic[seg.Topic].Lfs, seg.Topic)
 		if err != nil {
 			metrics.ErrorsTotal.WithLabelValues("lfs").Inc()
@@ -271,14 +315,18 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 			return nil
 		}
 		metrics.WriteLatency.WithLabelValues(seg.Topic).Observe(float64(time.Since(start).Milliseconds()))
+		if leaseIsLost(leaseLost) {
+			return nil
+		}
 
 		last := records[len(records)-1]
-		if err := p.store.CommitOffset(ctx, checkpoint.OffsetState{
+		if err := p.store.CommitOffset(ctx, lease, checkpoint.OffsetState{
 			Topic:     work.topic,
 			Partition: last.Partition,
 			Offset:    last.Offset,
 			Timestamp: time.Now().UnixMilli(),
 		}); err != nil {
+			log.Printf("commit offset topic=%s partition=%d offset=%d failed: %v", work.topic, last.Partition, last.Offset, err)
 			metrics.ErrorsTotal.WithLabelValues("checkpoint").Inc()
 			return nil
 		}

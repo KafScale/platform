@@ -556,3 +556,31 @@ func TestIcebergProcessorNoCatalogTokenEnvByDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestIcebergProcessorCatalogTokenWithExtraEnv(t *testing.T) {
+	requireHelm(t)
+	r := decodeProcessor(t, helmTemplateProcessor(t, processorCharts()[0].dir,
+		"--set", "catalogToken.secretName=r2-catalog",
+		"--set", "env[0].name=FOO",
+		"--set", "env[0].value=bar"))
+	got := map[string]corev1.EnvVar{}
+	for _, env := range r.deployments[0].Spec.Template.Spec.Containers[0].Env {
+		got[env.Name] = env
+	}
+	if got["FOO"].Value != "bar" {
+		t.Fatalf("FOO = %+v", got["FOO"])
+	}
+	if ref := got["KAFSCALE_ICEBERG_CATALOG_TOKEN"].ValueFrom; ref == nil || ref.SecretKeyRef == nil || ref.SecretKeyRef.Name != "r2-catalog" {
+		t.Fatalf("token env = %+v", got["KAFSCALE_ICEBERG_CATALOG_TOKEN"])
+	}
+}
+
+func TestIcebergProcessorCatalogTokenRequiresKey(t *testing.T) {
+	requireHelm(t)
+	out, err := exec.Command("helm", "template", "demo", processorCharts()[0].dir,
+		"--set", "catalogToken.secretName=r2-catalog",
+		"--set", "catalogToken.secretKey=").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "catalogToken.secretKey is required") {
+		t.Fatalf("empty secretKey rendered: %v\n%s", err, out)
+	}
+}

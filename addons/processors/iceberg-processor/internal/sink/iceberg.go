@@ -177,10 +177,10 @@ func (w *icebergWriter) Write(ctx context.Context, records []Record) error {
 				}
 				if reloaded, loadErr := loadTableWithRetry(ctx, w.catalog, w.mappings[topic].identifier, 3, 150*time.Millisecond); loadErr == nil {
 					tbl = reloaded
-					w.mu.Lock()
-					w.tables[topic] = tbl
-					w.mu.Unlock()
 				}
+				w.mu.Lock()
+				w.tables[topic] = tbl
+				w.mu.Unlock()
 				lastErr = nil
 				break
 			}

@@ -223,3 +223,47 @@ func TestCreateTableLogsCatalogError(t *testing.T) {
 		t.Fatalf("log does not name the catalog error:\n%s", buf.String())
 	}
 }
+
+func TestWriteCachesAppendedTableWhenReloadFails(t *testing.T) {
+	ident := table.Identifier{"kafscale", "orders"}
+	cat := &fakeCatalog{fs: io.LocalFS{}}
+	writer := &icebergWriter{
+		catalog:   cat,
+		warehouse: "file://" + t.TempDir(),
+		mappings:  map[string]tableMapping{"orders": r2Mapping(ident)},
+		schemas:   map[string]*topicSchema{},
+		tables:    map[string]*table.Table{},
+	}
+	ctx := context.Background()
+	if _, _, err := writer.loadTable(ctx, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	cat.loadErr = errors.New("ServiceUnavailable: catalog busy")
+	if err := writer.Write(ctx, r2Records(0)); err != nil {
+		t.Fatal(err)
+	}
+	cached := writer.tables["orders"]
+	if cached == nil || cached.CurrentSnapshot() == nil {
+		t.Fatal("cache kept the table from before the append")
+	}
+}
+
+func TestCommitHTTPConflictIsRetryableWithoutBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/config" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer srv.Close()
+	cat, err := restcatalog.NewCatalog(context.Background(), "rest", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = cat.CommitTable(context.Background(), table.Identifier{"kafscale", "orders"}, nil, nil)
+	if err == nil || !isCommitConflict(err) {
+		t.Fatalf("409 without body not treated as conflict: %v", err)
+	}
+}
