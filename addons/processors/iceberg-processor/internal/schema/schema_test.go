@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/santhosh-tekuri/jsonschema/v5"
 )
 
 func TestJSONSchemaValidation(t *testing.T) {
@@ -66,16 +68,21 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestValidateSeparatesInvalidRecordsFromRegistryErrors(t *testing.T) {
 	status := http.StatusOK
+	body := []byte(`{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}`)
+	var dialErr error
 	validator := &jsonRegistry{
 		mode:    ModeLenient,
 		baseURL: "http://schemas.example.com",
 		client: &http.Client{
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				body := []byte(`{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}`)
-				if status != http.StatusOK {
-					body = nil
+				if dialErr != nil {
+					return nil, dialErr
 				}
-				return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body))}, nil
+				payload := body
+				if status != http.StatusOK {
+					payload = nil
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(payload))}, nil
 			}),
 		},
 		cacheTTL: time.Minute,
@@ -91,9 +98,35 @@ func TestValidateSeparatesInvalidRecordsFromRegistryErrors(t *testing.T) {
 	}
 
 	status = http.StatusOK
+	body = []byte(`{"type":12}`)
+	if err := validator.Validate(ctx, "broken", []byte(`{"id":1}`)); err == nil || errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("broken schema: err = %v", err)
+	}
+	dialErr = errors.New("dial tcp: refused")
+	if err := validator.Validate(ctx, "unreachable", []byte(`{"id":1}`)); err == nil || errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("dial failure: err = %v", err)
+	}
+	dialErr = nil
+	body = []byte(`{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}`)
+
 	for _, payload := range []string{`{"id":"bad"}`, `not json`} {
 		if err := validator.Validate(ctx, "orders", []byte(payload)); !errors.Is(err, ErrInvalidRecord) {
 			t.Fatalf("payload %s: err = %v", payload, err)
 		}
+	}
+}
+
+func TestClassifyValidation(t *testing.T) {
+	if err := classifyValidation("orders", nil); err != nil {
+		t.Fatalf("nil error classified as %v", err)
+	}
+	for _, err := range []error{jsonschema.InfiniteLoopError("x"), jsonschema.InvalidJSONTypeError("chan int")} {
+		got := classifyValidation("orders", err)
+		if got == nil || errors.Is(got, ErrInvalidRecord) || !errors.Is(got, err) {
+			t.Fatalf("%T: got %v", err, got)
+		}
+	}
+	if got := classifyValidation("orders", &jsonschema.ValidationError{Message: "bad"}); !errors.Is(got, ErrInvalidRecord) {
+		t.Fatalf("validation error: got %v", got)
 	}
 }

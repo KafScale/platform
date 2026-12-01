@@ -115,10 +115,18 @@ func (r *jsonRegistry) Validate(ctx context.Context, topic string, payload []byt
 		return fmt.Errorf("%w: invalid json payload: %w", ErrInvalidRecord, err)
 	}
 
-	if err := schema.Validate(value); err != nil {
+	return classifyValidation(topic, schema.Validate(value))
+}
+
+func classifyValidation(topic string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ve *jsonschema.ValidationError
+	if errors.As(err, &ve) {
 		return fmt.Errorf("%w: %w", ErrInvalidRecord, err)
 	}
-	return nil
+	return fmt.Errorf("schema %s: %w", topic, err)
 }
 
 func (r *jsonRegistry) getSchema(ctx context.Context, topic string) (*jsonschema.Schema, error) {
