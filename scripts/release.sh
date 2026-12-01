@@ -21,6 +21,10 @@ Usage: scripts/release.sh -tag vX.Y.Z
 
 Prepares a release branch, bumps versions, generates release notes from git
 history, commits, and pushes the branch.
+
+The KafScale chart version becomes X.Y.Z and must be newer than the current
+one. Each processor chart gets a patch bump from its current version. Every
+chart appVersion becomes vX.Y.Z.
 EOF
 }
 
@@ -54,18 +58,42 @@ if [[ ! "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
   exit 1
 fi
 
-major="${BASH_REMATCH[1]}"
-minor="${BASH_REMATCH[2]}"
-patch="${BASH_REMATCH[3]}"
+chart_version="${tag#v}"
+main_chart="deploy/helm/kafscale/Chart.yaml"
+addon_charts=(addons/processors/*/deploy/helm/*/Chart.yaml)
+branch="prep-${tag}"
+release_file="docs/releases/${tag}.md"
 
-if [[ "$minor" -eq 0 ]]; then
-  echo "Minor version must be >= 1 to map chart version (0.(minor-1).patch)." >&2
+chart_field() {
+  sed -n -E "s/^$2: \"?([^\"]*)\"?$/\1/p" "$1"
+}
+
+rewrite() {
+  local file="$1" expression="$2" updated
+  updated="$(sed -E "$expression" "$file")"
+  printf '%s\n' "$updated" > "$file"
+}
+
+current_chart_version="$(chart_field "$main_chart" version)"
+if [[ "$current_chart_version" == "$chart_version" || "$(printf '%s\n%s\n' "$current_chart_version" "$chart_version" | sort -V | tail -n 1)" != "$chart_version" ]]; then
+  echo "Chart version $chart_version must be newer than the current $current_chart_version in $main_chart." >&2
   exit 1
 fi
 
-chart_version="0.$((minor - 1)).$patch"
-addon_chart_version="0.1.$patch"
-branch="prep-${tag}"
+addon_chart_versions=()
+for chart in "${addon_charts[@]}"; do
+  current="$(chart_field "$chart" version)"
+  if [[ ! "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    echo "Chart version in $chart must match X.Y.Z, got: $current" >&2
+    exit 1
+  fi
+  addon_chart_versions+=("${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))")
+done
+
+if [[ -e "$release_file" ]]; then
+  echo "Release notes already exist: $release_file" >&2
+  exit 1
+fi
 
 if [[ -n "$(git status --porcelain)" ]]; then
   echo "Working tree is dirty; commit or stash changes before running." >&2
@@ -74,23 +102,16 @@ fi
 
 git checkout -b "$branch"
 
-sed -i '' -E "s/^version: .*/version: ${chart_version}/" deploy/helm/kafscale/Chart.yaml
-sed -i '' -E "s/^appVersion: .*/appVersion: \"${tag}\"/" deploy/helm/kafscale/Chart.yaml
+rewrite "$main_chart" "s/^version: .*/version: ${chart_version}/; s/^appVersion: .*/appVersion: \"${tag}\"/"
 
-while IFS= read -r chart; do
-  sed -i '' -E "s/^version: .*/version: ${addon_chart_version}/" "$chart"
-  sed -i '' -E "s/^appVersion: .*/appVersion: \"${tag}\"/" "$chart"
-done < <(rg --files -g 'addons/processors/*/deploy/helm/*/Chart.yaml')
+for i in "${!addon_charts[@]}"; do
+  rewrite "${addon_charts[$i]}" "s/^version: .*/version: ${addon_chart_versions[$i]}/; s/^appVersion: .*/appVersion: \"${tag}\"/"
+done
 
-while IFS= read -r modfile; do
-  sed -i '' -E "s|(github.com/KafScale/platform/v2) v[0-9]+\.[0-9]+\.[0-9]+|\\1 ${tag}|g" "$modfile"
-done < <(rg --files -g 'addons/processors/**/go.mod')
-
-release_file="docs/releases/${tag}.md"
-if [[ -e "$release_file" ]]; then
-  echo "Release notes already exist: $release_file" >&2
-  exit 1
-fi
+modfiles=(addons/processors/*/go.mod)
+for modfile in "${modfiles[@]}"; do
+  rewrite "$modfile" "s|(github.com/KafScale/platform/v2) v[0-9]+\.[0-9]+\.[0-9]+|\\1 ${tag}|g"
+done
 
 prev_tag="$(git tag -l 'v*' | sort -V | tail -n 1)"
 log_range="HEAD"
@@ -144,12 +165,7 @@ ${commit_notes}
 - No known runtime vulnerabilities were fixed in this release.
 EOF
 
-git add deploy/helm/kafscale/Chart.yaml \
-  addons/processors/iceberg-processor/deploy/helm/iceberg-processor/Chart.yaml \
-  addons/processors/sql-processor/deploy/helm/sql-processor/Chart.yaml \
-  addons/processors/skeleton/deploy/helm/skeleton-processor/Chart.yaml \
-  addons/processors/iceberg-processor/go.mod \
-  "$release_file"
+git add "$main_chart" "${addon_charts[@]}" "${modfiles[@]}" "$release_file"
 
 git commit -m "release: prep ${tag}"
 git push -u origin "$branch"
