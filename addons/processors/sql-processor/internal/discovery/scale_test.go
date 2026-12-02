@@ -526,3 +526,49 @@ func TestTimeIndexReadsThatFailTemporarilyAreRetried(t *testing.T) {
 		t.Fatalf("reads %d, want 1 footer and 2 time index reads", got)
 	}
 }
+
+func TestCachedListerBoundsEmptyTopicEntriesAndDropsThemAfterTheTTL(t *testing.T) {
+	b := newFakeBucket()
+	const bound = 10
+	c := newCachedLister(testLister(b, 0, 0), time.Minute, bound)
+	ctx := context.Background()
+	for i := 0; i < 30; i++ {
+		topic := fmt.Sprintf("empty-%d", i)
+		segments, err := ListTopics(ctx, c, []string{topic})
+		if err != nil || len(segments) != 0 {
+			t.Fatalf("topic %s: %v %v", topic, segments, err)
+		}
+	}
+	c.mu.Lock()
+	if got := len(c.topics); got > bound {
+		c.mu.Unlock()
+		t.Fatalf("cached %d empty topics, want at most %d", got, bound)
+	}
+	if c.topicSize > bound {
+		c.mu.Unlock()
+		t.Fatalf("topicSize %d, want at most %d", c.topicSize, bound)
+	}
+	if len(c.topics) != c.topicSize {
+		c.mu.Unlock()
+		t.Fatalf("empty topics occupy %d slots, cache has %d entries", c.topicSize, len(c.topics))
+	}
+	for _, entry := range c.topics {
+		entry.expiresAt = time.Now().Add(-time.Second)
+	}
+	c.mu.Unlock()
+
+	if segments, err := ListTopics(ctx, c, []string{"empty-0"}); err != nil || len(segments) != 0 {
+		t.Fatalf("relist after expiry: %v %v", segments, err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.topics) != 1 {
+		t.Fatalf("after expiry the cache has %d topics, want only the one just listed", len(c.topics))
+	}
+	if _, ok := c.topics["empty-0"]; !ok {
+		t.Fatalf("wanted empty-0 kept, have %v", c.topics)
+	}
+	if c.topicSize != 1 {
+		t.Fatalf("topicSize %d, want 1", c.topicSize)
+	}
+}
