@@ -21,10 +21,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/metrics"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestParseIndex(t *testing.T) {
@@ -78,13 +83,29 @@ func TestDecodeRecordBatch(t *testing.T) {
 	}
 }
 
-func TestDecodeBatchCompressed(t *testing.T) {
-	record := buildRecord(0, 0, []byte("k"), []byte("v"))
-	batch := buildBatch(5, 1000, record)
-	batch[21] = 0
-	batch[22] = 1
-	if _, err := decodeBatchRecords(batch, "orders", 0); err == nil {
-		t.Fatalf("expected error for compressed batch")
+func TestDecodeCountsAndLogsAnUndecodableSegmentOnce(t *testing.T) {
+	batch := buildBatch(5, 1000, buildRecord(0, 0, []byte("k"), []byte("v")))
+	batch[21], batch[22] = 0, 1
+	client := &fakeGetObjectClient{objects: map[string][]byte{"orders/0/bad.kfs": buildSegment(batch)}}
+	dec := &s3Decoder{client: client, bucket: "test-bucket", metrics: newS3Metrics()}
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	before := testutil.ToFloat64(metrics.DecodeErrors)
+	for i := 0; i < 2; i++ {
+		_, err := dec.Decode(context.Background(), "orders/0/bad.kfs", "", "orders", 0)
+		if err == nil || !strings.Contains(err.Error(), "orders/0/bad.kfs") || !strings.Contains(err.Error(), "decompress gzip batch at offset 5") {
+			t.Fatalf("got %v", err)
+		}
+	}
+	if got := testutil.ToFloat64(metrics.DecodeErrors); got != before+2 {
+		t.Fatalf("decode errors %v -> %v, want +2", before, got)
+	}
+	if n := strings.Count(logs.String(), "segment=orders/0/bad.kfs failed"); n != 1 {
+		t.Fatalf("logged %d times, want once:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "topic=orders partition=0") {
+		t.Fatalf("log misses topic and partition: %s", logs.String())
 	}
 }
 

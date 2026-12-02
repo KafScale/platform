@@ -220,7 +220,7 @@ key lists a topic override first, when there is one, then its default. With
 | Key | Value | Read-only | Notes |
 |-----|-------|-----------|-------|
 | `cleanup.policy` | `delete` | Yes | No log compaction. Brokers do not expire segments; S3 lifecycle rules do. |
-| `compression.type` | `producer` | Yes | Batches are stored as the producer compressed them. CreateTopics accepts only `producer`. |
+| `compression.type` | `producer` | Yes | Batches are stored as the producer compressed them. CreateTopics accepts only `producer`. The SQL and Iceberg processors decode gzip, snappy, lz4 and zstd batches. |
 | `message.timestamp.type` | `CreateTime` | Yes | Producer timestamps are kept. |
 | `min.insync.replicas` | `1` | Yes | One copy of each partition in S3. |
 | `retention.bytes` | stored value, default `-1` | No | Stored only. Brokers do not delete records by size. |

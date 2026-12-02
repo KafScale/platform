@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -30,6 +32,7 @@ import (
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/config"
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/metrics"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const (
@@ -127,7 +130,37 @@ func (d *s3Decoder) Decode(ctx context.Context, segmentKey, _ string, topic stri
 		return nil, fmt.Errorf("download segment: %w", err)
 	}
 
-	return decodeSegment(segmentBytes, topic, partition)
+	records, err := decodeSegment(segmentBytes, topic, partition)
+	if err != nil {
+		d.metrics.decodeErrors.Inc()
+		if decodeFailureLog.first(segmentKey, err.Error()) {
+			log.Printf("decode segment topic=%s partition=%d segment=%s failed: %v", topic, partition, segmentKey, err)
+		}
+		return nil, fmt.Errorf("decode segment %s: %w", segmentKey, err)
+	}
+	return records, nil
+}
+
+const decodeFailureLogLimit = 4096
+
+type failureLog struct {
+	mu   sync.Mutex
+	seen map[string]string
+}
+
+var decodeFailureLog = &failureLog{}
+
+func (l *failureLog) first(key, reason string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seen[key] == reason {
+		return false
+	}
+	if l.seen == nil || len(l.seen) >= decodeFailureLogLimit {
+		l.seen = make(map[string]string)
+	}
+	l.seen[key] = reason
+	return true
 }
 
 func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, error) {
@@ -196,10 +229,6 @@ func decodeBatchRecords(batch []byte, topic string, partition int32) ([]Record, 
 	}
 
 	attributes := int16(binary.BigEndian.Uint16(batch[21:23]))
-	if compressionType(attributes) != 0 {
-		return nil, fmt.Errorf("compressed batches are not supported")
-	}
-
 	baseOffset := int64(binary.BigEndian.Uint64(batch[0:8]))
 	firstTimestamp := int64(binary.BigEndian.Uint64(batch[27:35]))
 	recordCount := int32(binary.BigEndian.Uint32(batch[57:61]))
@@ -207,13 +236,16 @@ func decodeBatchRecords(batch []byte, topic string, partition int32) ([]Record, 
 		return nil, nil
 	}
 
-	recordsData := batch[recordBatchHeaderLen:]
+	recordsData, err := decompressRecords(batch[recordBatchHeaderLen:], attributes, baseOffset)
+	if err != nil {
+		return nil, err
+	}
 	reader := bytes.NewReader(recordsData)
 	records := make([]Record, 0, recordCount)
 	for i := int32(0); i < recordCount; i++ {
 		record, err := decodeRecord(reader, baseOffset, firstTimestamp, topic, partition)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("decode record %d of the batch at offset %d: %w", i, baseOffset, err)
 		}
 		records = append(records, record)
 	}
@@ -380,4 +412,24 @@ func readString(reader *bytes.Reader, length int32) (string, error) {
 
 func compressionType(attributes int16) int8 {
 	return int8(attributes & 0x07)
+}
+
+var batchDecompressor = kgo.DefaultDecompressor()
+
+var codecNames = map[int16]string{1: "gzip", 2: "snappy", 3: "lz4", 4: "zstd"}
+
+func decompressRecords(data []byte, attributes int16, baseOffset int64) ([]byte, error) {
+	codec := int16(compressionType(attributes))
+	if codec == 0 {
+		return data, nil
+	}
+	name, ok := codecNames[codec]
+	if !ok {
+		return nil, fmt.Errorf("batch at offset %d uses unknown compression codec %d", baseOffset, codec)
+	}
+	out, err := batchDecompressor.Decompress(data, kgo.CompressionCodecType(codec))
+	if err != nil {
+		return nil, fmt.Errorf("decompress %s batch at offset %d: %w", name, baseOffset, err)
+	}
+	return out, nil
 }

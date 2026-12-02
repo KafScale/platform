@@ -23,7 +23,7 @@ The security changes are based on PR #332. Alert closure must be checked on
 | Component | Patched version | Scope |
 | --- | --- | --- |
 | OpenTelemetry SDK and trace | 1.47.0 | Root, SQL and Iceberg Go modules |
-| klauspost/compress | 1.20.2 | Root and Iceberg Go modules |
+| klauspost/compress | 1.20.2 | Root, SQL and Iceberg Go modules |
 | golang.org/x/net | 0.62.0 | Root, SQL and Iceberg Go modules |
 | golang.org/x/crypto | 0.59.0 | Root, SQL and Iceberg Go modules |
 | go-jose/v4 | 4.1.6 | Iceberg processor |

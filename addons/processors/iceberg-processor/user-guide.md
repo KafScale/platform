@@ -26,7 +26,9 @@ For implementation details and code changes, see `developer.md`.
 ## What It Does
 
 - Reads completed KafScale segments from S3.
-- Decodes records and writes them to Iceberg tables (append-only).
+- Decodes records and writes them to Iceberg tables (append-only). Batches
+  compressed with gzip, snappy (including the xerial framing of the Java
+  client), lz4 or zstd decode like uncompressed ones.
 - Tracks offsets with a lease-per-partition model (at-least-once).
 - Optional JSON schema validation and schema-driven columns.
 
@@ -242,6 +244,14 @@ Offsets are tracked per topic partition with a TTL lease:
 - If a write fails, the pod stops on that partition, releases the lease, and
   retries from the committed offset on the next poll. Later segments of that
   partition wait, so no offsets are skipped.
+- A segment that cannot be read or decoded (download error, corrupt batch or
+  unknown codec) stops that partition in the same way, so no records are
+  skipped. Every failed attempt adds one to
+  `kafscale_processor_errors_total{stage="decode"}` and sets
+  `kafscale_processor_partition_stalled{topic,partition}` to 1. The pod logs the
+  topic, partition, segment, committed offset and reason once per segment and
+  reason, and logs again when the segment decodes. The gauge goes back to 0 when
+  the partition moves on or another pod holds its lease.
 - If a pod dies, the lease expires and another pod resumes.
 - At-least-once semantics by design.
 
@@ -352,6 +362,8 @@ Key metrics:
 - `kafscale_processor_batches_total{topic}`
 - `kafscale_processor_write_latency_ms{topic}`
 - `kafscale_processor_errors_total{stage}`
+- `kafscale_processor_partition_stalled{topic,partition}`: 1 while a partition
+  waits on a segment that fails to decode. Alert when it stays at 1.
 - `kafscale_processor_last_offset{topic,partition}`
 - `kafscale_processor_watermark_offset{topic,partition}`
 - `kafscale_processor_watermark_timestamp_ms{topic,partition}`
@@ -406,7 +418,10 @@ spec:
   it on in production.
 - `InvalidTableLocation` or `FailedToSetProperties` on create or write: the
   catalog manages table locations. Set `iceberg.catalog.manages_locations: true`.
-- Offsets not advancing: check etcd connectivity and lease TTL.
+- Offsets not advancing: check etcd connectivity and lease TTL, and
+  `kafscale_processor_partition_stalled`. When it is 1, the log line
+  `decode segment topic=... partition=... segment=... failed` names the segment
+  and the reason.
 
 ## Cloudflare R2 Data Catalog
 

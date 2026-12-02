@@ -59,6 +59,14 @@ s3://{bucket}/{namespace}/{topic}/{partition}/segment-{base_offset}.index
 
 KFS segment formats are defined in `kafscale-spec.md`.
 
+Record batches are read the way a Kafka consumer reads them: uncompressed,
+gzip, snappy (including the xerial framing of the Java client), lz4 and zstd
+batches all decode, so producers can use any `compression.type`. A batch that
+cannot be decoded (corrupt data or an unknown codec) fails the query with the
+segment key and batch offset in the error, adds one to
+`kafsql_decode_errors_total`, and logs the topic, partition, segment and reason
+once per segment.
+
 ## Configuration Overview
 
 KAFSQL reads a YAML config file mounted into the container, or only
@@ -408,6 +416,7 @@ Prometheus metrics are exposed on `server.metrics_listen` (default `:9090`):
 - Query totals/durations/rows/bytes.
 - S3 request counts and durations.
 - Queue depth and rejection counters.
+- `kafsql_decode_errors_total`: segments that could not be decoded.
 
 ## Logs and Audit
 
