@@ -62,8 +62,8 @@ func (s *Server) getGenerations() (generationSource, error) {
 	return s.generations, nil
 }
 
-func (s *Server) listCurrentSegments(ctx context.Context, lister discovery.Lister) ([]discovery.SegmentRef, error) {
-	segments, err := lister.ListCompleted(ctx)
+func (s *Server) listCurrentSegments(ctx context.Context, lister discovery.Lister, topics ...string) ([]discovery.SegmentRef, error) {
+	segments, err := discovery.ListTopics(ctx, lister, topics)
 	if err != nil {
 		return nil, err
 	}

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,6 +55,44 @@ type Lister interface {
 	ListCompleted(ctx context.Context) ([]SegmentRef, error)
 }
 
+type TopicLister interface {
+	ListTopics(ctx context.Context, topics []string) ([]SegmentRef, error)
+}
+
+func ListTopics(ctx context.Context, lister Lister, topics []string) ([]SegmentRef, error) {
+	topics = slices.DeleteFunc(slices.Clone(topics), func(topic string) bool { return topic == "" })
+	if len(topics) == 0 {
+		return lister.ListCompleted(ctx)
+	}
+	if topicLister, ok := lister.(TopicLister); ok {
+		return topicLister.ListTopics(ctx, topics)
+	}
+	segments, err := lister.ListCompleted(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return filterTopics(segments, topics), nil
+}
+
+func filterTopics(segments []SegmentRef, topics []string) []SegmentRef {
+	want := topicSet(topics)
+	out := segments[:0:0]
+	for _, segment := range segments {
+		if want[segment.Topic] {
+			out = append(out, segment)
+		}
+	}
+	return out
+}
+
+func topicSet(topics []string) map[string]bool {
+	out := make(map[string]bool, len(topics))
+	for _, topic := range topics {
+		out[topic] = true
+	}
+	return out
+}
+
 func New(cfg config.Config) (Lister, error) {
 	client, err := newS3Client(cfg)
 	if err != nil {
@@ -61,9 +100,11 @@ func New(cfg config.Config) (Lister, error) {
 	}
 
 	base := &s3Lister{
-		client: client,
-		bucket: cfg.S3.Bucket,
-		prefix: normalizePrefix(cfg.S3.Namespace),
+		client:      client,
+		bucket:      cfg.S3.Bucket,
+		prefix:      normalizePrefix(cfg.S3.Namespace),
+		verified:    newVerifiedSegments(cfg.DiscoveryCache.VerifiedMaxEntries),
+		concurrency: cfg.DiscoveryCache.CheckConcurrency,
 	}
 	if cfg.TimeIndex.Enabled {
 		base.timeIndex = newTimeIndexReader(client, cfg.S3.Bucket, cfg.TimeIndex.KeySuffix)
@@ -106,61 +147,53 @@ func newS3Client(cfg config.Config) (*s3.Client, error) {
 	return client, nil
 }
 
+type s3ListGetter interface {
+	s3.ListObjectsV2APIClient
+	s3Getter
+}
+
 type s3Lister struct {
-	client    *s3.Client
-	bucket    string
-	prefix    string
-	timeIndex *timeIndexReader
+	client      s3ListGetter
+	bucket      string
+	prefix      string
+	timeIndex   *timeIndexReader
+	verified    *verifiedSegments
+	concurrency int
 }
 
 func (l *s3Lister) ListCompleted(ctx context.Context) ([]SegmentRef, error) {
+	return l.list(ctx, []string{l.prefix}, nil)
+}
+
+func (l *s3Lister) ListTopics(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	want := topicSet(topics)
+	prefixes := make([]string, 0, len(want))
+	for topic := range want {
+		if topic == "" || strings.Contains(topic, "/") {
+			continue
+		}
+		prefixes = append(prefixes, l.prefix+topic)
+	}
+	sort.Strings(prefixes)
+	return l.list(ctx, prefixes, want)
+}
+
+func (l *s3Lister) list(ctx context.Context, prefixes []string, want map[string]bool) ([]SegmentRef, error) {
 	entries := make(map[segmentKey]*segmentEntry)
-	input := &s3.ListObjectsV2Input{
-		Bucket: aws.String(l.bucket),
-		Prefix: aws.String(l.prefix),
-	}
-	paginator := s3.NewListObjectsV2Paginator(l.client, input)
-	for paginator.HasMorePages() {
-		start := time.Now()
-		metrics.S3Requests.WithLabelValues("list").Inc()
-		page, err := paginator.NextPage(ctx)
-		metrics.S3Duration.WithLabelValues("list").Observe(float64(time.Since(start).Milliseconds()))
-		if err != nil {
-			metrics.S3Errors.WithLabelValues("list").Inc()
-			return nil, fmt.Errorf("list objects: %w", err)
-		}
-
-		for _, obj := range page.Contents {
-			key := aws.ToString(obj.Key)
-			parsed, kind, ok := parseSegmentKey(l.prefix, key)
-			if !ok {
-				continue
-			}
-			entry := entries[parsed]
-			if entry == nil {
-				entry = &segmentEntry{}
-				entries[parsed] = entry
-			}
-			if kind == "kfs" {
-				entry.kfsKey = key
-				entry.kfsSize = aws.ToInt64(obj.Size)
-				entry.kfsModified = aws.ToTime(obj.LastModified)
-			} else {
-				entry.indexKey = key
-			}
+	for _, prefix := range prefixes {
+		if err := l.collect(ctx, prefix, want, entries); err != nil {
+			return nil, err
 		}
 	}
 
-	segments := make([]SegmentRef, 0, len(entries))
+	candidates := make([]SegmentRef, 0, len(entries))
+	listed := make(map[string]bool, len(entries))
 	for key, entry := range entries {
 		if entry.kfsKey == "" || entry.indexKey == "" {
 			continue
 		}
-		ok, err := l.hasFooterMagic(ctx, entry.kfsKey)
-		if err != nil || !ok {
-			continue
-		}
-		segment := SegmentRef{
+		listed[entry.kfsKey] = true
+		candidates = append(candidates, SegmentRef{
 			Topic:        topicName(key.topic),
 			StorageTopic: key.topic,
 			Partition:    key.partition,
@@ -170,11 +203,22 @@ func (l *s3Lister) ListCompleted(ctx context.Context) ([]SegmentRef, error) {
 			SizeBytes:    entry.kfsSize,
 			LastModified: entry.kfsModified,
 			MinOffset:    int64Ptr(key.baseOffset),
+		})
+	}
+	l.verified.prune(prefixes, listed)
+
+	complete := make([]bool, len(candidates))
+	runBounded(ctx, len(candidates), l.workers(), func(i int) {
+		complete[i] = l.verify(ctx, &candidates[i])
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	segments := candidates[:0]
+	for i, segment := range candidates {
+		if complete[i] {
+			segments = append(segments, segment)
 		}
-		if l.timeIndex != nil {
-			l.timeIndex.enrich(ctx, &segment)
-		}
-		segments = append(segments, segment)
 	}
 
 	sort.Slice(segments, func(i, j int) bool {
@@ -199,6 +243,79 @@ func (l *s3Lister) ListCompleted(ctx context.Context) ([]SegmentRef, error) {
 	}
 
 	return segments, nil
+}
+
+func (l *s3Lister) collect(ctx context.Context, prefix string, want map[string]bool, entries map[segmentKey]*segmentEntry) error {
+	input := &s3.ListObjectsV2Input{
+		Bucket: aws.String(l.bucket),
+		Prefix: aws.String(prefix),
+	}
+	paginator := s3.NewListObjectsV2Paginator(l.client, input)
+	for paginator.HasMorePages() {
+		start := time.Now()
+		metrics.S3Requests.WithLabelValues("list").Inc()
+		page, err := paginator.NextPage(ctx)
+		metrics.S3Duration.WithLabelValues("list").Observe(float64(time.Since(start).Milliseconds()))
+		if err != nil {
+			metrics.S3Errors.WithLabelValues("list").Inc()
+			return fmt.Errorf("list objects: %w", err)
+		}
+
+		for _, obj := range page.Contents {
+			key := aws.ToString(obj.Key)
+			parsed, kind, ok := parseSegmentKey(l.prefix, key)
+			if !ok {
+				continue
+			}
+			if want != nil && !want[topicName(parsed.topic)] {
+				continue
+			}
+			entry := entries[parsed]
+			if entry == nil {
+				entry = &segmentEntry{}
+				entries[parsed] = entry
+			}
+			if kind == "kfs" {
+				entry.kfsKey = key
+				entry.kfsSize = aws.ToInt64(obj.Size)
+				entry.kfsModified = aws.ToTime(obj.LastModified)
+			} else {
+				entry.indexKey = key
+			}
+		}
+	}
+	return nil
+}
+
+func (l *s3Lister) workers() int {
+	if l.concurrency > 0 {
+		return l.concurrency
+	}
+	return defaultCheckConcurrency
+}
+
+func (l *s3Lister) verify(ctx context.Context, segment *SegmentRef) bool {
+	id := verifiedID{size: segment.SizeBytes, modified: segment.LastModified}
+	entry, ok := l.verified.get(segment.SegmentKey, id)
+	if !ok {
+		complete, err := l.hasFooterMagic(ctx, segment.SegmentKey)
+		if err != nil || !complete {
+			return false
+		}
+		entry = verifiedEntry{key: segment.SegmentKey, id: id}
+	}
+	if l.timeIndex != nil {
+		if entry.timeIndex == nil {
+			if footer, err := l.timeIndex.footerFor(ctx, segment.SegmentKey); err == nil {
+				entry.timeIndex = &footer
+			}
+		}
+		if entry.timeIndex != nil {
+			applyTimeIndexFooter(segment, *entry.timeIndex)
+		}
+	}
+	l.verified.put(entry)
+	return true
 }
 
 func (l *s3Lister) hasFooterMagic(ctx context.Context, key string) (bool, error) {
@@ -249,6 +366,13 @@ type cachedLister struct {
 	mu         sync.Mutex
 	expiresAt  time.Time
 	segments   []SegmentRef
+	topics     map[string]*topicCacheEntry
+	topicSize  int
+}
+
+type topicCacheEntry struct {
+	segments  []SegmentRef
+	expiresAt time.Time
 }
 
 func newCachedLister(inner Lister, ttl time.Duration, maxEntries int) *cachedLister {
@@ -285,6 +409,102 @@ func (c *cachedLister) ListCompleted(ctx context.Context) ([]SegmentRef, error) 
 	c.expiresAt = now.Add(c.ttl)
 	c.mu.Unlock()
 	return segments, nil
+}
+
+func (c *cachedLister) ListTopics(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	now := time.Now()
+	want := topicSet(topics)
+	var out, full []SegmentRef
+	var missing []string
+	c.mu.Lock()
+	if len(c.segments) > 0 && now.Before(c.expiresAt) {
+		full = c.segments
+	}
+	for topic := range want {
+		if entry, ok := c.topics[topic]; ok && now.Before(entry.expiresAt) {
+			out = append(out, cloneSegments(entry.segments)...)
+			continue
+		}
+		missing = append(missing, topic)
+	}
+	if full != nil && len(missing) > 0 {
+		out = append(out, cloneSegments(filterTopics(full, missing))...)
+		missing = nil
+	}
+	c.mu.Unlock()
+	if len(missing) == 0 {
+		metrics.DiscoveryCacheHits.Inc()
+		sortSegments(out)
+		return out, nil
+	}
+
+	metrics.DiscoveryCacheMisses.Inc()
+	sort.Strings(missing)
+	listed, err := ListTopics(ctx, c.inner, missing)
+	if err != nil {
+		return nil, err
+	}
+	byTopic := make(map[string][]SegmentRef, len(missing))
+	for _, segment := range listed {
+		byTopic[segment.Topic] = append(byTopic[segment.Topic], segment)
+	}
+	c.mu.Lock()
+	for _, topic := range missing {
+		c.storeTopic(topic, cloneSegments(byTopic[topic]), now.Add(c.ttl), now)
+	}
+	c.mu.Unlock()
+	out = append(out, listed...)
+	sortSegments(out)
+	return out, nil
+}
+
+func (c *cachedLister) storeTopic(topic string, segments []SegmentRef, expiresAt, now time.Time) {
+	if c.topics == nil {
+		c.topics = make(map[string]*topicCacheEntry)
+	}
+	if old, ok := c.topics[topic]; ok {
+		c.topicSize -= len(old.segments)
+		delete(c.topics, topic)
+	}
+	if c.maxEntries > 0 && len(segments) > c.maxEntries {
+		return
+	}
+	for name, entry := range c.topics {
+		if c.maxEntries <= 0 || c.topicSize+len(segments) <= c.maxEntries {
+			break
+		}
+		if !now.Before(entry.expiresAt) {
+			c.topicSize -= len(entry.segments)
+			delete(c.topics, name)
+		}
+	}
+	for c.maxEntries > 0 && c.topicSize+len(segments) > c.maxEntries {
+		oldest := ""
+		for name, entry := range c.topics {
+			if oldest == "" || entry.expiresAt.Before(c.topics[oldest].expiresAt) {
+				oldest = name
+			}
+		}
+		if oldest == "" {
+			break
+		}
+		c.topicSize -= len(c.topics[oldest].segments)
+		delete(c.topics, oldest)
+	}
+	c.topics[topic] = &topicCacheEntry{segments: segments, expiresAt: expiresAt}
+	c.topicSize += len(segments)
+}
+
+func sortSegments(segments []SegmentRef) {
+	sort.SliceStable(segments, func(i, j int) bool {
+		if segments[i].StorageTopic != segments[j].StorageTopic {
+			return segments[i].StorageTopic < segments[j].StorageTopic
+		}
+		if segments[i].Partition != segments[j].Partition {
+			return segments[i].Partition < segments[j].Partition
+		}
+		return segments[i].BaseOffset < segments[j].BaseOffset
+	})
 }
 
 func cloneSegments(segments []SegmentRef) []SegmentRef {

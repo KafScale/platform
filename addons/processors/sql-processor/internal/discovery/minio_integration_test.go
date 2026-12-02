@@ -94,6 +94,12 @@ func TestMinioDiscoveryAndDecode(t *testing.T) {
 	if len(segments) != 1 {
 		t.Fatalf("expected 1 segment, got %d", len(segments))
 	}
+	if segments, err := ListTopics(ctx, lister, []string{topic}); err != nil || len(segments) != 1 {
+		t.Fatalf("list topic %s: %d segments, %v", topic, len(segments), err)
+	}
+	if segments, err := ListTopics(ctx, lister, []string{"payments"}); err != nil || len(segments) != 0 {
+		t.Fatalf("list topic payments: %d segments, %v", len(segments), err)
+	}
 
 	dec, err := decoder.New(cfg)
 	if err != nil {

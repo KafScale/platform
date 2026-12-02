@@ -62,14 +62,22 @@ func (r *timeIndexReader) enrich(ctx context.Context, segment *SegmentRef) {
 	if segment.MinTimestamp != nil && segment.MaxTimestamp != nil && segment.MinOffset != nil && segment.MaxOffset != nil {
 		return
 	}
-	key := r.indexKey(segment.SegmentKey)
-	if key == "" {
-		return
-	}
-	footer, err := r.readFooter(ctx, key)
+	footer, err := r.footerFor(ctx, segment.SegmentKey)
 	if err != nil {
 		return
 	}
+	applyTimeIndexFooter(segment, footer)
+}
+
+func (r *timeIndexReader) footerFor(ctx context.Context, segmentKey string) (timeIndexFooter, error) {
+	key := r.indexKey(segmentKey)
+	if key == "" {
+		return timeIndexFooter{}, fmt.Errorf("segment key %q has no time index", segmentKey)
+	}
+	return r.readFooter(ctx, key)
+}
+
+func applyTimeIndexFooter(segment *SegmentRef, footer timeIndexFooter) {
 	if segment.MinTimestamp == nil {
 		segment.MinTimestamp = int64Ptr(footer.MinTS)
 	}

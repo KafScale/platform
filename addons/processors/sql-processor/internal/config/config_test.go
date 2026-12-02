@@ -43,7 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Metadata.Snapshot.Key == "" {
 		t.Fatalf("expected snapshot key default")
 	}
-	if cfg.DiscoveryCache.TTLSeconds == 0 || cfg.DiscoveryCache.MaxEntries == 0 {
+	if cfg.DiscoveryCache.TTLSeconds == 0 || cfg.DiscoveryCache.MaxEntries == 0 || cfg.DiscoveryCache.VerifiedMaxEntries != 100000 || cfg.DiscoveryCache.CheckConcurrency != 16 {
 		t.Fatalf("expected discovery cache defaults")
 	}
 	if cfg.Manifest.Key == "" || cfg.Manifest.TTLSeconds == 0 {
@@ -77,6 +77,8 @@ func TestLoadEnvOverrides(t *testing.T) {
 	t.Setenv("KAFSQL_METADATA_SNAPSHOT_KEY", "/custom/snapshot")
 	t.Setenv("KAFSQL_DISCOVERY_CACHE_TTL_SECONDS", "25")
 	t.Setenv("KAFSQL_DISCOVERY_CACHE_MAX_ENTRIES", "500")
+	t.Setenv("KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES", "-1")
+	t.Setenv("KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY", "4")
 	t.Setenv("KAFSQL_MANIFEST_ENABLED", "true")
 	t.Setenv("KAFSQL_MANIFEST_KEY", "manifests/segments.json")
 	t.Setenv("KAFSQL_MANIFEST_TTL_SECONDS", "45")
@@ -119,7 +121,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	if cfg.Metadata.Snapshot.Key != "/custom/snapshot" {
 		t.Fatalf("expected snapshot key override, got %q", cfg.Metadata.Snapshot.Key)
 	}
-	if cfg.DiscoveryCache.TTLSeconds != 25 || cfg.DiscoveryCache.MaxEntries != 500 {
+	if cfg.DiscoveryCache.TTLSeconds != 25 || cfg.DiscoveryCache.MaxEntries != 500 || cfg.DiscoveryCache.VerifiedMaxEntries != -1 || cfg.DiscoveryCache.CheckConcurrency != 4 {
 		t.Fatalf("expected discovery cache overrides, got %+v", cfg.DiscoveryCache)
 	}
 	if !cfg.Manifest.Enabled || cfg.Manifest.Key != "manifests/segments.json" || cfg.Manifest.TTLSeconds != 45 {

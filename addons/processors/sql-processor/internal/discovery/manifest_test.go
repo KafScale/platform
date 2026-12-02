@@ -146,3 +146,24 @@ func (f *fakeS3Getter) GetObject(ctx context.Context, params *s3.GetObjectInput,
 		ContentLength: aws.Int64(int64(len(f.payload))),
 	}, nil
 }
+
+func TestManifestListerListsTopicsFromTheManifestOrTheFallback(t *testing.T) {
+	payload := []byte(`[{"topic":"orders","partition":0,"segment_key":"orders/0/segment-1.kfs","index_key":"orders/0/segment-1.index"},{"topic":"payments","partition":0,"segment_key":"payments/0/segment-1.kfs","index_key":"payments/0/segment-1.index"}]`)
+	getter := &fakeS3Getter{payload: payload}
+	lister := newManifestLister(getter, "bucket", "", "manifest.json", time.Minute, nil)
+	for i := 0; i < 2; i++ {
+		segments, err := lister.ListTopics(context.Background(), []string{"payments"})
+		if err != nil || len(segments) != 1 || segments[0].Topic != "payments" {
+			t.Fatalf("segments %+v, %v", segments, err)
+		}
+	}
+	if getter.calls != 1 {
+		t.Fatalf("manifest read %d times, want 1", getter.calls)
+	}
+	fallback := &fakeLister{segments: []SegmentRef{{Topic: "orders"}, {Topic: "payments"}}}
+	lister = newManifestLister(&fakeS3Getter{err: errors.New("no manifest")}, "bucket", "", "manifest.json", 0, fallback)
+	segments, err := lister.ListTopics(context.Background(), []string{"orders"})
+	if err != nil || len(segments) != 1 || segments[0].Topic != "orders" {
+		t.Fatalf("fallback segments %+v, %v", segments, err)
+	}
+}

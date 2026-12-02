@@ -114,8 +114,10 @@ type QueryConfig struct {
 }
 
 type DiscoveryCacheConfig struct {
-	TTLSeconds int `yaml:"ttl_seconds"`
-	MaxEntries int `yaml:"max_entries"`
+	TTLSeconds         int `yaml:"ttl_seconds"`
+	MaxEntries         int `yaml:"max_entries"`
+	VerifiedMaxEntries int `yaml:"verified_max_entries"`
+	CheckConcurrency   int `yaml:"check_concurrency"`
 }
 
 type ManifestConfig struct {
@@ -281,6 +283,12 @@ func applyDefaults(cfg *Config) {
 	if cfg.DiscoveryCache.MaxEntries == 0 {
 		cfg.DiscoveryCache.MaxEntries = 10000
 	}
+	if cfg.DiscoveryCache.VerifiedMaxEntries == 0 {
+		cfg.DiscoveryCache.VerifiedMaxEntries = 100000
+	}
+	if cfg.DiscoveryCache.CheckConcurrency <= 0 {
+		cfg.DiscoveryCache.CheckConcurrency = 16
+	}
 	if cfg.Manifest.Key == "" {
 		cfg.Manifest.Key = "manifest.json"
 	}
@@ -356,6 +364,8 @@ func applyEnvOverrides(cfg *Config) {
 
 	setInt(&cfg.DiscoveryCache.TTLSeconds, "KAFSQL_DISCOVERY_CACHE_TTL_SECONDS")
 	setInt(&cfg.DiscoveryCache.MaxEntries, "KAFSQL_DISCOVERY_CACHE_MAX_ENTRIES")
+	setInt(&cfg.DiscoveryCache.VerifiedMaxEntries, "KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES")
+	setInt(&cfg.DiscoveryCache.CheckConcurrency, "KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY")
 	setBool(&cfg.Manifest.Enabled, "KAFSQL_MANIFEST_ENABLED")
 	setString(&cfg.Manifest.Key, "KAFSQL_MANIFEST_KEY")
 	setInt(&cfg.Manifest.TTLSeconds, "KAFSQL_MANIFEST_TTL_SECONDS")

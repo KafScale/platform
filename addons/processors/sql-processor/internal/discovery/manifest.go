@@ -107,6 +107,32 @@ func (m *manifestLister) ListCompleted(ctx context.Context) ([]SegmentRef, error
 	return segments, nil
 }
 
+func (m *manifestLister) ListTopics(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	now := time.Now()
+	m.mu.Lock()
+	if len(m.segments) > 0 && now.Before(m.expiresAt) {
+		cached := cloneSegments(filterTopics(m.segments, topics))
+		m.mu.Unlock()
+		return cached, nil
+	}
+	m.mu.Unlock()
+
+	segments, err := m.loadManifest(ctx)
+	if err != nil || len(segments) == 0 {
+		if m.fallback != nil {
+			return ListTopics(ctx, m.fallback, topics)
+		}
+		return segments, err
+	}
+	if m.ttl > 0 {
+		m.mu.Lock()
+		m.segments = cloneSegments(segments)
+		m.expiresAt = now.Add(m.ttl)
+		m.mu.Unlock()
+	}
+	return filterTopics(segments, topics), nil
+}
+
 func (m *manifestLister) loadManifest(ctx context.Context) ([]SegmentRef, error) {
 	start := time.Now()
 	metrics.S3Requests.WithLabelValues("get_manifest").Inc()
