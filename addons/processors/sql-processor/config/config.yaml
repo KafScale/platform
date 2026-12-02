@@ -35,6 +35,10 @@ discovery_cache:
   verified_max_entries: 100000
   check_concurrency: 16
 
+segment_cache:
+  max_bytes: 268435456
+  max_segment_bytes: 33554432
+
 discovery_manifest:
   enabled: false
   key: manifest.json
@@ -83,3 +87,5 @@ query:
   max_concurrent: 20
   queue_size: 50
   queue_timeout_seconds: 10
+  read_concurrency: 8
+  max_parallel_reads: 32

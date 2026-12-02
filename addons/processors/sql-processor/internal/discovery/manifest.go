@@ -140,7 +140,7 @@ func (m *manifestLister) loadManifest(ctx context.Context) ([]SegmentRef, error)
 		Bucket: aws.String(m.bucket),
 		Key:    aws.String(m.key),
 	})
-	metrics.S3Duration.WithLabelValues("get_manifest").Observe(float64(time.Since(start).Milliseconds()))
+	metrics.ObserveDuration(metrics.S3Duration.WithLabelValues("get_manifest"), time.Since(start))
 	if err != nil {
 		metrics.S3Errors.WithLabelValues("get_manifest").Inc()
 		return nil, fmt.Errorf("get manifest: %w", err)

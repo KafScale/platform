@@ -136,7 +136,7 @@ func (b *ManifestBuilder) Build(ctx context.Context) error {
 		Body:        bytes.NewReader(body),
 		ContentType: aws.String("application/json"),
 	})
-	metrics.S3Duration.WithLabelValues("put_manifest").Observe(float64(time.Since(start).Milliseconds()))
+	metrics.ObserveDuration(metrics.S3Duration.WithLabelValues("put_manifest"), time.Since(start))
 	if err != nil {
 		metrics.S3Errors.WithLabelValues("put_manifest").Inc()
 		return fmt.Errorf("put manifest: %w", err)

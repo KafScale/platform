@@ -15,9 +15,19 @@
 
 package metrics
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 const namespace = "kafsql"
+
+var QueryDurationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300}
+
+func ObserveDuration(observer prometheus.Observer, d time.Duration) {
+	observer.Observe(d.Seconds())
+}
 
 var (
 	QueriesTotal = prometheus.NewCounterVec(
@@ -31,9 +41,9 @@ var (
 	QueryDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: namespace,
-			Name:      "query_duration_ms",
-			Help:      "Query duration in milliseconds.",
-			Buckets:   prometheus.DefBuckets,
+			Name:      "query_duration_seconds",
+			Help:      "Query duration in seconds.",
+			Buckets:   QueryDurationBuckets,
 		},
 		[]string{"type", "status"},
 	)
@@ -84,8 +94,8 @@ var (
 	S3Duration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: namespace,
-			Name:      "s3_request_duration_ms",
-			Help:      "S3 request duration in milliseconds.",
+			Name:      "s3_request_duration_seconds",
+			Help:      "S3 request duration in seconds.",
 			Buckets:   prometheus.DefBuckets,
 		},
 		[]string{"operation"},
@@ -162,6 +172,27 @@ var (
 			Help:      "Total discovery cache misses.",
 		},
 	)
+	SegmentCacheHits = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "segment_cache_hits_total",
+			Help:      "Segment reads served from the segment cache.",
+		},
+	)
+	SegmentCacheMisses = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "segment_cache_misses_total",
+			Help:      "Segment reads that downloaded the segment from S3.",
+		},
+	)
+	SegmentCacheBytes = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "segment_cache_bytes",
+			Help:      "Bytes of segment data held in the segment cache.",
+		},
+	)
 	QueryQueueDepth = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -186,8 +217,8 @@ var (
 	QueryQueueWait = prometheus.NewHistogram(
 		prometheus.HistogramOpts{
 			Namespace: namespace,
-			Name:      "query_queue_wait_ms",
-			Help:      "Time spent waiting in the query queue in milliseconds.",
+			Name:      "query_queue_wait_seconds",
+			Help:      "Time spent waiting in the query queue in seconds.",
 			Buckets:   prometheus.DefBuckets,
 		},
 	)
@@ -214,6 +245,9 @@ func init() {
 		SchemaMiss,
 		DiscoveryCacheHits,
 		DiscoveryCacheMisses,
+		SegmentCacheHits,
+		SegmentCacheMisses,
+		SegmentCacheBytes,
 		QueryQueueDepth,
 		QueryQueueRejected,
 		QueryQueueTimeout,

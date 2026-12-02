@@ -78,7 +78,7 @@ func (l *queryLimiter) acquire(timeout time.Duration) (func(), error) {
 
 	select {
 	case l.tokens <- struct{}{}:
-		metrics.QueryQueueWait.Observe(float64(time.Since(start).Milliseconds()))
+		metrics.ObserveDuration(metrics.QueryQueueWait, time.Since(start))
 		return func() { <-l.tokens }, nil
 	case <-timer.C:
 		metrics.QueryQueueTimeout.Inc()

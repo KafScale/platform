@@ -99,7 +99,7 @@ func (b *fakeBucket) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Inpu
 	out := &s3.ListObjectsV2Output{}
 	for _, key := range keys[start:end] {
 		obj := b.objects[key]
-		out.Contents = append(out.Contents, types.Object{Key: aws.String(key), Size: aws.Int64(int64(len(obj.data))), LastModified: aws.Time(obj.modified)})
+		out.Contents = append(out.Contents, types.Object{Key: aws.String(key), Size: aws.Int64(int64(len(obj.data))), LastModified: aws.Time(obj.modified), ETag: aws.String(fmt.Sprintf("%q", fmt.Sprintf("%x", obj.data)))})
 	}
 	b.mu.Unlock()
 	if end < len(keys) {
@@ -177,6 +177,9 @@ func TestListTopicsReadsOnlyThePrefixOfTheQueriedTopic(t *testing.T) {
 	for _, segment := range segments {
 		if segment.Topic != "smoke" {
 			t.Fatalf("listed segment of topic %q", segment.Topic)
+		}
+		if segment.ETag == "" || segment.SizeBytes == 0 || segment.LastModified.IsZero() {
+			t.Fatalf("segment %s misses its listed version: %+v", segment.SegmentKey, segment)
 		}
 	}
 	if got := b.gets.Load(); got != 5 {
