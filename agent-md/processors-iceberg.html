@@ -43,9 +43,16 @@ writes to Apache Iceberg tables. It is not a Kafka broker. It trades latency
 
 - Discovers completed KafScale segments in S3.
 - Decodes segments and batches records by topic.
+- Decodes batches compressed with gzip, snappy (including the xerial framing of
+  the Java client), lz4 or zstd like uncompressed ones. A batch may not inflate
+  to more than 256 MiB, and all batches of one segment together may not inflate
+  to more than `processor.max_decompressed_bytes` (default 1 GiB,
+  `KAFSCALE_ICEBERG_PROCESSOR_MAX_DECOMPRESSED_BYTES`). A larger batch or
+  segment counts as undecodable.
 - Maps topics to Iceberg tables via YAML.
 - Writes in append mode with at-least-once semantics.
-- Persists offsets via a lease-per-partition model.
+- Persists offsets via a lease-per-partition model. One replica works through
+  every mapped partition; extra replicas share the partitions.
 - Evolves Iceberg schemas from mapping-defined columns or a schema registry.
 
 ## Isolation and Access
@@ -117,6 +124,103 @@ mappings:
 
 For full configuration and operational guidance, use the user guide.
 
+## Configuration Overview
+
+The processor reads a YAML config file (mounted into the container).
+
+Required fields:
+- `s3.bucket`
+- `iceberg.catalog.type`
+- `iceberg.catalog.uri`
+- `etcd.endpoints` (when `offsets.backend=etcd`)
+- `mappings[]` with `topic` and `table`
+
+Common fields:
+```yaml
+s3:
+  bucket: kafscale-data
+  namespace: production
+  endpoint: ""
+  region: us-east-1
+  path_style: false
+
+iceberg:
+  catalog:
+    type: rest
+    uri: https://iceberg-catalog.example.com
+    token: ""
+    username: ""
+    password: ""
+    manages_locations: false
+  warehouse: s3://iceberg-warehouse/production
+
+offsets:
+  backend: etcd
+  lease_ttl_seconds: 30
+  key_prefix: processors
+
+processor:
+  poll_interval_seconds: 5
+  max_decompressed_bytes: 1073741824
+
+discovery:
+  mode: auto
+
+etcd:
+  endpoints:
+    - http://etcd.kafscale.svc.cluster.local:2379
+  username: ""
+  password: ""
+```
+
+For MinIO or any non-AWS S3 endpoint:
+```yaml
+s3:
+  bucket: kafscale-snapshots
+  namespace: kafscale-demo
+  endpoint: http://minio.kafscale-demo.svc.cluster.local:9000
+  region: us-east-1
+  path_style: true
+```
+
+Warehouse semantics:
+`iceberg.warehouse` is the S3 prefix where Iceberg metadata and parquet files
+  are written directly by the processor and where the Iceberg REST service has 
+  to point to.
+
+Catalog managed locations:
+By default the processor creates tables at `<warehouse>/<namespace>/<table>` and
+sets `write.data.path` and `write.metadata.path` on every table it writes. Some
+catalogs pick table locations themselves and reject these settings, for example
+Cloudflare R2 Data Catalog. Set `iceberg.catalog.manages_locations: true` for
+those catalogs. The processor then creates tables without a location, never sets
+`write.data.path` or `write.metadata.path`, and writes files where the catalog
+says. `iceberg.warehouse` is then only passed to the catalog as its warehouse
+name.
+
+Catalog token:
+`KAFSCALE_ICEBERG_CATALOG_TOKEN` sets `iceberg.catalog.token` and wins over the
+value in the config file. Keep the token in a Kubernetes Secret and load it with
+the chart value `catalogToken.secretName` (see Deployment), so it is not in the
+ConfigMap.
+
+## Metrics and Health
+
+Default metrics bind: `KAFSCALE_METRICS_ADDR` (default `:9093`).
+- `/metrics` exposes Prometheus metrics.
+- `/healthz` returns `ok`.
+
+Key metrics:
+- `kafscale_processor_records_total{topic,result}`
+- `kafscale_processor_batches_total{topic}`
+- `kafscale_processor_write_latency_ms{topic}`
+- `kafscale_processor_errors_total{stage}`
+- `kafscale_processor_partition_stalled{topic,partition}`: 1 while a partition
+  waits on a segment that fails to decode. Alert when it stays at 1.
+- `kafscale_processor_last_offset{topic,partition}`
+- `kafscale_processor_watermark_offset{topic,partition}`
+- `kafscale_processor_watermark_timestamp_ms{topic,partition}`
+
 ## LFS Environment Overrides
 
 These override the `lfs` block of every mapping in the Iceberg processor config:
@@ -143,20 +247,22 @@ Helm values:
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy. |
 | `nameOverride` | `""` | Replaces the chart name in resource names and labels. |
 | `fullnameOverride` | `""` | Replaces the full resource name (default `<release>-iceberg-processor`). |
-| `replicaCount` | `1` | Processor replicas. Work is split per partition lease. |
+| `replicaCount` | `1` | Processor replicas. One replica processes every mapped partition. More replicas share the partitions through the partition leases. |
 | `serviceAccount.create` | `true` | Create a ServiceAccount. |
 | `serviceAccount.name` | `""` | ServiceAccount name. Empty uses the full name. |
 | `serviceAccount.annotations` | `{}` | ServiceAccount annotations, for example an IAM role. |
 | `rbac.create` | `false` | Create a Role and RoleBinding. |
 | `rbac.rules` | `[]` | Rules for that Role. |
 | `env` | `[]` | Extra container env vars. |
-| `envFromSecret` | `""` | Secret loaded with `envFrom`. Ignored when `s3.credentialsSecretRef` is set. |
+| `envFromSecret` | `""` | Extra Secret loaded with `envFrom`, after `s3.credentialsSecretRef`. |
+| `catalogToken.secretName` | `""` | Secret that holds the catalog token. Sets `KAFSCALE_ICEBERG_CATALOG_TOKEN` with `secretKeyRef`, which wins over `config.iceberg.catalog.token`. |
+| `catalogToken.secretKey` | `token` | Key in that Secret. |
 | `s3.credentialsSecretRef` | `""` | Secret with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, loaded with `envFrom`. |
 | `resources` | `{}` | Container resources. |
 | `service.type` | `ClusterIP` | Metrics Service type. |
 | `service.port` | `9093` | Metrics Service and declared container port. To change the listener too, set `KAFSCALE_METRICS_ADDR` in `env`. |
 | `service.annotations` | `{}` | Metrics Service annotations. |
-| `config.existingConfigMap` | `""` | Use your own ConfigMap with a `config.yaml` key instead of rendering `config`. |
+| `config.existingConfigMap` | `""` | Use your own ConfigMap with a `config.yaml` key instead of rendering `config`. The chart cannot see that ConfigMap, so a change to it needs `kubectl rollout restart`. |
 | `config.path` | `/config/config.yaml` | Config path passed to `-config`. |
 | `config.s3`, `config.iceberg`, `config.offsets`, `config.processor`, `config.discovery`, `config.etcd`, `config.schema`, `config.mappings` | see `values.yaml` | Rendered into `config.yaml`. See Configuration Overview. |
 
@@ -186,6 +292,27 @@ kubectl -n kafscale rollout status deployment/iceberg-processor-iceberg-processo
 
 `addons/processors/iceberg-processor/deploy/kind/values-kind.yaml` is a full
 working example for the kind walkthrough below.
+
+### Rolling on config and Secret changes
+
+The processor reads its config and Secrets once at startup. The pod template
+carries two annotations so that `helm upgrade` rolls the pods when they change:
+
+- `checksum/config`: a SHA-256 of the rendered ConfigMap. It is left out when
+  `config.existingConfigMap` is set.
+- `checksum/secrets`: a SHA-256 over the names and data of the Secrets named by
+  `catalogToken.secretName`, `s3.credentialsSecretRef` and `envFromSecret`. The
+  chart reads their data with Helm `lookup`. `helm template` and `--dry-run`
+  cannot read Secrets, so there the checksum covers only the names.
+
+A Secret that is changed in place, without a `helm upgrade`, does not roll the
+pods. Restart them after rotating the catalog token or the S3 keys, or after
+changing your own ConfigMap:
+
+```bash
+kubectl -n kafscale rollout restart deployment/iceberg-processor-iceberg-processor
+kubectl -n kafscale rollout status deployment/iceberg-processor-iceberg-processor
+```
 
 ## Try It on kind
 
@@ -419,7 +546,7 @@ Variables (set them in front of `make`):
 | `ICEBERG_PROCESSOR_IMAGE` | `iceberg-processor:dev` | Processor image to build and load. |
 | `ICEBERG_PROCESSOR_BUILD_FLAGS` | empty | Extra Go build flags for the processor image. |
 | `ICEBERG_PROCESSOR_RELEASE` | `iceberg-processor-dev` | Helm release name. |
-| `ICEBERG_PROCESSOR_REST_DEBUG` | empty | Non-empty turns on REST catalog request logging in the processor. |
+| `ICEBERG_PROCESSOR_REST_DEBUG` | empty | Non-empty logs each REST catalog request and the body of error responses. |
 | `E2E_CLIENT_IMAGE` | `ghcr.io/kafscale/kafscale-e2e-client:dev` | Producer image. |
 | `MINIO_REGION` | `us-east-1` | S3 region. |
 | `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Makefile demo defaults | MinIO keys. The script writes them to a mode-600 file and creates Secret `iceberg-s3-credentials` from it. |

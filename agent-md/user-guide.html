@@ -45,7 +45,7 @@ For a kind-based demo environment run `make demo-platform`. The Makefile applies
 
 Use this section to copy/paste a minimal example for your client. Default nontransactional idempotent producers are supported. Do not set a `transactional.id`; transactions remain unsupported. Both isolation levels are supported for nontransactional records.
 
-For install + bootstrap steps, follow `docs/quickstart.md`.
+For install + bootstrap steps, follow [`docs/quickstart.md`](/quickstart/).
 
 ### Java (plain)
 
@@ -213,5 +213,5 @@ The BrokerControl `DrainPartitions` and `TriggerFlush` RPCs are not implemented 
 - No embedded stream processing features. Pair Kafscale with Flink, Wayang, Spark, etc.
 - Transactions and log compaction are out of scope for KafScale. Supported and unsupported Kafka APIs are listed in [Kafka Protocol Support](/protocol/).
 
-For deployment and operations, read `docs/operations.md`.
-For deeper architectural details or development guidance, read `kafscale-spec.md` and `docs/development.md`.
+For deployment and operations, read [`docs/operations.md`](/operations/).
+For deeper architectural details or development guidance, read `kafscale-spec.md` and [`docs/development.md`](/development/).

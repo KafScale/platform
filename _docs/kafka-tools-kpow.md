@@ -94,9 +94,13 @@ The certificate maps to a KafScale principal through `principals.json`. Broker A
 
 ## Video
 
-<!-- VIDEO SLOT: short screen recording of Kpow on KafScale v2.2.0 (overview, recent records, produce, consumer lag). Recorded during the v2.2.0 final QA. Replace this block and the line below with the video embed. -->
+Kpow on KafScale v2.2.0: the topics list, a live message from a topic, and a consumer group with its lag.
 
-*A short video of Kpow running on KafScale is coming with the v2.2.0 release.*
+<div style="position:relative;padding-bottom:56.25%;height:0;overflow:hidden;">
+  <iframe src="https://www.youtube-nocookie.com/embed/RFkGc_4IKPY" title="Kpow on KafScale: a Kafka management UI, unchanged" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0;" allow="accelerometer; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" loading="lazy" allowfullscreen></iframe>
+</div>
+
+[Watch "Kpow on KafScale: a Kafka management UI, unchanged" on YouTube](https://www.youtube.com/watch?v=RFkGc_4IKPY).
 
 ## What looks different
 

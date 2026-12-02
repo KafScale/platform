@@ -54,16 +54,16 @@ The cluster shows as one broker, node 0, at the proxy address, with one replica 
 
 ### 2. Produce
 
-Keyed records, one `key:value` per line, to partition 0:
+Keyed records, one `key:value` per line, to partition 1:
 
 ```bash
-printf 'k1:hello\nk2:world\n' | kcat -P -b "$BOOTSTRAP" -t orders -K: -p 0
+printf 'k1:hello\nk2:world\n' | kcat -P -b "$BOOTSTRAP" -t orders -K: -p 1
 ```
 
 One record with a key and a header:
 
 ```bash
-echo 'v-with-header' | kcat -P -b "$BOOTSTRAP" -t orders -p 0 -k k3 -H source=kcat
+echo 'v-with-header' | kcat -P -b "$BOOTSTRAP" -t orders -p 1 -k k3 -H source=kcat
 ```
 
 Leave out `-p` to let the partitioner pick by key. Idempotent producing works. Add `-X enable.idempotence=true`.
@@ -73,25 +73,44 @@ Leave out `-p` to let the partitioner pick by key. Idempotent producing works. A
 Read everything and exit at the end, with partition, offset, key, value and headers:
 
 ```bash
-kcat -C -b "$BOOTSTRAP" -t orders -o beginning -e -f 'p%p o%o k=%k v=%s h=%h\n'
+kcat -C -b "$BOOTSTRAP" -t orders -o beginning -e -q -f 'p%p o%o k=%k v=%s h=%h\n'
 ```
 
 ```text
-p0 o0 k=k1 v=hello h=
-p0 o1 k=k2 v=world h=
-p0 o2 k=k3 v=v-with-header h=source=kcat
+p0 o0 k=a v=1 h=
+p0 o1 k=b v=2 h=
+p1 o0 k=k1 v=hello h=
+p1 o1 k=k2 v=world h=
+p2 o0 k=c v=3 h=
+p1 o2 k=k3 v=v-with-header h=source=kcat
 ```
 
-The last two records of partition 0:
+Records `a`, `b` and `c` come from the [Kafka CLI guide](/kafka-tools/kafka-cli/#2-produce-and-consume). Records are in order within a partition, not across partitions. `-q` hides the "Reached end of topic" lines.
+
+The last two records of partition 1:
 
 ```bash
-kcat -C -b "$BOOTSTRAP" -t orders -p 0 -o -2 -e -q
+kcat -C -b "$BOOTSTRAP" -t orders -p 1 -o -2 -e -q
+```
+
+```text
+world
+v-with-header
 ```
 
 Consume as a consumer group, with offsets committed to KafScale:
 
 ```bash
 kcat -b "$BOOTSTRAP" -G orders-kcat orders -o beginning -e -q -f '%k=%s\n'
+```
+
+```text
+k1=hello
+k2=world
+c=3
+a=1
+b=2
+k3=v-with-header
 ```
 
 Check the group afterwards with [`kafka-consumer-groups.sh --describe`](/kafka-tools/kafka-cli/#3-check-the-consumer-group).
@@ -101,10 +120,14 @@ Check the group afterwards with [`kafka-consumer-groups.sh --describe`](/kafka-t
 Print the first offset at or after a time. The time is in milliseconds since the epoch:
 
 ```bash
-kcat -Q -b "$BOOTSTRAP" -t orders:0:"$(( $(date +%s) - 3600 ))000"
+kcat -Q -b "$BOOTSTRAP" -t orders:1:"$(( $(date +%s) - 3600 ))000"
 ```
 
-To start reading at a time, use `-o s@<timestamp>` with the same value. If no record is at or after that time, the lookup returns no offset.
+```text
+orders [1] offset 0
+```
+
+To start reading at a time, use `-o s@<timestamp>` with the same value. If no record is at or after that time, kcat prints `offset -1`.
 
 ## Connect with mTLS
 

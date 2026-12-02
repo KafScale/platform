@@ -102,6 +102,8 @@ helm upgrade --install kafscale kafscale/deploy/helm/kafscale \
   -n kafscale -f values-r2.yaml
 ```
 
+The chart's `appVersion` is `v2.2.0`, so the operator, brokers and proxies run the `ghcr.io/kafscale/kafscale-*:v2.2.0` images. The Iceberg processor chart in step 6 uses the same tag.
+
 Then create the cluster. Save this as `cluster-r2.yaml`. The R2 part is the `s3` block:
 
 ```yaml
@@ -128,7 +130,16 @@ kubectl -n kafscale get kafscalecluster kafscale \
   -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
 ```
 
-`S3Credentials=True` and `Ready=True` mean the brokers started. A broker only starts listening after its conditional write check against R2 succeeds.
+```text
+S3Credentials=True SecretKeysFound
+EtcdSnapshotAccess=True SnapshotAccessOK
+EtcdSnapshot=False SnapshotNeverSucceeded
+EtcdMaintenance=True MaintenanceScheduled
+EtcdAvailable=True EtcdReady
+Ready=True Ready
+```
+
+`S3Credentials=True` and `Ready=True` mean the brokers started. `EtcdSnapshot` turns `True` after the first snapshot, see step 4. A broker only starts listening after its conditional write check against R2 succeeds.
 
 ### Settings R2 needs
 
@@ -168,16 +179,51 @@ aws s3 ls s3://kafscale-data/_kafscale/etcd-snapshots/kafscale/kafscale/ \
   --endpoint-url https://<ACCOUNT_ID>.r2.cloudflarestorage.com
 ```
 
+The job log ends with the two uploads, and the listing shows the snapshot and its checksum:
+
+```text
+upload: ../snapshots/etcd-snapshot.db to s3://kafscale-data/_kafscale/etcd-snapshots/kafscale/kafscale/20261202200810.db
+upload: ../snapshots/etcd-snapshot.db.sha256 to s3://kafscale-data/_kafscale/etcd-snapshots/kafscale/kafscale/20261202200810.db.sha256
+```
+
+```text
+2026-12-02 21:08:11         94 20261202200810.db.sha256
+2026-12-02 21:08:11      24608 20261202200810.db
+```
+
+After that, the cluster reports `EtcdSnapshot=True SnapshotHealthy`.
+
 The `aws` commands in this guide read your R2 keys from a profile or from the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables. Set `AWS_DEFAULT_REGION=auto` too. Load them from a file only you can read. Don't type them on the command line.
 
 ## 5. Produce, consume and check the bucket
 
+Create the topic and produce six JSON orders, one `key:value` per line. Step 6 turns them into an Iceberg table, so every value is a JSON object with the mapped columns:
+
 ```bash
 export BOOTSTRAP=kafka.example.com:9092
 kafka-topics.sh --bootstrap-server $BOOTSTRAP --create --topic orders --partitions 4 --replication-factor 1
-printf 'k1:hello\nk2:r2\n' | kcat -b $BOOTSTRAP -P -t orders -K: -X acks=all
-kcat -b $BOOTSTRAP -C -t orders -o beginning -e -f '%k:%s\n'
+cat > orders.jsonl <<'EOF'
+1:{"order_id":1,"status":"paid","amount":19.99,"region":"eu"}
+2:{"order_id":2,"status":"paid","amount":5.50,"region":"us"}
+3:{"order_id":3,"status":"shipped","amount":42.00,"region":"eu"}
+4:{"order_id":4,"status":"paid","amount":12.25,"region":"apac"}
+5:{"order_id":5,"status":"cancelled","amount":7.00,"region":"us"}
+6:{"order_id":6,"status":"shipped","amount":30.10,"region":"eu"}
+EOF
+kcat -b $BOOTSTRAP -P -t orders -K: -X acks=all < orders.jsonl
+kcat -b $BOOTSTRAP -C -t orders -o beginning -e -q -f '%k:%s\n'
 ```
+
+```text
+4:{"order_id":4,"status":"paid","amount":12.25,"region":"apac"}
+6:{"order_id":6,"status":"shipped","amount":30.10,"region":"eu"}
+2:{"order_id":2,"status":"paid","amount":5.50,"region":"us"}
+5:{"order_id":5,"status":"cancelled","amount":7.00,"region":"us"}
+1:{"order_id":1,"status":"paid","amount":19.99,"region":"eu"}
+3:{"order_id":3,"status":"shipped","amount":42.00,"region":"eu"}
+```
+
+The consumer reads partition by partition, so the order differs from the file.
 
 `--partitions` and `--replication-factor` are optional. Without them the topic gets `KAFSCALE_AUTO_CREATE_PARTITIONS` partitions (1 if unset or not positive) and replication factor 1.
 
@@ -187,6 +233,19 @@ The segments show up in R2 under `<namespace>/<topic>/<partition>/`:
 aws s3 ls s3://kafscale-data/kafscale/orders/ --recursive \
   --endpoint-url https://<ACCOUNT_ID>.r2.cloudflarestorage.com
 ```
+
+```text
+2026-12-02 21:16:10         68 kafscale/orders/0/segment-00000000000000000000.index
+2026-12-02 21:16:10        250 kafscale/orders/0/segment-00000000000000000000.kfs
+2026-12-02 21:16:11         68 kafscale/orders/1/segment-00000000000000000000.index
+2026-12-02 21:16:11        176 kafscale/orders/1/segment-00000000000000000000.kfs
+2026-12-02 21:16:11         68 kafscale/orders/2/segment-00000000000000000000.index
+2026-12-02 21:16:11        181 kafscale/orders/2/segment-00000000000000000000.kfs
+2026-12-02 21:16:10         68 kafscale/orders/3/segment-00000000000000000000.index
+2026-12-02 21:16:09        248 kafscale/orders/3/segment-00000000000000000000.kfs
+```
+
+Each flush writes one `.kfs` segment and its `.index`.
 
 For other tools, see [How to work with Kafka tools and KafScale](/kafka-tools/).
 
@@ -277,6 +336,19 @@ ATTACH '<ACCOUNT_ID>_kafscale-data' AS lake (TYPE iceberg, URI 'https://catalog.
 SELECT status, count(*) AS orders, round(sum(amount), 2) AS total FROM lake.kafscale.orders GROUP BY ALL;
 ```
 
+```text
+┌───────────┬────────┬────────┐
+│  status   │ orders │ total  │
+│  varchar  │ int64  │ double │
+├───────────┼────────┼────────┤
+│ paid      │      3 │  37.74 │
+│ cancelled │      1 │    7.0 │
+│ shipped   │      2 │   72.1 │
+└───────────┴────────┴────────┘
+```
+
+Keep values that are not JSON, or that miss a `required` column, out of a mapped topic. Such a record is still written, with empty columns, and a required `long` column shows `0` (see [issue #492](https://github.com/KafScale/platform/issues/492)).
+
 DuckDB needs no S3 keys. It reads the table files with the credentials the catalog hands out.
 
 ## Credentials and immutable data
@@ -343,6 +415,8 @@ Don't lock these:
 | `__r2_data_catalog/` | Catalog compaction rewrites and removes files there. |
 
 ## What was tested
+
+Steps 2 to 6 above, with their output, were run on 2026-12-02 with the released v2.2.0 images and the Helm chart from the `v2.2.0` tag: kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, 3 operator-managed etcd pods, one R2 bucket, Apache Kafka CLI 4.3.1, kcat 1.7.1 and DuckDB 2.0.1. The bucket was emptied afterwards.
 
 The release QA runs for v2.2.0 on main (commits `40c3533` and `5a1f3da`), on 2026-12-01: images and Helm charts built from main, kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, operator-managed etcd, one R2 bucket.
 

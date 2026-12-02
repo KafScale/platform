@@ -29,7 +29,7 @@ limitations under the License.
 
 Kafscale is a kubernetes native platform focused on Kafka protocol parity and
 operational stability. This document summarizes the current security posture
-and the boundaries of what is and is not supported in v1.
+and the boundaries of what is and is not supported today.
 
 ## Current Security Posture
 
@@ -39,7 +39,7 @@ and the boundaries of what is and is not supported in v1.
   Legacy deployments accept unauthenticated Kafka connections. The console UI
   supports basic auth via
   `KAFSCALE_UI_USERNAME` / `KAFSCALE_UI_PASSWORD`.
-- **Authorization**: optional in v1.5. When ACLs are enabled, broker APIs are
+- **Authorization**: optional. When ACLs are enabled, broker APIs are
   authorized by the configured rules; when disabled, all broker APIs are
   implicitly allowed (including admin APIs like CreatePartitions/DeleteGroups).
 - **Transport Security**: TLS can terminate at the Kafka proxy, ingress, or
@@ -60,7 +60,7 @@ and the boundaries of what is and is not supported in v1.
 - Use least-privilege IAM roles for S3 access and restrict etcd endpoints.
 - Treat the console as privileged; do not expose it publicly without auth.
 
-## v1.5 Auth (Basic ACLs)
+## Broker ACLs
 
 Kafscale supports optional, basic ACL enforcement at the broker. TLS
 can terminate at the native Kafka proxy listener or your load balancer / service mesh.
@@ -112,6 +112,58 @@ OffsetFetch requires `group_read` on the group and `fetch` on each topic. A null
 topic list returns all committed partitions the principal may fetch. An empty
 topic list returns no partitions. Explicitly named denied topics return
 `TOPIC_AUTHORIZATION_FAILED` without committed offsets or metadata.
+
+### Listing ACLs with Kafka tools
+
+Brokers and proxies answer `DescribeAcls`, so `kafka-acls.sh --list`, Kpow and
+other admin tools show the broker ACLs. `CreateAcls` and `DeleteAcls` are not
+supported; change ACLs in `KAFSCALE_ACL_JSON` or `KAFSCALE_ACL_FILE`.
+
+The request needs the `admin` action on the `cluster` resource, the same as
+reading broker configs. Other principals get `CLUSTER_AUTHORIZATION_FAILED`.
+With ACLs disabled the response is `SECURITY_DISABLED`.
+
+Each KafScale rule is listed as Kafka bindings:
+
+| KafScale action | Kafka resource | Kafka operations |
+|-----------------|----------------|------------------|
+| `produce` | Topic | `WRITE` |
+| `fetch` | Topic | `READ`, `DESCRIBE_CONFIGS` |
+| `group_read` | Group | `DESCRIBE` |
+| `group_write` | Group | `READ` |
+| `group_admin` | Group | `DELETE` |
+| `admin` | Cluster `kafka-cluster` | `ALL` |
+
+- The principal is `User:<name>` and the host is always `*`.
+- A rule with action `*` lists every operation in the table for the resources
+  it covers. A rule with resource `*` lists each resource its action applies to.
+- A name `*` or an empty name is the literal `*`. A name ending in `*` is a
+  `PREFIXED` pattern without the `*`. Other names are `LITERAL`.
+- A cluster rule is listed only when its name matches `cluster`, the name
+  brokers check.
+- Deny rules are listed with permission `DENY`. As in Kafka, a deny wins over
+  an allow.
+- With `"default_policy": "allow"`, the list also has `ALLOW` bindings for
+  `User:*` on every resource, which is how Kafka expresses that unmatched
+  requests are allowed. With `deny` there is no such binding.
+- Rules with an unknown action, or an action on a resource it does not apply to,
+  grant nothing and are not listed.
+- The `admin` action also covers deleting topics, adding partitions and
+  altering topic configs, and it passes the topic checks in Metadata: an admin
+  sees every topic and can auto-create topics through Metadata without
+  `fetch` or `produce`. Kafka checks most of these on the topic, so a cluster
+  `ALL` grant does not express them; it is only the closest Kafka form. `admin`
+  does not let a principal produce or fetch.
+- A principal named `anonymous`, which is what brokers use when a client has no
+  identity, is listed as `User:ANONYMOUS`, the Kafka name for it. A principal
+  literally named `ANONYMOUS` is listed the same way.
+
+Put the client settings, for example `client.id` or the TLS keystore, in a
+properties file and pass it with `--command-config`:
+
+```bash
+kafka-acls.sh --bootstrap-server <proxy-host>:9092 --command-config admin.properties --list
+```
 
 ### Client Configuration
 
@@ -260,3 +312,28 @@ are emitted under the proxy names, such as `KAFSCALE_PROXY_ADDR`. The previous
 LFS proxy names, such as `KAFSCALE_LFS_PROXY_ADDR`, are retained for custom
 legacy images. LFS-specific settings keep their existing
 names. Set `spec.lfsProxy.advertisedHost` to an address reachable by clients.
+
+## Workflow publishing permissions
+
+The CI, Docker, and video-sync workflows default to `contents: read`. Write permissions are confined to
+jobs that publish, with pinned actions and no execution of downloaded source code:
+
+- `sync-demo-videos.yml` prepares and validates fixed video files in a read-only
+  job. A separate publishing job downloads only that run's prepared artifact,
+  pushes a branch, and creates a gh-pages PR. That job requires `contents: write`
+  and `pull-requests: write`. Checkout does not persist Git credentials.
+- The CI coverage-badge job runs only on a push to `main`, and requires
+  `contents: write` to update `badges/coverage.json` on gh-pages. Its Git credential
+  helper is configured only in the publishing step.
+- The Docker release job runs only for a `v*` tag, after all images build and push.
+  Its only step is the pinned GitHub release action, which requires
+  `contents: write` to call the release API. Image builds use `packages: write`
+  and `contents: read`, and do not retain checkout credentials.
+
+Scorecard's Token-Permissions check can flag the necessary publishing grants.
+Its [publishing allowlist](https://github.com/ossf/scorecard/blob/main/checks/raw/permissions.go)
+does not recognize the custom badge update or `softprops/action-gh-release`.
+Those required, isolated grants are not equivalent to workflow-wide write defaults;
+removing them would break the corresponding publisher. Do not replace them with a
+broad personal token or disable the check to hide a finding. Reassess the grants
+if a publishing job starts executing repository scripts or untrusted code.

@@ -103,13 +103,14 @@ KafScale brokers are stateless and keep data in S3. Clients connect to the KafSc
 - **No local disks.** Disk usage and log directory views stay empty or show 0 B. The data lives in object storage.
 - **Topic creation defaults.** Leave out the partition count and the replication factor and KafScale picks them. The partition count comes from `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive). The replication factor is 1. This works even when automatic topic creation is off.
 
-This is what `kafka-topics.sh --describe` shows for a 3 partition topic on a cluster with 2 brokers:
+This is what `kafka-topics.sh --describe` shows for a 4 partition topic on a cluster with 2 brokers:
 
 ```text
-Topic: orders	TopicId: 8ohuRWVUS1StPHQr4njCpg	PartitionCount: 3	ReplicationFactor: 1	Configs:
+Topic: orders	TopicId: yk5ucW1hSq-T8fYwvVyjUA	PartitionCount: 4	ReplicationFactor: 1	Configs:
 	Topic: orders	Partition: 0	Leader: 0	Replicas: 0	Isr: 0	Elr: N/A	LastKnownElr: N/A
 	Topic: orders	Partition: 1	Leader: 0	Replicas: 0	Isr: 0	Elr: N/A	LastKnownElr: N/A
 	Topic: orders	Partition: 2	Leader: 0	Replicas: 0	Isr: 0	Elr: N/A	LastKnownElr: N/A
+	Topic: orders	Partition: 3	Leader: 0	Replicas: 0	Isr: 0	Elr: N/A	LastKnownElr: N/A
 ```
 
 ## Supported admin APIs
