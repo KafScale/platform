@@ -328,7 +328,7 @@ schemaRegistry:
     bucket: kafscale-demo
     region: us-east-1
     endpoint: http://minio.kafscale.svc.cluster.local:9000  # set for MinIO or any non-AWS endpoint
-    credentialsSecret: kafscale-s3  # Secret with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+    credentialsSecret: kafscale-s3  # Secret with AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and optional AWS_SESSION_TOKEN
     namespace: kafscale  # set it to the KafscaleCluster namespace (the chart default is default)
 ```
 
@@ -350,9 +350,9 @@ Client settings, using the in cluster Service `<fullname>-schema-registry` on po
 - confluent-kafka-python: `SchemaRegistryClient({"url": "http://<fullname>-schema-registry:8081"})`
 - franz-go: `sr.NewClient(sr.URLs("http://<fullname>-schema-registry:8081"))`
 
-The chart passes only the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys of the Secret named by `schemaRegistry.s3.credentialsSecret` to the registry, and no session token, so temporary credentials from that Secret are not supported. The registry reads the keys once at startup. When those keys in the Secret change, the registry does not roll and keeps using the old keys. Pointing `schemaRegistry.s3.credentialsSecret` at a different Secret changes the pod template, so `helm upgrade` rolls the registry. Once the old keys are revoked, deleted or expire, every request that has to read or write S3 fails with HTTP 500 and error code 50001, as described in [S3 credentials secret](/operations/#s3-credentials-secret).
+The chart loads the whole Secret named by `schemaRegistry.s3.credentialsSecret` into the registry with `envFrom`, so `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` all reach it and temporary credentials work. It also mounts the Secret read-only at `/etc/kafscale/s3-credentials` and sets `KAFSCALE_S3_CREDENTIALS_DIR`. The registry reads the keys from those files every minute, so rotated keys are used without a restart once the kubelet has updated the mounted files, which can take up to about three minutes. Until the files are updated and read, the registry keeps using the old keys. When a reload fails, for example while the files are being swapped, it keeps the last good keys and logs one line without the key values. The pod template carries a `kafscale.io/s3-credentials-checksum` annotation over the Secret data, read with Helm `lookup`, so a `helm upgrade` after the Secret changed rolls the registry; `helm template` renders `unavailable`. Pointing `schemaRegistry.s3.credentialsSecret` at a different Secret also rolls it. Once the old keys are revoked, deleted or expire before the registry has read the new ones, every request that has to read or write S3 fails with HTTP 500 and error code 50001, as described in [S3 credentials secret](/operations/#s3-credentials-secret).
 
-Rotate in this order. The order matters. Update the keys in the Secret, restart the registry, check the rollout, and only then revoke the old keys:
+Rotate in this order. The order matters. Update the keys in the Secret, wait about three minutes or restart the registry and check the rollout, and only then revoke the old keys. If the Secret holds an `AWS_SESSION_TOKEN` that belongs to the old keys, update or remove it as well:
 
 Set the namespace and Secret name to your release's values. Keep the keys out of argv and preserve other Secret data with this merge patch:
 
@@ -382,7 +382,7 @@ Set the namespace and Secret name to your release's values. Keep the keys out of
 )
 ```
 
-Then restart and check the registry:
+Then wait, or restart and check the registry to switch at once:
 
 
 ```bash
