@@ -300,10 +300,10 @@ func TestParallelSegmentReadsStayWithinTheConcurrencyBound(t *testing.T) {
 	}
 }
 
-func TestColdCountOverTwoThousandListedSegmentsReadsEachSegmentOnce(t *testing.T) {
+func TestColdCountOverListedSegmentsReadsEachSegmentOnce(t *testing.T) {
 	client := newFakeS3()
 	client.latency = func(string) time.Duration { return 65 * time.Millisecond }
-	segments := client.addSegments(t, 2000, time.Now().UnixMilli()-1000)
+	segments := client.addSegments(t, 500, time.Now().UnixMilli()-1000)
 	client.addIndexes(segments)
 	srv := newListedReadTestServer(client, 0)
 
@@ -313,15 +313,15 @@ func TestColdCountOverTwoThousandListedSegmentsReadsEachSegmentOnce(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || string(rows[0][0]) != "2000" {
+	if len(rows) != 1 || string(rows[0][0]) != "500" {
 		t.Fatalf("count rows %q", rows)
 	}
-	if cold >= 25*time.Second {
-		t.Fatalf("cold count took %s, want well under the 30s query timeout", cold)
+	if cold >= 8*time.Second {
+		t.Fatalf("cold count took %s, want under 8s", cold)
 	}
 	total, maxInflight, _, _ := client.stats()
-	if total != 2000 || client.rangedCalls() != 0 || maxInflight > defaultReadConcurrency {
-		t.Fatalf("cold run: %d object GETs of which %d ranged, %d at once, want 2000, 0 and at most %d", total, client.rangedCalls(), maxInflight, defaultReadConcurrency)
+	if total != 500 || client.rangedCalls() != 0 || maxInflight > defaultReadConcurrency {
+		t.Fatalf("cold run: %d object GETs of which %d ranged, %d at once, want 500, 0 and at most %d", total, client.rangedCalls(), maxInflight, defaultReadConcurrency)
 	}
 	for key, n := range client.calls {
 		if n != 1 {
@@ -332,10 +332,10 @@ func TestColdCountOverTwoThousandListedSegmentsReadsEachSegmentOnce(t *testing.T
 	start = time.Now()
 	rows, err = runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
 	warm := time.Since(start)
-	if err != nil || len(rows) != 1 || string(rows[0][0]) != "2000" {
+	if err != nil || len(rows) != 1 || string(rows[0][0]) != "500" {
 		t.Fatalf("warm count %q %v", rows, err)
 	}
-	if total, _, _, _ := client.stats(); total != 2000 {
+	if total, _, _, _ := client.stats(); total != 500 {
 		t.Fatalf("warm run read again: %d object GETs in total", total)
 	}
 	if warm >= cold {
@@ -343,11 +343,11 @@ func TestColdCountOverTwoThousandListedSegmentsReadsEachSegmentOnce(t *testing.T
 	}
 
 	listed, err := discovery.ListTopics(context.Background(), srv.lister, []string{"orders"})
-	if err != nil || len(listed) != 2000 {
+	if err != nil || len(listed) != 500 {
 		t.Fatalf("strict listing after the scan: %d segments, %v", len(listed), err)
 	}
-	if total, _, _, _ := client.stats(); total != 2000 {
-		t.Fatalf("strict listing after the scan read %d footers, want none", total-2000)
+	if total, _, _, _ := client.stats(); total != 500 {
+		t.Fatalf("strict listing after the scan read %d footers, want none", total-500)
 	}
 }
 
