@@ -316,10 +316,14 @@ ends with the footer magic. KAFSQL reads the last 4 bytes of each new segment to
 check this, up to `discovery_cache.check_concurrency` reads at a time (default
 16, `KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY`). A complete segment never
 changes, so KAFSQL remembers the segments it has checked, keyed by object key,
-size and last modified time, and does not read them again. With the time
-index on, the time index footer of the segment is kept with it, and so is the
-fact that a segment has no readable time index (the `.kfst` object is missing or
-its footer is invalid); other read errors are retried on the next listing. The memory holds up to
+size and last modified time, and does not read them again. With the time index
+on, the time index footer of the segment is kept with it, and so is the fact
+that a segment has no readable time index (the `.kfst` object is missing or its
+footer is invalid); other read errors are retried on the next listing. A
+`.kfst` object added after a segment was checked is used once the segment drops
+out of the memory, its size or last modified time changes, or the executor
+restarts. Until then the segment is read without time pruning, which only
+costs speed. The memory holds up to
 `discovery_cache.verified_max_entries` segments (default 100000,
 `KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES`), dropping the least recently used
 ones first. A negative value turns it off. A segment that no longer shows up in
