@@ -326,9 +326,14 @@ footer read for them: it downloads each segment anyway, so it checks the footer
 in the downloaded bytes and remembers the result. A segment whose downloaded
 bytes lack the footer is skipped, without an error, as if it had not been
 listed. It is dropped from the cached listing, not remembered as checked, and
-checked again the next time its topic is listed after the cache expires.
-Segments a query does not read, for example because the time range or offsets
-rule them out, are not downloaded and so are not checked by that query.
+checked again the next time its topic is listed after the cache expires. When
+the listing is not cached (`discovery_cache.ttl_seconds` is 0, or the topic has
+more segments than `discovery_cache.max_entries`), every query downloads that
+segment in full again. An error while downloading a new segment, such as 403,
+503 or a Glacier restore, fails the query. Before, the 4 byte footer read
+treated those errors like a missing footer and left the segment out with no
+error. Segments a query does not read, for example because the time range or
+offsets rule them out, are not downloaded and so are not checked by that query.
 
 Listings that do not download segments, such as `EXPLAIN`, still read the last
 4 bytes of each segment they have not checked yet, up to
