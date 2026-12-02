@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,6 +199,47 @@ func TestListCurrentSegmentsIgnoresANewerGenerationWithNoFooter(t *testing.T) {
 		older := "ns/orders@1/0/segment-00000000000000000000.kfs"
 		if total != 2 || client.rangedCalls() != 1 || client.calls[newer] != 2 || client.calls[older] != 0 {
 			t.Fatalf("got %d object GETs of which %d ranged, calls %v, want one footer check and one download of the newer generation", total, client.rangedCalls(), client.calls)
+		}
+	})
+
+	t.Run("newer generation with a complete segment and a newer footerless one", func(t *testing.T) {
+		client := newFakeS3()
+		seed(client, "orders@1", 0, true)
+		seed(client, "orders@2", 10, true)
+		seed(client, "orders@2", 20, false)
+		srv := newListedReadTestServer(client, 0)
+		rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
+		if err != nil || len(rows) != 1 || string(rows[0][0]) != "1" {
+			t.Fatalf("expected the complete newer generation, got %q %v", rows, err)
+		}
+		total, _, _, _ := client.stats()
+		newer := "ns/orders@2/0/segment-00000000000000000020.kfs"
+		complete := "ns/orders@2/0/segment-00000000000000000010.kfs"
+		older := "ns/orders@1/0/segment-00000000000000000000.kfs"
+		if client.rangedCalls() != 2 || client.calls[newer] != 2 || client.calls[complete] != 2 || client.calls[older] != 0 {
+			t.Fatalf("got %d object GETs of which %d ranged, calls %v, want ranged checks and downloads only of the newer generation", total, client.rangedCalls(), client.calls)
+		}
+	})
+
+	t.Run("footer read errors on every segment of the newer generation", func(t *testing.T) {
+		client := newFakeS3()
+		seed(client, "orders@1", 0, true)
+		seed(client, "orders@2", 10, true)
+		seed(client, "orders@2", 20, true)
+		client.getErr = func(key string, ranged bool) error {
+			if ranged && strings.Contains(key, "/orders@2/") {
+				return errors.New("backend unavailable")
+			}
+			return nil
+		}
+		srv := newListedReadTestServer(client, 0)
+		rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
+		if err == nil || !strings.Contains(err.Error(), "backend unavailable") {
+			t.Fatalf("expected the footer read error, got %q %v", rows, err)
+		}
+		older := "ns/orders@1/0/segment-00000000000000000000.kfs"
+		if client.rangedCalls() != 2 || client.calls[older] != 0 {
+			t.Fatalf("got %d ranged GETs, calls %v, want two failed footer checks of the newer generation and no fallback download", client.rangedCalls(), client.calls)
 		}
 	})
 }

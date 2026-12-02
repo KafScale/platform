@@ -60,6 +60,7 @@ type fakeS3 struct {
 	canceled    int
 	ranged      int
 	lists       int
+	getErr      func(key string, ranged bool) error
 }
 
 func newFakeS3() *fakeS3 {
@@ -89,6 +90,7 @@ func (f *fakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, _ ...
 		block = nil
 	}
 	object, ok := f.objects[key]
+	getErr := f.getErr
 	f.mu.Unlock()
 	defer func() {
 		f.mu.Lock()
@@ -97,6 +99,11 @@ func (f *fakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, _ ...
 	}()
 	if started != nil {
 		started <- key
+	}
+	if getErr != nil {
+		if err := getErr(key, tail > 0); err != nil {
+			return nil, err
+		}
 	}
 	if !ok {
 		return nil, &types.NoSuchKey{}

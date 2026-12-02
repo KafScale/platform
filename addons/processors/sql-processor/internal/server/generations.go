@@ -144,13 +144,23 @@ func resolveUnverifiedGenerations(ctx context.Context, lister discovery.Lister, 
 			continue
 		}
 		sort.Slice(group, func(i, j int) bool { return group[i].BaseOffset > group[j].BaseOffset })
-		ok, err := discovery.VerifyFooter(ctx, lister, group[0])
-		if err != nil {
-			return err
+		var lastErr error
+		reads, readErrors := 0, 0
+		for _, segment := range group {
+			ok, err := discovery.VerifyFooter(ctx, lister, segment)
+			reads++
+			if err != nil {
+				readErrors++
+				lastErr = err
+				continue
+			}
+			if ok {
+				current[topic] = generation
+				return nil
+			}
 		}
-		if ok {
-			current[topic] = generation
-			return nil
+		if lastErr != nil && readErrors == reads {
+			return lastErr
 		}
 	}
 	return nil
