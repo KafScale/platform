@@ -18,6 +18,7 @@ package discovery
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/metrics"
 )
@@ -34,6 +36,22 @@ const (
 	timeIndexFooterMagic   = "KFTF"
 	timeIndexFooterSize    = 40
 )
+
+var errTimeIndexFooter = errors.New("invalid time index footer")
+
+func isPermanentTimeIndexError(err error) bool {
+	if errors.Is(err, errTimeIndexFooter) {
+		return true
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return true
+		}
+	}
+	return false
+}
 
 type timeIndexReader struct {
 	client    s3Getter
@@ -125,11 +143,11 @@ func (r *timeIndexReader) readFooter(ctx context.Context, key string) (timeIndex
 
 func parseTimeIndexFooter(data []byte) (timeIndexFooter, error) {
 	if len(data) < timeIndexFooterSize {
-		return timeIndexFooter{}, fmt.Errorf("time index footer too short")
+		return timeIndexFooter{}, fmt.Errorf("%w: too short", errTimeIndexFooter)
 	}
 	footer := data[len(data)-timeIndexFooterSize:]
 	if string(footer[:4]) != timeIndexFooterMagic {
-		return timeIndexFooter{}, fmt.Errorf("invalid time index footer magic")
+		return timeIndexFooter{}, fmt.Errorf("%w: bad magic", errTimeIndexFooter)
 	}
 	minTS := int64(binary.BigEndian.Uint64(footer[8:16]))
 	maxTS := int64(binary.BigEndian.Uint64(footer[16:24]))

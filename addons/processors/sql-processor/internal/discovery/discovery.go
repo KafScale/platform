@@ -172,7 +172,7 @@ func (l *s3Lister) ListTopics(ctx context.Context, topics []string) ([]SegmentRe
 		if topic == "" || strings.Contains(topic, "/") {
 			continue
 		}
-		prefixes = append(prefixes, l.prefix+topic)
+		prefixes = append(prefixes, l.prefix+topic+"/", l.prefix+topic+"@")
 	}
 	sort.Strings(prefixes)
 	return l.list(ctx, prefixes, want)
@@ -305,9 +305,13 @@ func (l *s3Lister) verify(ctx context.Context, segment *SegmentRef) bool {
 		entry = verifiedEntry{key: segment.SegmentKey, id: id}
 	}
 	if l.timeIndex != nil {
-		if entry.timeIndex == nil {
-			if footer, err := l.timeIndex.footerFor(ctx, segment.SegmentKey); err == nil {
+		if entry.timeIndex == nil && !entry.noTimeIndex {
+			footer, err := l.timeIndex.footerFor(ctx, segment.SegmentKey)
+			switch {
+			case err == nil:
 				entry.timeIndex = &footer
+			case isPermanentTimeIndexError(err):
+				entry.noTimeIndex = true
 			}
 		}
 		if entry.timeIndex != nil {

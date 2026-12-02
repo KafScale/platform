@@ -298,17 +298,21 @@ unreachable, `SHOW TOPICS` and queries fail with the etcd error.
 ## Segment Listing
 
 To find the segments of a query, KAFSQL lists only the topics the query reads:
-the `<namespace>/<topic>` prefix in S3, which covers the generation folders
-`<topic>@<number>` too. A join lists both topics. Other topics in the bucket do
-not slow a query down.
+the `<namespace>/<topic>/` folder in S3 and the generation folders
+`<namespace>/<topic>@<number>/`. A join lists both topics. Other topics in the
+bucket, including topics whose name starts with the same text such as
+`orders-eu` next to `orders`, are not listed and do not slow a query down. A
+query only forgets remembered segments of the topics it lists.
 
 A segment is used once its `.kfs` and `.index` objects exist and the `.kfs`
 ends with the footer magic. KAFSQL reads the last 4 bytes of each new segment to
 check this, up to `discovery_cache.check_concurrency` reads at a time (default
 16, `KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY`). A complete segment never
 changes, so KAFSQL remembers the segments it has checked, keyed by object key,
-size and last modified time, and does not read them again. With the time index
-on, the time index footer of the segment is kept with it. The memory holds up to
+size and last modified time, and does not read them again. With the time
+index on, the time index footer of the segment is kept with it, and so is the
+fact that a segment has no readable time index (the `.kfst` object is missing or
+its footer is invalid); other read errors are retried on the next listing. The memory holds up to
 `discovery_cache.verified_max_entries` segments (default 100000,
 `KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES`), dropping the least recently used
 ones first. A negative value turns it off. A segment that no longer shows up in

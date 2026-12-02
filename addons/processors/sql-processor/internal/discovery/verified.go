@@ -37,6 +37,8 @@ type verifiedEntry struct {
 	key       string
 	id        verifiedID
 	timeIndex *timeIndexFooter
+
+	noTimeIndex bool
 }
 
 type verifiedSegments struct {
