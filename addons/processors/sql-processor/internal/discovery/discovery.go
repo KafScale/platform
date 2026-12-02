@@ -50,6 +50,7 @@ type SegmentRef struct {
 	MaxOffset    *int64
 	MinTimestamp *int64
 	MaxTimestamp *int64
+	Unverified   bool
 }
 
 type Lister interface {
@@ -73,6 +74,51 @@ func ListTopics(ctx context.Context, lister Lister, topics []string) ([]SegmentR
 		return nil, err
 	}
 	return filterTopics(segments, topics), nil
+}
+
+type ScanLister interface {
+	ListTopicsForScan(ctx context.Context, topics []string) ([]SegmentRef, error)
+}
+
+type FooterReporter interface {
+	ReportFooter(segment SegmentRef, ok bool)
+}
+
+func ListTopicsForScan(ctx context.Context, lister Lister, topics []string) ([]SegmentRef, error) {
+	topics = slices.DeleteFunc(slices.Clone(topics), func(topic string) bool { return topic == "" })
+	if len(topics) == 0 {
+		return lister.ListCompleted(ctx)
+	}
+	if scanLister, ok := lister.(ScanLister); ok {
+		return scanLister.ListTopicsForScan(ctx, topics)
+	}
+	return ListTopics(ctx, lister, topics)
+}
+
+func ReportFooter(lister Lister, segment SegmentRef, ok bool) {
+	if reporter, found := lister.(FooterReporter); found {
+		reporter.ReportFooter(segment, ok)
+	}
+}
+
+type FooterVerifier interface {
+	VerifyFooter(ctx context.Context, segment SegmentRef) (bool, error)
+}
+
+func VerifyFooter(ctx context.Context, lister Lister, segment SegmentRef) (bool, error) {
+	if verifier, found := lister.(FooterVerifier); found {
+		return verifier.VerifyFooter(ctx, segment)
+	}
+	listed, err := ListTopics(ctx, lister, []string{segment.Topic})
+	if err != nil {
+		return false, err
+	}
+	for _, listedSegment := range listed {
+		if listedSegment.SegmentKey == segment.SegmentKey {
+			return !listedSegment.Unverified, nil
+		}
+	}
+	return false, nil
 }
 
 func filterTopics(segments []SegmentRef, topics []string) []SegmentRef {
@@ -99,7 +145,14 @@ func New(cfg config.Config) (Lister, error) {
 	if err != nil {
 		return nil, err
 	}
+	return NewWithClient(cfg, client), nil
+}
 
+type S3Client interface {
+	s3ListGetter
+}
+
+func NewWithClient(cfg config.Config, client S3Client) Lister {
 	base := &s3Lister{
 		client:      client,
 		bucket:      cfg.S3.Bucket,
@@ -115,9 +168,9 @@ func New(cfg config.Config) (Lister, error) {
 		lister = newManifestLister(client, cfg.S3.Bucket, base.prefix, cfg.Manifest.Key, time.Duration(cfg.Manifest.TTLSeconds)*time.Second, base)
 	}
 	if cfg.DiscoveryCache.TTLSeconds <= 0 {
-		return lister, nil
+		return lister
 	}
-	return newCachedLister(lister, time.Duration(cfg.DiscoveryCache.TTLSeconds)*time.Second, cfg.DiscoveryCache.MaxEntries), nil
+	return newCachedLister(lister, time.Duration(cfg.DiscoveryCache.TTLSeconds)*time.Second, cfg.DiscoveryCache.MaxEntries)
 }
 
 func newS3Client(cfg config.Config) (*s3.Client, error) {
@@ -163,10 +216,43 @@ type s3Lister struct {
 }
 
 func (l *s3Lister) ListCompleted(ctx context.Context) ([]SegmentRef, error) {
-	return l.list(ctx, []string{l.prefix}, nil)
+	return l.list(ctx, []string{l.prefix}, nil, false)
 }
 
 func (l *s3Lister) ListTopics(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	return l.listTopics(ctx, topics, false)
+}
+
+func (l *s3Lister) ListTopicsForScan(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	return l.listTopics(ctx, topics, true)
+}
+
+func (l *s3Lister) ReportFooter(segment SegmentRef, ok bool) {
+	if !ok {
+		return
+	}
+	id := verifiedID{size: segment.SizeBytes, modified: segment.LastModified}
+	l.verified.update(segment.SegmentKey, id, func(entry *verifiedEntry) {
+		entry.footerChecked = true
+	})
+}
+
+func (l *s3Lister) VerifyFooter(ctx context.Context, segment SegmentRef) (bool, error) {
+	id := verifiedID{size: segment.SizeBytes, modified: segment.LastModified}
+	if entry, found := l.verified.get(segment.SegmentKey, id); found && entry.footerChecked {
+		return true, nil
+	}
+	complete, err := l.hasFooterMagic(ctx, segment.SegmentKey)
+	if err != nil || !complete {
+		return false, err
+	}
+	l.verified.update(segment.SegmentKey, id, func(entry *verifiedEntry) {
+		entry.footerChecked = true
+	})
+	return true, nil
+}
+
+func (l *s3Lister) listTopics(ctx context.Context, topics []string, deferFooter bool) ([]SegmentRef, error) {
 	want := topicSet(topics)
 	prefixes := make([]string, 0, len(want))
 	for topic := range want {
@@ -176,10 +262,10 @@ func (l *s3Lister) ListTopics(ctx context.Context, topics []string) ([]SegmentRe
 		prefixes = append(prefixes, l.prefix+topic+"/", l.prefix+topic+"@")
 	}
 	sort.Strings(prefixes)
-	return l.list(ctx, prefixes, want)
+	return l.list(ctx, prefixes, want, deferFooter)
 }
 
-func (l *s3Lister) list(ctx context.Context, prefixes []string, want map[string]bool) ([]SegmentRef, error) {
+func (l *s3Lister) list(ctx context.Context, prefixes []string, want map[string]bool, deferFooter bool) ([]SegmentRef, error) {
 	entries := make(map[segmentKey]*segmentEntry)
 	for _, prefix := range prefixes {
 		if err := l.collect(ctx, prefix, want, entries); err != nil {
@@ -211,7 +297,7 @@ func (l *s3Lister) list(ctx context.Context, prefixes []string, want map[string]
 
 	complete := make([]bool, len(candidates))
 	runBounded(ctx, len(candidates), l.workers(), func(i int) {
-		complete[i] = l.verify(ctx, &candidates[i])
+		complete[i] = l.verify(ctx, &candidates[i], deferFooter)
 	})
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -297,31 +383,49 @@ func (l *s3Lister) workers() int {
 	return defaultCheckConcurrency
 }
 
-func (l *s3Lister) verify(ctx context.Context, segment *SegmentRef) bool {
+func (l *s3Lister) verify(ctx context.Context, segment *SegmentRef, deferFooter bool) bool {
 	id := verifiedID{size: segment.SizeBytes, modified: segment.LastModified}
 	entry, ok := l.verified.get(segment.SegmentKey, id)
 	if !ok {
-		complete, err := l.hasFooterMagic(ctx, segment.SegmentKey)
-		if err != nil || !complete {
-			return false
-		}
 		entry = verifiedEntry{key: segment.SegmentKey, id: id}
 	}
-	if l.timeIndex != nil {
-		if entry.timeIndex == nil && !entry.noTimeIndex {
-			footer, err := l.timeIndex.footerFor(ctx, segment.SegmentKey)
-			switch {
-			case err == nil:
-				entry.timeIndex = &footer
-			case isPermanentTimeIndexError(err):
-				entry.noTimeIndex = true
+	footerOK := entry.footerChecked
+	if !footerOK {
+		if deferFooter {
+			segment.Unverified = true
+		} else {
+			complete, err := l.hasFooterMagic(ctx, segment.SegmentKey)
+			if err != nil || !complete {
+				return false
 			}
-		}
-		if entry.timeIndex != nil {
-			applyTimeIndexFooter(segment, *entry.timeIndex)
+			footerOK = true
 		}
 	}
-	l.verified.put(entry)
+	var fetched *timeIndexFooter
+	noTimeIndex := false
+	if l.timeIndex != nil && entry.timeIndex == nil && !entry.noTimeIndex {
+		footer, err := l.timeIndex.footerFor(ctx, segment.SegmentKey)
+		switch {
+		case err == nil:
+			fetched = &footer
+		case isPermanentTimeIndexError(err):
+			noTimeIndex = true
+		}
+	}
+	entry = l.verified.update(segment.SegmentKey, id, func(updated *verifiedEntry) {
+		if footerOK {
+			updated.footerChecked = true
+		}
+		if fetched != nil {
+			updated.timeIndex = fetched
+		}
+		if noTimeIndex {
+			updated.noTimeIndex = true
+		}
+	})
+	if entry.timeIndex != nil {
+		applyTimeIndexFooter(segment, *entry.timeIndex)
+	}
 	return true
 }
 
@@ -379,8 +483,9 @@ type cachedLister struct {
 }
 
 type topicCacheEntry struct {
-	segments  []SegmentRef
-	expiresAt time.Time
+	segments   []SegmentRef
+	expiresAt  time.Time
+	unverified bool
 }
 
 func newCachedLister(inner Lister, ttl time.Duration, maxEntries int) *cachedLister {
@@ -420,6 +525,32 @@ func (c *cachedLister) ListCompleted(ctx context.Context) ([]SegmentRef, error) 
 }
 
 func (c *cachedLister) ListTopics(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	return c.listTopics(ctx, topics, false)
+}
+
+func (c *cachedLister) ListTopicsForScan(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	return c.listTopics(ctx, topics, true)
+}
+
+func (c *cachedLister) VerifyFooter(ctx context.Context, segment SegmentRef) (bool, error) {
+	return VerifyFooter(ctx, c.inner, segment)
+}
+
+func (c *cachedLister) ReportFooter(segment SegmentRef, ok bool) {
+	ReportFooter(c.inner, segment, ok)
+	if ok {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, found := c.topics[segment.Topic]; found {
+		kept := slices.DeleteFunc(slices.Clone(entry.segments), func(s SegmentRef) bool { return s.SegmentKey == segment.SegmentKey })
+		c.topicSize -= len(entry.segments) - len(kept)
+		entry.segments = kept
+	}
+}
+
+func (c *cachedLister) listTopics(ctx context.Context, topics []string, forScan bool) ([]SegmentRef, error) {
 	now := time.Now()
 	want := topicSet(topics)
 	var out, full []SegmentRef
@@ -430,7 +561,7 @@ func (c *cachedLister) ListTopics(ctx context.Context, topics []string) ([]Segme
 		full = c.segments
 	}
 	for topic := range want {
-		if entry, ok := c.topics[topic]; ok && now.Before(entry.expiresAt) {
+		if entry, ok := c.topics[topic]; ok && now.Before(entry.expiresAt) && (forScan || !entry.unverified) {
 			out = append(out, cloneSegments(entry.segments)...)
 			continue
 		}
@@ -449,7 +580,13 @@ func (c *cachedLister) ListTopics(ctx context.Context, topics []string) ([]Segme
 
 	metrics.DiscoveryCacheMisses.Inc()
 	sort.Strings(missing)
-	listed, err := ListTopics(ctx, c.inner, missing)
+	var listed []SegmentRef
+	var err error
+	if forScan {
+		listed, err = ListTopicsForScan(ctx, c.inner, missing)
+	} else {
+		listed, err = ListTopics(ctx, c.inner, missing)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +651,8 @@ func (c *cachedLister) storeTopic(topic string, segments []SegmentRef, expiresAt
 		}
 		c.evictOldestTopic()
 	}
-	c.topics[topic] = &topicCacheEntry{segments: segments, expiresAt: expiresAt}
+	unverified := slices.ContainsFunc(segments, func(s SegmentRef) bool { return s.Unverified })
+	c.topics[topic] = &topicCacheEntry{segments: segments, expiresAt: expiresAt, unverified: unverified}
 	c.topicSize += len(segments)
 }
 

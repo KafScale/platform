@@ -138,8 +138,18 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   `(query.max_concurrent + query.max_parallel_reads) x decoded segment size`,
   plus the cache. Set a pod memory limit that covers this, or set
   `segment_cache.max_bytes` to a negative value to turn the cache off. A cold
-  scan of very many segments is faster with a higher `read_concurrency`. See
-  Segment Reads in the SQL processor user guide.
+  scan of very many segments is faster with a higher `read_concurrency`. A query
+  checks the footer of each new segment in the bytes it downloads anyway, so a
+  cold scan makes one object GET per segment instead of two. A segment without a
+  footer is skipped as before, but a query now downloads it in full once before
+  skipping it, and on every query when the listing is not cached (TTL 0, or the
+  topic is larger than `discovery_cache.max_entries`). Errors while downloading
+  a new segment, such as 403, 503 or a Glacier restore, now fail the query.
+  Before, the 4 byte footer read treated those errors like a missing footer and
+  left the segment out with no error. Without etcd, a footer read error while
+  choosing the current generation also fails the query, instead of falling back
+  to an older generation, if no complete segment was found in the newer one.
+  See Segment Reads in the SQL processor user guide.
 
 ## Upgrading from v2.0.1 to v2.1.0
 

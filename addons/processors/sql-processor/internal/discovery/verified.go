@@ -38,7 +38,8 @@ type verifiedEntry struct {
 	id        verifiedID
 	timeIndex *timeIndexFooter
 
-	noTimeIndex bool
+	noTimeIndex   bool
+	footerChecked bool
 }
 
 type verifiedSegments struct {
@@ -75,12 +76,38 @@ func (v *verifiedSegments) get(key string, id verifiedID) (verifiedEntry, bool) 
 	return *entry, true
 }
 
+func (v *verifiedSegments) update(key string, id verifiedID, fn func(*verifiedEntry)) verifiedEntry {
+	entry := verifiedEntry{key: key, id: id}
+	if v == nil || v.maxEntries < 0 {
+		fn(&entry)
+		return entry
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if el, ok := v.entries[key]; ok {
+		current := el.Value.(*verifiedEntry)
+		if current.id.size == id.size && current.id.modified.Equal(id.modified) {
+			entry = *current
+		} else {
+			v.order.Remove(el)
+			delete(v.entries, key)
+		}
+	}
+	fn(&entry)
+	v.putLocked(entry)
+	return entry
+}
+
 func (v *verifiedSegments) put(entry verifiedEntry) {
 	if v == nil || v.maxEntries < 0 {
 		return
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.putLocked(entry)
+}
+
+func (v *verifiedSegments) putLocked(entry verifiedEntry) {
 	if el, ok := v.entries[entry.key]; ok {
 		*el.Value.(*verifiedEntry) = entry
 		v.order.MoveToFront(el)

@@ -1120,7 +1120,7 @@ func TestHandleHTTPUploadInit_PayloadTooLarge(t *testing.T) {
 func TestHandleHTTPUploadInit_Success(t *testing.T) {
 	m := testHTTPModule(t)
 	m.httpAPIKey = ""
-	m.backends = []string{probeOnlyBackend(t)}
+	probeOnlyBackend(m)
 
 	body, _ := json.Marshal(lfsUploadInitRequest{
 		Topic:       "my-topic",

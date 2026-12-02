@@ -40,7 +40,10 @@ const (
 	segmentMagic         = "KAFS"
 	indexMagic           = "IDX\x00"
 	recordBatchHeaderLen = 61
+	segmentEndMagic      = "END!"
 )
+
+var ErrIncompleteSegment = errors.New("segment footer is missing")
 
 type Header struct {
 	Key   string
@@ -66,6 +69,8 @@ type Segment struct {
 	Topic     string
 	Partition int32
 	Version   SegmentVersion
+
+	VerifyFooter bool
 }
 
 type SegmentDecoder interface {
@@ -174,6 +179,13 @@ func (d *s3Decoder) DecodeSegment(ctx context.Context, segment Segment) ([]Recor
 		}
 	}
 
+	if segment.VerifyFooter && !hasEndMagic(segmentBytes) {
+		if d.cache != nil {
+			d.cache.remove(segment.Key)
+		}
+		return nil, fmt.Errorf("segment %s: %w", segment.Key, ErrIncompleteSegment)
+	}
+
 	records, err := decodeSegment(segmentBytes, segment.Topic, segment.Partition, d.segmentBudget)
 	if err != nil {
 		if d.cache != nil {
@@ -262,6 +274,10 @@ func readBody(body io.Reader, length *int64) ([]byte, error) {
 		data = append(data[:n:n], rest...)
 	}
 	return data, nil
+}
+
+func hasEndMagic(segment []byte) bool {
+	return len(segment) >= len(segmentEndMagic) && string(segment[len(segment)-len(segmentEndMagic):]) == segmentEndMagic
 }
 
 func decodeSegment(segment []byte, topic string, partition int32, budget int64) ([]Record, error) {

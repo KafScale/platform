@@ -108,6 +108,22 @@ func (m *manifestLister) ListCompleted(ctx context.Context) ([]SegmentRef, error
 }
 
 func (m *manifestLister) ListTopics(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	return m.listTopics(ctx, topics, false)
+}
+
+func (m *manifestLister) ListTopicsForScan(ctx context.Context, topics []string) ([]SegmentRef, error) {
+	return m.listTopics(ctx, topics, true)
+}
+
+func (m *manifestLister) ReportFooter(segment SegmentRef, ok bool) {
+	ReportFooter(m.fallback, segment, ok)
+}
+
+func (m *manifestLister) VerifyFooter(ctx context.Context, segment SegmentRef) (bool, error) {
+	return VerifyFooter(ctx, m.fallback, segment)
+}
+
+func (m *manifestLister) listTopics(ctx context.Context, topics []string, forScan bool) ([]SegmentRef, error) {
 	now := time.Now()
 	m.mu.Lock()
 	if len(m.segments) > 0 && now.Before(m.expiresAt) {
@@ -120,6 +136,9 @@ func (m *manifestLister) ListTopics(ctx context.Context, topics []string) ([]Seg
 	segments, err := m.loadManifest(ctx)
 	if err != nil || len(segments) == 0 {
 		if m.fallback != nil {
+			if forScan {
+				return ListTopicsForScan(ctx, m.fallback, topics)
+			}
 			return ListTopics(ctx, m.fallback, topics)
 		}
 		return segments, err
