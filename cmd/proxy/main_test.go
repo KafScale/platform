@@ -143,8 +143,8 @@ func TestBuildNotReadyResponseFetch(t *testing.T) {
 	if topErr != protocol.REQUEST_TIMED_OUT {
 		t.Fatalf("expected top-level error %d, got %d", protocol.REQUEST_TIMED_OUT, topErr)
 	}
-	if partErr != protocol.REQUEST_TIMED_OUT {
-		t.Fatalf("expected partition error %d, got %d", protocol.REQUEST_TIMED_OUT, partErr)
+	if partErr != protocol.NOT_LEADER_OR_FOLLOWER {
+		t.Fatalf("expected partition error %d, got %d", protocol.NOT_LEADER_OR_FOLLOWER, partErr)
 	}
 }
 

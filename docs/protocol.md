@@ -78,13 +78,23 @@ the partition is loaded again.
 When the Kubernetes proxy cannot get an answer from the broker for a Produce,
 it builds the error response itself, in the layout of the request version. A
 broker the proxy cannot reach, before anything was sent, gives
-`NOT_LEADER_OR_FOLLOWER` (6), so clients refresh metadata and retry. A broker
-that drops the connection after the request was sent gives `REQUEST_TIMED_OUT`
-(7), because the records may already be stored; clients retry, and idempotent
-producers have the retry deduplicated. Both carry base offset, log append time
-and log start offset `-1` and no leader hint. Fetch errors built by the proxy
-also carry `-1` offsets and no leader, diverging epoch, snapshot or preferred
-replica hint.
+`NOT_LEADER_OR_FOLLOWER` (6), so clients refresh metadata and retry. Any other
+failure once a connection to the broker was open gives `REQUEST_TIMED_OUT` (7),
+because the records may already be stored. That covers a broker that drops the
+connection after the request was sent, a failed write to a pooled connection,
+and a response that cannot be parsed or has the wrong correlation ID. Clients
+retry, and idempotent producers have the retry deduplicated. A proxy that is not
+ready yet answers every Produce with `REQUEST_TIMED_OUT` as well. All of these
+carry base offset, log append time and log start offset `-1` and no leader hint.
+
+Fetch errors the proxy builds, when it is not ready or cannot get an answer from
+a broker, always use `NOT_LEADER_OR_FOLLOWER` and never `REQUEST_TIMED_OUT`: the
+Java consumer throws an `IllegalStateException` from `poll()` when a fetch
+partition carries code 7, while it, librdkafka and franz-go all refresh metadata
+and retry on code 6. The same holds for the broker when its metadata store is
+unavailable or the wait for new offsets is cancelled. These partitions carry
+high watermark and offsets `-1` and no leader, diverging epoch, snapshot or
+preferred replica hint.
 
 ### Creating topics with the Apache Kafka CLI
 

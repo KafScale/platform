@@ -1622,10 +1622,7 @@ func (p *proxy) buildNotReadyResponse(header *protocol.RequestHeader, body []byt
 			rt.Topic = topic.Topic
 			rt.TopicID = topic.TopicID
 			for _, part := range topic.Partitions {
-				rp := kmsg.NewFetchResponseTopicPartition()
-				rp.Partition = part.Partition
-				rp.ErrorCode = protocol.REQUEST_TIMED_OUT
-				rt.Partitions = append(rt.Partitions, rp)
+				rt.Partitions = append(rt.Partitions, fetchErrorPartition(part.Partition, protocol.NOT_LEADER_OR_FOLLOWER))
 			}
 			resp.Topics = append(resp.Topics, rt)
 		}
@@ -2326,7 +2323,7 @@ func (p *proxy) forwardFetch(ctx context.Context, header *protocol.RequestHeader
 					triedBackends[r.target] = true
 				}
 				if attempt == maxRetries-1 {
-					addFetchErrorForAllPartitions(merged, r.subReq, protocol.REQUEST_TIMED_OUT)
+					addFetchErrorForAllPartitions(merged, r.subReq, protocol.NOT_LEADER_OR_FOLLOWER)
 				} else {
 					for _, topic := range r.subReq.Topics {
 						key := fetchTopicKey(topic.Topic, topic.TopicID)

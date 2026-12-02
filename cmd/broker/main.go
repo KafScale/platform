@@ -2127,7 +2127,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 				if errors.Is(err, metadata.ErrNotOwner) || errors.Is(err, metadata.ErrShuttingDown) {
 					errorCode = protocol.NOT_LEADER_OR_FOLLOWER
 				} else if !h.etcdAvailable() {
-					errorCode = protocol.REQUEST_TIMED_OUT
+					errorCode = protocol.NOT_LEADER_OR_FOLLOWER
 				} else if errors.Is(err, metadata.ErrInvalidTopic) {
 					errorCode = protocol.INVALID_TOPIC_EXCEPTION
 				} else if errors.Is(err, storage.ErrObjectStorage) {
@@ -2161,7 +2161,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 				// consumer offset reset using a zero or invented watermark.
 				nextOffset = -1
 				if errors.Is(offsetErr, context.Canceled) || errors.Is(offsetErr, context.DeadlineExceeded) || !h.etcdAvailable() {
-					errorCode = protocol.REQUEST_TIMED_OUT
+					errorCode = protocol.NOT_LEADER_OR_FOLLOWER
 				} else {
 					h.logger.Error("fetch wait failed", "topic", topicName, "partition", part.Partition, "error", offsetErr, "etcd_available", h.etcdAvailable())
 					errorCode = protocol.UNKNOWN_SERVER_ERROR
