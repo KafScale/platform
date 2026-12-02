@@ -234,7 +234,7 @@ More on the backup pattern: [KafShield, Kafka backup and disaster recovery on S3
 
 ## Examples
 
-Go code imports `github.com/KafScale/platform/v2`; fetch it with `go get github.com/KafScale/platform/v2@v2.1.0`.
+Go code imports `github.com/KafScale/platform/v2`; fetch it with `go get github.com/KafScale/platform/v2@v2.2.0`.
 
 - Quickstart guide: `examples/101_kafscale-dev-guide/README.md`
 - Spring Boot app demo (E20): `examples/E20_spring-boot-kafscale-demo/README.md`

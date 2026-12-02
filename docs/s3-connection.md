@@ -67,6 +67,8 @@ under `_kafscale/etcd-snapshots/<namespace>/<cluster>/`, with the same endpoint
 and credentials. Keep the `_kafscale/` prefix for KafScale. To use a separate
 bucket, see [Snapshot storage](operations.md#snapshot-storage).
 
+For Cloudflare R2, follow [How to run KafScale on Cloudflare R2](/howto/cloudflare-r2/).
+
 ## Release Compose with your bucket
 
 Download `docker-compose.yaml` and `SHA256SUMS` from a release that has assets
