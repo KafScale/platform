@@ -251,8 +251,11 @@ Offsets are tracked per topic partition with a TTL lease:
   `kafscale_processor_errors_total{stage="decode"}` and sets
   `kafscale_processor_partition_stalled{topic,partition}` to 1. The pod logs the
   topic, partition, segment, committed offset and reason once per segment and
-  reason, and logs again when the segment decodes. The gauge goes back to 0 when
-  the partition moves on or another pod holds its lease.
+  kind of failure (an S3 error code, a transport error or a decode error), so
+  changing request IDs in S3 error text do not repeat the line, and logs again
+  when the segment decodes. The gauge goes back to 0 when the partition moves
+  on, another pod holds its lease, or the stalled segment is no longer listed
+  (expired or its topic was deleted).
 - If a pod dies, the lease expires and another pod resumes.
 - At-least-once semantics by design.
 
