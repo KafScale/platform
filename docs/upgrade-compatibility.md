@@ -146,8 +146,10 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   topic is larger than `discovery_cache.max_entries`). Errors while downloading
   a new segment, such as 403, 503 or a Glacier restore, now fail the query.
   Before, the 4 byte footer read treated those errors like a missing footer and
-  left the segment out with no error. See Segment Reads in the SQL processor
-  user guide.
+  left the segment out with no error. Without etcd, a footer read error while
+  choosing the current generation also fails the query, instead of falling back
+  to an older generation, if no complete segment was found in the newer one.
+  See Segment Reads in the SQL processor user guide.
 
 ## Upgrading from v2.0.1 to v2.1.0
 

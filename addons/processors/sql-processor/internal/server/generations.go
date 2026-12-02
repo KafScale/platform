@@ -145,12 +145,9 @@ func resolveUnverifiedGenerations(ctx context.Context, lister discovery.Lister, 
 		}
 		sort.Slice(group, func(i, j int) bool { return group[i].BaseOffset > group[j].BaseOffset })
 		var lastErr error
-		reads, readErrors := 0, 0
 		for _, segment := range group {
 			ok, err := discovery.VerifyFooter(ctx, lister, segment)
-			reads++
 			if err != nil {
-				readErrors++
 				lastErr = err
 				continue
 			}
@@ -159,7 +156,7 @@ func resolveUnverifiedGenerations(ctx context.Context, lister discovery.Lister, 
 				return nil
 			}
 		}
-		if lastErr != nil && readErrors == reads {
+		if lastErr != nil {
 			return lastErr
 		}
 	}

@@ -303,10 +303,14 @@ pruned. Discovery shows each topic once, under its own name:
 - When `metadata.etcd.endpoints` is set, the generation comes from etcd. A
   topic whose current generation has no folder, because it was deleted and not
   created again, is hidden.
-- Without etcd, the highest generation folder is used. KAFSQL cannot see a
-  delete in S3, because the broker records deletes only in etcd. A deleted
-  topic that was not created again stays visible until its data is removed with
-  `kafscale-cli prune`, or until you set `metadata.etcd.endpoints`.
+- Without etcd, the highest generation that has at least one complete segment
+  is used. A newer generation whose segments are all still missing a footer is
+  skipped. If a footer read of that generation fails, and no complete segment
+  is found, the query fails rather than falling back to an older generation.
+  KAFSQL cannot see a delete in S3, because the broker records deletes only in
+  etcd. A deleted topic that was not created again stays visible until its data
+  is removed with `kafscale-cli prune`, or until you set
+  `metadata.etcd.endpoints`.
 
 With `metadata.etcd.endpoints` set, discovery needs etcd. While etcd is
 unreachable, `SHOW TOPICS` and queries fail with the etcd error.

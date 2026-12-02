@@ -242,4 +242,27 @@ func TestListCurrentSegmentsIgnoresANewerGenerationWithNoFooter(t *testing.T) {
 			t.Fatalf("got %d ranged GETs, calls %v, want two failed footer checks of the newer generation and no fallback download", client.rangedCalls(), client.calls)
 		}
 	})
+
+	t.Run("footer read error mixed with a missing footer", func(t *testing.T) {
+		client := newFakeS3()
+		seed(client, "orders@1", 0, true)
+		seed(client, "orders@2", 10, true)
+		seed(client, "orders@2", 20, false)
+		complete := "ns/orders@2/0/segment-00000000000000000010.kfs"
+		client.getErr = func(key string, ranged bool) error {
+			if ranged && key == complete {
+				return errors.New("backend unavailable")
+			}
+			return nil
+		}
+		srv := newListedReadTestServer(client, 0)
+		rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
+		if err == nil || !strings.Contains(err.Error(), "backend unavailable") {
+			t.Fatalf("expected the footer read error, got %q %v", rows, err)
+		}
+		older := "ns/orders@1/0/segment-00000000000000000000.kfs"
+		if client.rangedCalls() != 2 || client.calls[older] != 0 {
+			t.Fatalf("got %d ranged GETs, calls %v, want a miss and an error in the newer generation and no fallback download", client.rangedCalls(), client.calls)
+		}
+	})
 }
