@@ -130,12 +130,16 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   dashboards and alerts to the new names, and divide millisecond thresholds by
   1000. The query histogram has buckets up to 300 seconds.
 - The SQL processor reads up to `query.read_concurrency` segments of a query at
-  a time (default 16, `KAFSQL_QUERY_READ_CONCURRENCY`) and keeps downloaded
+  a time (default 4, `KAFSQL_QUERY_READ_CONCURRENCY`), starting with one and
+  doubling. All queries share a read-ahead limit, `query.max_parallel_reads`
+  (default 32, `KAFSQL_QUERY_MAX_PARALLEL_READS`). It also keeps downloaded
   segments in a cache of `segment_cache.max_bytes` (default 256 MiB,
-  `KAFSQL_SEGMENT_CACHE_MAX_BYTES`). Both raise executor memory use. Set a
-  memory limit that covers the cache, or set `segment_cache.max_bytes` to a
-  negative value to turn it off. See Segment Reads in the SQL processor user
-  guide.
+  `KAFSQL_SEGMENT_CACHE_MAX_BYTES`). Memory for decoded segments is at most
+  `(query.max_concurrent + query.max_parallel_reads) x decoded segment size`,
+  plus the cache. Set a pod memory limit that covers this, or set
+  `segment_cache.max_bytes` to a negative value to turn the cache off. A cold
+  scan of very many segments is faster with a higher `read_concurrency`. See
+  Segment Reads in the SQL processor user guide.
 
 ## Upgrading from v2.0.1 to v2.1.0
 

@@ -114,6 +114,7 @@ type QueryConfig struct {
 	QueueSize            int   `yaml:"queue_size"`
 	QueueTimeoutSec      int   `yaml:"queue_timeout_seconds"`
 	ReadConcurrency      int   `yaml:"read_concurrency"`
+	MaxParallelReads     int   `yaml:"max_parallel_reads"`
 }
 
 type SegmentCacheConfig struct {
@@ -289,7 +290,10 @@ func applyDefaults(cfg *Config) {
 		cfg.Metadata.Snapshot.Key = "/kafscale/metadata/snapshot"
 	}
 	if cfg.Query.ReadConcurrency <= 0 {
-		cfg.Query.ReadConcurrency = 16
+		cfg.Query.ReadConcurrency = 4
+	}
+	if cfg.Query.MaxParallelReads <= 0 {
+		cfg.Query.MaxParallelReads = 32
 	}
 	if cfg.SegmentCache.MaxBytes == 0 {
 		cfg.SegmentCache.MaxBytes = 256 << 20
@@ -383,6 +387,7 @@ func applyEnvOverrides(cfg *Config) {
 	setInt(&cfg.Query.QueueSize, "KAFSQL_QUERY_QUEUE_SIZE")
 	setInt(&cfg.Query.QueueTimeoutSec, "KAFSQL_QUERY_QUEUE_TIMEOUT_SECONDS")
 	setInt(&cfg.Query.ReadConcurrency, "KAFSQL_QUERY_READ_CONCURRENCY")
+	setInt(&cfg.Query.MaxParallelReads, "KAFSQL_QUERY_MAX_PARALLEL_READS")
 	setInt64(&cfg.SegmentCache.MaxBytes, "KAFSQL_SEGMENT_CACHE_MAX_BYTES")
 	setInt64(&cfg.SegmentCache.MaxSegmentBytes, "KAFSQL_SEGMENT_CACHE_MAX_SEGMENT_BYTES")
 

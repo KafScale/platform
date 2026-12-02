@@ -50,6 +50,7 @@ type Server struct {
 	logger         *log.Logger
 	resultCache    *resultCache
 	limiter        *queryLimiter
+	readLimiter    *readLimiter
 	tlsConfig      *tls.Config
 
 	cfg          config.Config
@@ -89,6 +90,7 @@ func New(cfg config.Config, logger *log.Logger) *Server {
 		logger:         logger,
 		resultCache:    newResultCache(time.Duration(cfg.ResultCache.TTLSeconds)*time.Second, cfg.ResultCache.MaxEntries),
 		limiter:        newQueryLimiter(cfg.Query.MaxConcurrent, cfg.Query.QueueSize),
+		readLimiter:    newReadLimiter(cfg.Query.MaxParallelReads),
 		cfg:            cfg,
 	}
 }
@@ -1500,7 +1502,7 @@ func (s *Server) handleSelect(ctx context.Context, backend *pgproto3.Backend, pa
 	limitReached := false
 	var rows []rowResult
 	var tailRows []rowResult
-	segmentsScanned, err := scanSegments(ctx, dec, candidates, s.readConcurrency(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
+	segmentsScanned, err := scanSegments(ctx, dec, candidates, s.readConcurrency(), s.readLimiter, func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			if timeMin != nil && record.Timestamp < *timeMin {
 				continue
@@ -1868,7 +1870,7 @@ func (s *Server) handleAggregateSelect(ctx context.Context, backend *pgproto3.Ba
 
 	groups := make(map[string]*groupState)
 	bytesScanned := int64(0)
-	segmentsScanned, err := scanSegments(ctx, dec, segments, s.readConcurrency(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
+	segmentsScanned, err := scanSegments(ctx, dec, segments, s.readConcurrency(), s.readLimiter, func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			if timeMin != nil && record.Timestamp < *timeMin {
 				continue
@@ -2564,7 +2566,7 @@ func (s *Server) loadRecords(ctx context.Context, dec decoder.Decoder, segments 
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	_, err := scanSegments(ctx, dec, matching, s.readConcurrency(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
+	_, err := scanSegments(ctx, dec, matching, s.readConcurrency(), s.readLimiter, func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			bytesScanned += int64(len(record.Key) + len(record.Value))
 			out = append(out, joinRecord{Record: record, SegmentKey: segment.SegmentKey})

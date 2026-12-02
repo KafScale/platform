@@ -137,7 +137,8 @@ query:
   max_concurrent: 20
   queue_size: 50
   queue_timeout_seconds: 10
-  read_concurrency: 16
+  read_concurrency: 4
+  max_parallel_reads: 32
 
 result_cache:
   ttl_seconds: 30
@@ -230,7 +231,8 @@ Guardrails:
 - `query.timeout_seconds` cancels slow queries.
 - `query.max_concurrent` + queue settings cap concurrent work.
 - `query.read_concurrency` caps how many segments one query downloads and
-  decodes at a time (default 16). See Segment Reads.
+  decodes at a time (default 4), and `query.max_parallel_reads` caps the
+  read-ahead of all queries together (default 32). See Segment Reads.
 
 EXPLAIN provides best-effort estimates using segment sizes and any available
 manifest/time index metadata.
@@ -351,13 +353,37 @@ the footer reads of segments it has seen.
 ## Segment Reads
 
 A query downloads and decodes up to `query.read_concurrency` segments at a time
-(default 16, `KAFSQL_QUERY_READ_CONCURRENCY`). Rows still come back in segment
-order, so `LIMIT`, `TAIL` and `ORDER BY` give the same results as reading one
-segment after the other. A query that fails, hits its `LIMIT`, times out or is
-canceled stops the reads it has started and starts no new ones. Each segment is
-still checked against `query.max_decompressed_bytes` and each batch against
-256 MiB, so one query can hold up to `read_concurrency` decoded segments at
-once. Lower `read_concurrency` if memory is tight and segments are large.
+(default 4, `KAFSQL_QUERY_READ_CONCURRENCY`). It starts with one segment and
+doubles the number it reads ahead as segments are consumed, up to that limit,
+so a query with a small `LIMIT` that the first segment satisfies reads one
+segment, not a full window. Rows still come back in segment order, so `LIMIT`,
+`TAIL` and `ORDER BY` give the same results as reading one segment after the
+other. A query that fails, hits its `LIMIT`, times out or is canceled stops the
+reads it has started and starts no new ones.
+
+All queries of an executor share one read-ahead limit,
+`query.max_parallel_reads` (default 32, `KAFSQL_QUERY_MAX_PARALLEL_READS`). A
+read-ahead takes a slot only when one is free at that moment and is skipped
+otherwise. The segment a query needs next is always read without a slot, so a
+query never waits on other queries and keeps making progress when all slots
+are taken. A slot is given back when its segment is consumed or the query
+stops.
+
+Each segment is still checked against `query.max_decompressed_bytes` (default
+1 GiB) and each batch against 256 MiB. Decoded segments therefore bound the
+executor memory like this:
+
+```
+(query.max_concurrent + query.max_parallel_reads) x decoded segment size
+```
+
+plus the segment cache. A typical 4 MiB segment decodes to roughly 10 MiB, so
+the defaults (20 and 32) need about 520 MiB for decoded segments in normal
+use, and up to 52 GiB if every segment decodes to the full 1 GiB budget. Lower
+`max_parallel_reads` or `max_decompressed_bytes` if segments are large and
+memory is tight. To read faster, raise `read_concurrency` for the topics you
+scan most: at 65 ms per segment read, a cold scan of 2000 segments takes about
+32 s at 4 reads at a time and about 8 s at 16.
 
 Downloaded segments are kept in memory for later queries. The segment cache
 holds at most `segment_cache.max_bytes` of segment data (default 256 MiB,
@@ -365,7 +391,8 @@ holds at most `segment_cache.max_bytes` of segment data (default 256 MiB,
 first. A segment larger than `segment_cache.max_segment_bytes` (default 32 MiB,
 `KAFSQL_SEGMENT_CACHE_MAX_SEGMENT_BYTES`) is not cached. A negative
 `max_bytes` turns the cache off. The cache is shared by all queries of one
-executor and counts toward its memory, so size the pod for it.
+executor and counts toward its memory, so size the pod for it. Its limit counts
+the bytes it holds, not spare buffer capacity.
 
 A cached segment is used only while the listing shows the same object key,
 size, last modified time and ETag. A segment that was rewritten is downloaded

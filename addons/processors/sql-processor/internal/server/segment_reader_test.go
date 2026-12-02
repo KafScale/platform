@@ -328,7 +328,7 @@ func TestSegmentReadErrorStopsTheRemainingReads(t *testing.T) {
 	client.started = make(chan string, len(segments))
 	dec := decoder.NewS3(client, config.Config{S3: config.S3Config{Bucket: "test-bucket"}})
 
-	_, err := scanSegments(context.Background(), dec, segments, 4, func(discovery.SegmentRef, []decoder.Record) (bool, error) {
+	_, err := scanSegments(context.Background(), dec, segments, 4, nil, func(discovery.SegmentRef, []decoder.Record) (bool, error) {
 		return true, nil
 	})
 	var missing *types.NoSuchKey
@@ -358,7 +358,7 @@ func TestContextCancellationStopsSegmentReads(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := scanSegments(ctx, dec, segments, 6, func(discovery.SegmentRef, []decoder.Record) (bool, error) {
+		_, err := scanSegments(ctx, dec, segments, 6, nil, func(discovery.SegmentRef, []decoder.Record) (bool, error) {
 			return true, nil
 		})
 		errCh <- err
@@ -496,6 +496,8 @@ func namedSegments(prefix string, n int) []discovery.SegmentRef {
 	return out
 }
 
+func noopVisit(discovery.SegmentRef, []decoder.Record) (bool, error) { return true, nil }
+
 func TestReadWindowStartsAtOneAndDoublesUpToTheConcurrency(t *testing.T) {
 	dec := newGateDecoder()
 	segments := namedSegments("seg", 40)
@@ -507,7 +509,7 @@ func TestReadWindowStartsAtOneAndDoublesUpToTheConcurrency(t *testing.T) {
 	maxStarted := []int{1, 3, 6, 11, 12, 13}
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := scanSegments(context.Background(), dec, segments, 8, func(segment discovery.SegmentRef, _ []decoder.Record) (bool, error) {
+		_, err := scanSegments(context.Background(), dec, segments, 8, nil, func(segment discovery.SegmentRef, _ []decoder.Record) (bool, error) {
 			stage := int(segment.BaseOffset)
 			if stage < len(maxStarted) {
 				if started, _, _ := dec.counts(); started > maxStarted[stage] {
@@ -547,5 +549,145 @@ func TestLimitSatisfiedByTheFirstSegmentReadsOnlyThatSegment(t *testing.T) {
 	}
 	if total, _, inflight, _ := client.stats(); total > 2 || inflight != 0 {
 		t.Fatalf("LIMIT 1 issued %d GETs with %d still running, want at most 2", total, inflight)
+	}
+}
+
+func TestSharedReadAheadLimitHoldsAcrossConcurrentQueries(t *testing.T) {
+	limiter := newReadLimiter(1)
+	dec := newGateDecoder()
+	scans := map[string][]discovery.SegmentRef{"a": namedSegments("a", 20), "b": namedSegments("b", 20)}
+	gates := map[string][]chan struct{}{}
+	for name, segments := range scans {
+		for i, segment := range segments {
+			ch := dec.gate(segment.SegmentKey)
+			if i == 0 {
+				close(ch)
+			}
+			gates[name] = append(gates[name], ch)
+		}
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(scans))
+	for _, segments := range scans {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := scanSegments(context.Background(), dec, segments, 8, limiter, noopVisit)
+			errs <- err
+		}()
+	}
+	dec.waitStarted(t, 5)
+	if used := len(limiter.slots); used != 1 {
+		t.Fatalf("%d read-ahead slots in use, want exactly the 1 slot there is", used)
+	}
+	if _, active, _ := dec.counts(); active > 3 {
+		t.Fatalf("%d reads running, want 2 needed segments and 1 read-ahead", active)
+	}
+	for _, chans := range gates {
+		for i := 1; i < len(chans); i++ {
+			close(chans[i])
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, maxActive := dec.counts(); maxActive > 3 {
+		t.Fatalf("%d reads at once across both queries, want at most 3", maxActive)
+	}
+	if peak := limiter.peak.Load(); peak != 1 {
+		t.Fatalf("read-ahead slots peaked at %d, want 1", peak)
+	}
+	if used := len(limiter.slots); used != 0 {
+		t.Fatalf("%d read-ahead slots leaked", used)
+	}
+}
+
+func TestSharedReadAheadLimitHoldsForManyConcurrentQueries(t *testing.T) {
+	const limit, queries = 3, 6
+	limiter := newReadLimiter(limit)
+	dec := newGateDecoder()
+	var wg sync.WaitGroup
+	errs := make(chan error, queries)
+	for q := 0; q < queries; q++ {
+		segments := namedSegments(fmt.Sprintf("q%d", q), 80)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := scanSegments(context.Background(), dec, segments, 8, limiter, noopVisit)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if peak := limiter.peak.Load(); peak > limit {
+		t.Fatalf("read-ahead slots peaked at %d, limit %d", peak, limit)
+	}
+	if _, _, maxActive := dec.counts(); maxActive > limit+queries {
+		t.Fatalf("%d reads at once, want at most %d", maxActive, limit+queries)
+	}
+	if used := len(limiter.slots); used != 0 {
+		t.Fatalf("%d read-ahead slots leaked", used)
+	}
+}
+
+func TestQueryProgressesWhenEveryReadAheadSlotIsTaken(t *testing.T) {
+	limiter := newReadLimiter(3)
+	for i := 0; i < 3; i++ {
+		if !limiter.tryAcquire() {
+			t.Fatal("could not take a slot")
+		}
+	}
+	dec := newGateDecoder()
+	segments := namedSegments("seg", 25)
+	var order []int64
+	scanned, err := scanSegments(context.Background(), dec, segments, 8, limiter, func(segment discovery.SegmentRef, _ []decoder.Record) (bool, error) {
+		order = append(order, segment.BaseOffset)
+		return true, nil
+	})
+	if err != nil || scanned != 25 {
+		t.Fatalf("scanned %d segments: %v", scanned, err)
+	}
+	for i, offset := range order {
+		if offset != int64(i) {
+			t.Fatalf("segment %d visited at position %d", offset, i)
+		}
+	}
+	if _, _, maxActive := dec.counts(); maxActive != 1 {
+		t.Fatalf("%d reads at once without a free slot, want 1", maxActive)
+	}
+	if used := len(limiter.slots); used != 3 {
+		t.Fatalf("%d slots held after the scan, want the 3 taken before it", used)
+	}
+}
+
+func TestReadAheadSlotsAreReleasedWhenAScanStopsEarly(t *testing.T) {
+	limiter := newReadLimiter(8)
+	dec := newGateDecoder()
+	segments := namedSegments("seg", 30)
+	for _, segment := range segments[2:] {
+		dec.gate(segment.SegmentKey)
+	}
+	errCh := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		_, err := scanSegments(ctx, dec, segments, 8, limiter, noopVisit)
+		errCh <- err
+	}()
+	dec.waitStarted(t, 6)
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	if used := len(limiter.slots); used != 0 {
+		t.Fatalf("%d read-ahead slots still held after the scan stopped", used)
 	}
 }

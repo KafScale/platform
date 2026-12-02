@@ -18,12 +18,52 @@ package server
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/decoder"
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/discovery"
 )
 
-const defaultReadConcurrency = 16
+const (
+	defaultReadConcurrency  = 4
+	defaultMaxParallelReads = 32
+)
+
+type readLimiter struct {
+	slots chan struct{}
+	peak  atomic.Int64
+}
+
+func newReadLimiter(n int) *readLimiter {
+	if n <= 0 {
+		n = defaultMaxParallelReads
+	}
+	return &readLimiter{slots: make(chan struct{}, n)}
+}
+
+func (l *readLimiter) tryAcquire() bool {
+	if l == nil {
+		return true
+	}
+	select {
+	case l.slots <- struct{}{}:
+		used := int64(len(l.slots))
+		for {
+			seen := l.peak.Load()
+			if used <= seen || l.peak.CompareAndSwap(seen, used) {
+				return true
+			}
+		}
+	default:
+		return false
+	}
+}
+
+func (l *readLimiter) release() {
+	if l != nil {
+		<-l.slots
+	}
+}
 
 type segmentVisitor func(segment discovery.SegmentRef, records []decoder.Record) (bool, error)
 
@@ -55,21 +95,29 @@ func decodeSegmentRef(ctx context.Context, dec decoder.Decoder, segment discover
 	return dec.Decode(ctx, segment.SegmentKey, segment.IndexKey, segment.Topic, segment.Partition)
 }
 
-func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery.SegmentRef, concurrency int, visit segmentVisitor) (int, error) {
+func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery.SegmentRef, concurrency int, limiter *readLimiter, visit segmentVisitor) (int, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	results := make([]chan segmentResult, len(segments))
+	held := make([]bool, len(segments))
 	defer func() {
 		cancel()
 		wg.Wait()
+		for i, tokenHeld := range held {
+			if tokenHeld {
+				limiter.release()
+				held[i] = false
+			}
+		}
 	}()
 	launched := 0
-	start := func() {
+	start := func(token bool) {
 		ch := make(chan segmentResult, 1)
 		results[launched] = ch
+		held[launched] = token
 		segment := segments[launched]
 		launched++
 		wg.Add(1)
@@ -86,10 +134,13 @@ func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery
 			return scanned, err
 		}
 		if launched == i {
-			start()
+			start(false)
 		}
 		for launched < len(segments) && launched < i+window {
-			start()
+			if !limiter.tryAcquire() {
+				break
+			}
+			start(true)
 		}
 		var result segmentResult
 		select {
@@ -98,6 +149,10 @@ func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery
 			return scanned, ctx.Err()
 		}
 		results[i] = nil
+		if held[i] {
+			limiter.release()
+			held[i] = false
+		}
 		scanned++
 		if window < concurrency {
 			window = min(window*2, concurrency)
