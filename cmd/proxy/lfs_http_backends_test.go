@@ -210,7 +210,12 @@ func TestLFSHTTPProduceKeepsUploadWhenBackendDropsAfterWrite(t *testing.T) {
 	fs3 := m.s3Uploader.api.(*fakeS3)
 	rr := httptest.NewRecorder()
 	m.handleHTTPProduce(rr, lfsProduceHTTPRequest("orders"))
-	<-received
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		_ = listener.Close()
+		t.Fatal("timed out waiting for the backend to receive the produce request")
+	}
 	if rr.Code != http.StatusBadGateway || !strings.Contains(rr.Body.String(), "backend_error") {
 		t.Fatalf("got %d %s", rr.Code, rr.Body.String())
 	}
