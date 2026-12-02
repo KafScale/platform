@@ -75,6 +75,17 @@ start offset, and `-1` for a partition that returned an error. Segments that S3
 lifecycle rules expire after the broker loaded the partition still count until
 the partition is loaded again.
 
+When the Kubernetes proxy cannot get an answer from the broker for a Produce,
+it builds the error response itself, in the layout of the request version. A
+broker the proxy cannot reach, before anything was sent, gives
+`NOT_LEADER_OR_FOLLOWER` (6), so clients refresh metadata and retry. A broker
+that drops the connection after the request was sent gives `REQUEST_TIMED_OUT`
+(7), because the records may already be stored; clients retry, and idempotent
+producers have the retry deduplicated. Both carry base offset, log append time
+and log start offset `-1` and no leader hint. Fetch errors built by the proxy
+also carry `-1` offsets and no leader, diverging epoch, snapshot or preferred
+replica hint.
+
 ### Creating topics with the Apache Kafka CLI
 
 KafScale supports CreateTopics v0 through v7 on brokers and proxies. With v4+

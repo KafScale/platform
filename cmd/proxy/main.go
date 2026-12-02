@@ -1167,7 +1167,11 @@ func (p *proxy) forwardProduce(ctx context.Context, header *protocol.RequestHead
 		for _, r := range subResults {
 			if r.err != nil {
 				p.logger.Warn("produce forward failed", "target", r.target, "error", r.err)
-				addErrorForAllPartitions(merged, r.subReq, protocol.REQUEST_TIMED_OUT)
+				code := protocol.REQUEST_TIMED_OUT
+				if r.unsent {
+					code = protocol.NOT_LEADER_OR_FOLLOWER
+				}
+				addErrorForAllPartitions(merged, r.subReq, code)
 				continue
 			}
 			if r.conn != nil {
@@ -1215,11 +1219,7 @@ func (p *proxy) forwardProduce(ctx context.Context, header *protocol.RequestHead
 		tr := findOrAddTopicResponse(merged, topic.Topic)
 		for _, part := range topic.Partitions {
 			if failedParts[part.Partition] {
-				tr.Partitions = append(tr.Partitions, kmsg.ProduceResponseTopicPartition{
-					Partition:  part.Partition,
-					ErrorCode:  protocol.NOT_LEADER_OR_FOLLOWER,
-					BaseOffset: -1,
-				})
+				tr.Partitions = append(tr.Partitions, produceErrorPartition(part.Partition, protocol.NOT_LEADER_OR_FOLLOWER))
 			}
 		}
 	}
@@ -1232,6 +1232,7 @@ type fanOutResult struct {
 	conn    net.Conn // non-nil on success; caller must Return or Close
 	target  string
 	err     error
+	unsent  bool
 }
 
 // fanOutProduce borrows connections and forwards sub-requests concurrently.
@@ -1252,7 +1253,7 @@ func (p *proxy) fanOutProduce(ctx context.Context, header *protocol.RequestHeade
 	for addr, subReq := range groups {
 		conn, targetAddr, err := p.connectForAddr(ctx, addr, triedBackends, pool)
 		if err != nil {
-			connectErrors = append(connectErrors, fanOutResult{subReq: subReq, target: addr, err: err})
+			connectErrors = append(connectErrors, fanOutResult{subReq: subReq, target: addr, err: err, unsent: true})
 			continue
 		}
 
@@ -1331,13 +1332,25 @@ func addErrorForAllPartitions(resp *kmsg.ProduceResponse, req *kmsg.ProduceReque
 	for _, topic := range req.Topics {
 		topicResp := findOrAddTopicResponse(resp, topic.Topic)
 		for _, part := range topic.Partitions {
-			topicResp.Partitions = append(topicResp.Partitions, kmsg.ProduceResponseTopicPartition{
-				Partition:  part.Partition,
-				ErrorCode:  errorCode,
-				BaseOffset: -1,
-			})
+			topicResp.Partitions = append(topicResp.Partitions, produceErrorPartition(part.Partition, errorCode))
 		}
 	}
+}
+
+func produceErrorPartition(partition int32, errorCode int16) kmsg.ProduceResponseTopicPartition {
+	part := kmsg.NewProduceResponseTopicPartition()
+	part.Partition = partition
+	part.ErrorCode = errorCode
+	part.BaseOffset = -1
+	return part
+}
+
+func fetchErrorPartition(partition int32, errorCode int16) kmsg.FetchResponseTopicPartition {
+	part := kmsg.NewFetchResponseTopicPartition()
+	part.Partition = partition
+	part.ErrorCode = errorCode
+	part.HighWatermark = -1
+	return part
 }
 
 // brokerIDToAddr resolves broker ID to address. Triggers a metadata fetch on
@@ -2389,10 +2402,7 @@ func (p *proxy) forwardFetch(ctx context.Context, header *protocol.RequestHeader
 		tr := findOrAddFetchTopicResponse(merged, topic.Topic, topic.TopicID)
 		for _, part := range topic.Partitions {
 			if failedParts[part.Partition] {
-				tr.Partitions = append(tr.Partitions, kmsg.FetchResponseTopicPartition{
-					Partition: part.Partition,
-					ErrorCode: protocol.NOT_LEADER_OR_FOLLOWER,
-				})
+				tr.Partitions = append(tr.Partitions, fetchErrorPartition(part.Partition, protocol.NOT_LEADER_OR_FOLLOWER))
 			}
 		}
 	}
@@ -2513,10 +2523,7 @@ func addFetchErrorForAllPartitions(resp *kmsg.FetchResponse, req *kmsg.FetchRequ
 	for _, topic := range req.Topics {
 		tr := findOrAddFetchTopicResponse(resp, topic.Topic, topic.TopicID)
 		for _, part := range topic.Partitions {
-			tr.Partitions = append(tr.Partitions, kmsg.FetchResponseTopicPartition{
-				Partition: part.Partition,
-				ErrorCode: errorCode,
-			})
+			tr.Partitions = append(tr.Partitions, fetchErrorPartition(part.Partition, errorCode))
 		}
 	}
 }
