@@ -135,7 +135,7 @@ func TestDecodeSegmentReadsEveryCompressionCodec(t *testing.T) {
 				codecBatch(t, 102, tc.codec, tc.compress(t), compressed...),
 				codecBatch(t, 122, kgo.CodecNone, nil, codecRecord{key: "plain-2", value: "c"}),
 			)
-			records, err := decodeSegment(segment, "orders", 3)
+			records, err := decodeSegment(segment, "orders", 3, 0)
 			if err != nil {
 				t.Fatalf("decode: %v", err)
 			}
@@ -183,7 +183,7 @@ func TestDecodeSegmentReportsUndecodableBatches(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := decodeSegment(codecSegment(good, tc.batch), "orders", 0)
+			_, err := decodeSegment(codecSegment(good, tc.batch), "orders", 0, 0)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want an error containing %q", err, tc.want)
 			}

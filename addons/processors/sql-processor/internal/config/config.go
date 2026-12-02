@@ -101,16 +101,17 @@ type SnapshotConfig struct {
 }
 
 type QueryConfig struct {
-	DefaultLimit     int   `yaml:"default_limit"`
-	RequireTimeBound bool  `yaml:"require_time_bound"`
-	MaxUnbounded     int   `yaml:"max_unbounded_scan"`
-	MaxScanBytes     int64 `yaml:"max_scan_bytes"`
-	MaxScanSegments  int   `yaml:"max_scan_segments"`
-	MaxRows          int   `yaml:"max_rows"`
-	TimeoutSeconds   int   `yaml:"timeout_seconds"`
-	MaxConcurrent    int   `yaml:"max_concurrent"`
-	QueueSize        int   `yaml:"queue_size"`
-	QueueTimeoutSec  int   `yaml:"queue_timeout_seconds"`
+	DefaultLimit         int   `yaml:"default_limit"`
+	RequireTimeBound     bool  `yaml:"require_time_bound"`
+	MaxUnbounded         int   `yaml:"max_unbounded_scan"`
+	MaxScanBytes         int64 `yaml:"max_scan_bytes"`
+	MaxDecompressedBytes int64 `yaml:"max_decompressed_bytes"`
+	MaxScanSegments      int   `yaml:"max_scan_segments"`
+	MaxRows              int   `yaml:"max_rows"`
+	TimeoutSeconds       int   `yaml:"timeout_seconds"`
+	MaxConcurrent        int   `yaml:"max_concurrent"`
+	QueueSize            int   `yaml:"queue_size"`
+	QueueTimeoutSec      int   `yaml:"queue_timeout_seconds"`
 }
 
 type DiscoveryCacheConfig struct {
@@ -256,6 +257,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Query.MaxScanBytes == 0 {
 		cfg.Query.MaxScanBytes = 10 * 1024 * 1024 * 1024
 	}
+	if cfg.Query.MaxDecompressedBytes == 0 {
+		cfg.Query.MaxDecompressedBytes = 1 << 30
+	}
 	if cfg.Query.MaxScanSegments == 0 {
 		cfg.Query.MaxScanSegments = 10000
 	}
@@ -355,6 +359,7 @@ func applyEnvOverrides(cfg *Config) {
 	setBool(&cfg.Query.RequireTimeBound, "KAFSQL_QUERY_REQUIRE_TIME_BOUND")
 	setInt(&cfg.Query.MaxUnbounded, "KAFSQL_QUERY_MAX_UNBOUNDED")
 	setInt64(&cfg.Query.MaxScanBytes, "KAFSQL_QUERY_MAX_SCAN_BYTES")
+	setInt64(&cfg.Query.MaxDecompressedBytes, "KAFSQL_QUERY_MAX_DECOMPRESSED_BYTES")
 	setInt(&cfg.Query.MaxScanSegments, "KAFSQL_QUERY_MAX_SCAN_SEGMENTS")
 	setInt(&cfg.Query.MaxRows, "KAFSQL_QUERY_MAX_ROWS")
 	setInt(&cfg.Query.TimeoutSeconds, "KAFSQL_QUERY_TIMEOUT_SECONDS")

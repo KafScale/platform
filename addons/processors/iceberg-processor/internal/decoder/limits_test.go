@@ -88,7 +88,7 @@ func TestDecompressedSizeLimitAppliesToEveryCodec(t *testing.T) {
 			}
 			var err error
 			allocated := allocatedDuring(func() {
-				_, err = decodeSegment(codecSegment(bombBatch), "orders", 0)
+				_, err = decodeSegment(codecSegment(bombBatch), "orders", 0, 0)
 			})
 			want := "decompress " + tc.label + " batch at offset 7"
 			if err == nil || !strings.Contains(err.Error(), want) || !errors.Is(err, errDecompressedTooLarge) {
@@ -97,7 +97,7 @@ func TestDecompressedSizeLimitAppliesToEveryCodec(t *testing.T) {
 			if allocated > bombSize/3 {
 				t.Fatalf("decoding the bomb of %d bytes allocated %d bytes", bombSize, allocated)
 			}
-			records, err := decodeSegment(codecSegment(codecBatch(t, 7, tc.codec, compress, small)), "orders", 0)
+			records, err := decodeSegment(codecSegment(codecBatch(t, 7, tc.codec, compress, small)), "orders", 0, 0)
 			if err != nil || len(records) != 1 || len(records[0].Value) != 4096 {
 				t.Fatalf("batch under the limit: %v %v", records, err)
 			}
@@ -120,7 +120,7 @@ func TestSnappyLengthHeaderIsCheckedBeforeDecoding(t *testing.T) {
 	for name, data := range map[string][]byte{"raw header": huge, "xerial chunks add up": xerial} {
 		t.Run(name, func(t *testing.T) {
 			var err error
-			allocated := allocatedDuring(func() { _, err = d.decompress(data, 2) })
+			allocated := allocatedDuring(func() { _, err = d.decompress(data, 2, d.limit) })
 			if !errors.Is(err, errDecompressedTooLarge) {
 				t.Fatalf("got %v, want the size limit error", err)
 			}
@@ -140,7 +140,7 @@ func TestHugeRecordCountInTheHeaderDoesNotAllocate(t *testing.T) {
 	for name, batch := range cases {
 		t.Run(name, func(t *testing.T) {
 			var err error
-			allocated := allocatedDuring(func() { _, err = decodeSegment(codecSegment(batch), "orders", 0) })
+			allocated := allocatedDuring(func() { _, err = decodeSegment(codecSegment(batch), "orders", 0, 0) })
 			if err == nil || !strings.Contains(err.Error(), "decode record 1 of the batch at offset 7") {
 				t.Fatalf("got %v", err)
 			}
@@ -179,7 +179,7 @@ func TestHostileLengthsInsideARecordAreRejected(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error
 			allocated := allocatedDuring(func() {
-				_, err = decodeSegment(codecSegment(rawBatch(tc.raw, 1, kgo.CodecNone)), "orders", 0)
+				_, err = decodeSegment(codecSegment(rawBatch(tc.raw, 1, kgo.CodecNone)), "orders", 0, 0)
 			})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want an error containing %q", err, tc.want)
@@ -195,9 +195,40 @@ func TestSnappyAndXerialStillDecodeUnderTheLimit(t *testing.T) {
 	d := newDecompressor(1 << 20)
 	raw := bytes.Repeat([]byte("kafscale "), 1000)
 	for name, data := range map[string][]byte{"raw": s2.EncodeSnappy(nil, raw), "xerial": xerialSnappy(raw)} {
-		out, err := d.decompress(data, 2)
+		out, err := d.decompress(data, 2, d.limit)
 		if err != nil || !bytes.Equal(out, raw) {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestSegmentDecompressedBudgetCountsEveryBatch(t *testing.T) {
+	const budget = 1 << 20
+	const perBatch = 300 << 10
+	record := codecRecord{key: "k", value: strings.Repeat("\x00", perBatch)}
+	compress := kgoCompress(t, kgo.GzipCompression())
+	var compressed [][]byte
+	var plain [][]byte
+	for i := 0; i < 5; i++ {
+		compressed = append(compressed, codecBatch(t, int64(i*10), kgo.CodecGzip, compress, record))
+		plain = append(plain, codecBatch(t, int64(i*10), kgo.CodecNone, nil, record))
+	}
+	if len(compressed[0]) > maxDecompressedBatchBytes/8 {
+		t.Fatalf("a test batch is %d bytes, not under the batch limit", len(compressed[0]))
+	}
+	for name, batches := range map[string][][]byte{"gzip": compressed, "uncompressed": plain} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decodeSegment(codecSegment(batches...), "orders", 0, budget)
+			if err == nil || !errors.Is(err, errSegmentDecompressedTooLarge) {
+				t.Fatalf("got %v, want the segment budget error", err)
+			}
+			if !strings.Contains(err.Error(), "offset 30") && !strings.Contains(err.Error(), "offset 40") {
+				t.Fatalf("error does not name the batch that crossed the budget: %v", err)
+			}
+			under, err := decodeSegment(codecSegment(batches[:2]...), "orders", 0, budget)
+			if err != nil || len(under) != 2 {
+				t.Fatalf("two batches under the budget: %d records, %v", len(under), err)
+			}
+		})
 	}
 }

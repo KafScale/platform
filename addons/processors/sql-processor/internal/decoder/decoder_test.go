@@ -60,7 +60,7 @@ func TestParseIndexInvalid(t *testing.T) {
 }
 
 func TestDecodeSegmentInvalidMagic(t *testing.T) {
-	_, err := decodeSegment([]byte("bad"), "orders", 0)
+	_, err := decodeSegment([]byte("bad"), "orders", 0, 0)
 	if err == nil {
 		t.Fatalf("expected error for invalid magic")
 	}
@@ -71,7 +71,7 @@ func TestDecodeRecordBatch(t *testing.T) {
 	batch := buildBatch(5, 1000, record)
 	segment := buildSegment(batch)
 
-	records, err := decodeSegment(segment, "orders", 0)
+	records, err := decodeSegment(segment, "orders", 0, 0)
 	if err != nil {
 		t.Fatalf("decode segment: %v", err)
 	}

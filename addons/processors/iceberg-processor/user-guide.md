@@ -29,7 +29,10 @@ For implementation details and code changes, see `developer.md`.
 - Decodes records and writes them to Iceberg tables (append-only). Batches
   compressed with gzip, snappy (including the xerial framing of the Java
   client), lz4 or zstd decode like uncompressed ones. A batch may not inflate to
-  more than 256 MiB; a larger batch counts as undecodable.
+  more than 256 MiB, and all batches of one segment together may not inflate to
+  more than `processor.max_decompressed_bytes` (default 1 GiB,
+  `KAFSCALE_ICEBERG_PROCESSOR_MAX_DECOMPRESSED_BYTES`). A larger batch or
+  segment counts as undecodable.
 - Tracks offsets with a lease-per-partition model (at-least-once).
 - Optional JSON schema validation and schema-driven columns.
 
@@ -82,6 +85,10 @@ offsets:
   backend: etcd
   lease_ttl_seconds: 30
   key_prefix: processors
+
+processor:
+  poll_interval_seconds: 5
+  max_decompressed_bytes: 1073741824
 
 discovery:
   mode: auto

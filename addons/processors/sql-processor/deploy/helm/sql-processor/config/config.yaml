@@ -76,6 +76,7 @@ query:
   require_time_bound: true
   max_unbounded_scan: 1000
   max_scan_bytes: 10737418240
+  max_decompressed_bytes: 1073741824
   max_scan_segments: 10000
   max_rows: 100000
   timeout_seconds: 30

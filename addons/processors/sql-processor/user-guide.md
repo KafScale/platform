@@ -62,8 +62,10 @@ KFS segment formats are defined in `kafscale-spec.md`.
 Record batches are read the way a Kafka consumer reads them: uncompressed,
 gzip, snappy (including the xerial framing of the Java client), lz4 and zstd
 batches all decode, so producers can use any `compression.type`. A batch may
-not inflate to more than 256 MiB; a batch that does is treated as undecodable,
-so a small hostile batch cannot exhaust memory. A batch that cannot be decoded
+not inflate to more than 256 MiB, and all batches of one segment together may
+not inflate to more than `query.max_decompressed_bytes` (default 1 GiB,
+`KAFSQL_QUERY_MAX_DECOMPRESSED_BYTES`). A batch or segment that goes over is
+treated as undecodable, so a small hostile segment cannot exhaust memory. A batch that cannot be decoded
 (corrupt data, an unknown codec or a batch over the size limit) fails the query
 with the segment key and batch offset in the error, adds one to
 `kafsql_decode_errors_total`, and logs the topic, partition, segment and reason
@@ -124,6 +126,7 @@ query:
   require_time_bound: true
   max_unbounded_scan: 1000
   max_scan_bytes: 10737418240
+  max_decompressed_bytes: 1073741824
   max_scan_segments: 10000
   max_rows: 100000
   timeout_seconds: 30
@@ -216,6 +219,8 @@ Queries without time bounds are rejected by default. Use:
 
 Guardrails:
 - `query.max_scan_bytes` and `query.max_scan_segments` cap scan size.
+- `query.max_decompressed_bytes` caps the decompressed size of one segment
+  (default 1 GiB). Each batch is also capped at 256 MiB.
 - `query.max_rows` caps returned rows.
 - `query.timeout_seconds` cancels slow queries.
 - `query.max_concurrent` + queue settings cap concurrent work.

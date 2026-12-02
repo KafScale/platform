@@ -29,14 +29,16 @@ import (
 )
 
 const (
-	maxDecompressedBatchBytes = 256 << 20
-	minRecordBytes            = 7
+	maxDecompressedBatchBytes          = 256 << 20
+	defaultMaxDecompressedSegmentBytes = 1 << 30
+	minRecordBytes                     = 7
 )
 
 var (
-	errDecompressedTooLarge = errors.New("decompressed size exceeds the limit")
-	errMalformedXerial      = errors.New("malformed xerial framing")
-	xerialPrefix            = []byte{130, 83, 78, 65, 80, 80, 89, 0}
+	errDecompressedTooLarge        = errors.New("decompressed size exceeds the limit")
+	errSegmentDecompressedTooLarge = errors.New("decompressed size exceeds the segment budget")
+	errMalformedXerial             = errors.New("malformed xerial framing")
+	xerialPrefix                   = []byte{130, 83, 78, 65, 80, 80, 89, 0}
 )
 
 type decompressor struct {
@@ -52,7 +54,28 @@ func newDecompressor(limit int64) *decompressor {
 	return &decompressor{limit: limit, zstd: dec}
 }
 
-func (d *decompressor) decompress(data []byte, codec int16) ([]byte, error) {
+func segmentBudgetOrDefault(n int64) int64 {
+	if n <= 0 {
+		return defaultMaxDecompressedSegmentBytes
+	}
+	return n
+}
+
+func sizeLimitError(limit, batchLimit int64) error {
+	if limit < batchLimit {
+		return fmt.Errorf("%w of %d bytes", errSegmentDecompressedTooLarge, limit)
+	}
+	return fmt.Errorf("%w of %d bytes", errDecompressedTooLarge, limit)
+}
+
+func (d *decompressor) decompress(data []byte, codec int16, remaining int64) ([]byte, error) {
+	limit := d.limit
+	if remaining < limit {
+		limit = remaining
+	}
+	if limit < 0 {
+		limit = 0
+	}
 	switch codec {
 	case 1:
 		reader, err := gzip.NewReader(bytes.NewReader(data))
@@ -60,16 +83,16 @@ func (d *decompressor) decompress(data []byte, codec int16) ([]byte, error) {
 			return nil, err
 		}
 		defer reader.Close()
-		return d.readAll(reader)
+		return d.readAll(reader, limit)
 	case 2:
-		return d.snappy(data)
+		return d.snappy(data, limit)
 	case 3:
-		return d.readAll(lz4.NewReader(bytes.NewReader(data)))
+		return d.readAll(lz4.NewReader(bytes.NewReader(data)), limit)
 	case 4:
-		out, err := d.zstd.DecodeAll(data, nil)
+		out, err := d.decodeZstd(data, limit)
 		if err != nil {
 			if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
-				return nil, fmt.Errorf("%w of %d bytes", errDecompressedTooLarge, d.limit)
+				return nil, sizeLimitError(limit, d.limit)
 			}
 			return nil, err
 		}
@@ -79,32 +102,67 @@ func (d *decompressor) decompress(data []byte, codec int16) ([]byte, error) {
 	}
 }
 
-func (d *decompressor) readAll(reader io.Reader) ([]byte, error) {
-	var out bytes.Buffer
-	if _, err := io.Copy(&out, io.LimitReader(reader, d.limit+1)); err != nil {
-		return nil, err
+func (d *decompressor) decodeZstd(data []byte, limit int64) ([]byte, error) {
+	dec := d.zstd
+	if limit < d.limit {
+		tmp, err := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(uint64(limit)), zstd.WithDecoderLowmem(true))
+		if err != nil {
+			return nil, err
+		}
+		defer tmp.Close()
+		dec = tmp
 	}
-	if int64(out.Len()) > d.limit {
-		return nil, fmt.Errorf("%w of %d bytes", errDecompressedTooLarge, d.limit)
-	}
-	return out.Bytes(), nil
+	return dec.DecodeAll(data, nil)
 }
 
-func (d *decompressor) snappy(data []byte) ([]byte, error) {
+func (d *decompressor) readAll(reader io.Reader, limit int64) ([]byte, error) {
+	out := make([]byte, 0, 64*1024)
+	buf := make([]byte, 32*1024)
+	r := io.LimitReader(reader, limit+1)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			if int64(len(out)+n) > limit {
+				return nil, sizeLimitError(limit, d.limit)
+			}
+			if cap(out) < len(out)+n {
+				next := len(out) + n
+				if grown := cap(out) * 2; grown > next {
+					next = grown
+				}
+				if int64(next) > limit+1 {
+					next = int(limit) + 1
+				}
+				grew := make([]byte, len(out), next)
+				copy(grew, out)
+				out = grew
+			}
+			out = append(out, buf[:n]...)
+		}
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (d *decompressor) snappy(data []byte, limit int64) ([]byte, error) {
 	if len(data) > 16 && bytes.HasPrefix(data, xerialPrefix) {
-		return d.xerial(data[16:])
+		return d.xerial(data[16:], limit)
 	}
 	size, err := s2.DecodedLen(data)
 	if err != nil {
 		return nil, err
 	}
-	if int64(size) > d.limit {
-		return nil, fmt.Errorf("%w of %d bytes", errDecompressedTooLarge, d.limit)
+	if int64(size) > limit {
+		return nil, sizeLimitError(limit, d.limit)
 	}
-	return s2.Decode(nil, data)
+	return s2.Decode(make([]byte, 0, size), data)
 }
 
-func (d *decompressor) xerial(data []byte) ([]byte, error) {
+func (d *decompressor) xerial(data []byte, limit int64) ([]byte, error) {
 	var chunks [][]byte
 	var total int64
 	for len(data) > 0 {
@@ -123,8 +181,8 @@ func (d *decompressor) xerial(data []byte) ([]byte, error) {
 			return nil, err
 		}
 		total += int64(decoded)
-		if total > d.limit {
-			return nil, fmt.Errorf("%w of %d bytes", errDecompressedTooLarge, d.limit)
+		if total > limit {
+			return nil, sizeLimitError(limit, d.limit)
 		}
 		chunks = append(chunks, chunk)
 	}
