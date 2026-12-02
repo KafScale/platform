@@ -696,11 +696,6 @@ func downConvertStorageError(code int16) int16 {
 	return code
 }
 
-func (h *handler) backpressureErrorCode() int16 {
-	code, _ := h.backpressureError()
-	return code
-}
-
 func (h *handler) fetchBackpressureErrorCode() int16 {
 	if h.s3Health.State() == broker.S3StateDegraded {
 		return protocol.NOT_LEADER_OR_FOLLOWER
