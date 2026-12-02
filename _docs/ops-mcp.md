@@ -45,8 +45,8 @@ for ops workflows such as:
   workflows.
 
 The MCP service is **not** embedded in the broker and does **not** expose any
-mutation tools in v1. For security posture and roadmap, see [`docs/security.md`](/security/)
-and [`docs/mcp.md`](/ops-mcp/).
+mutation tools. For design limits and the current security posture, see
+[Design and limits](#design-and-limits) and [`docs/security.md`](/security/).
 
 ## What It Exposes (v1)
 
@@ -76,6 +76,21 @@ Field notes:
 
 - `cluster_status` includes `cluster_name` when available; clients can use it as the primary label and fall back to `cluster_id`.
 - `describe_group` includes an `offsets` array sorted by topic and partition, with `topic`, `partition`, `offset` and `metadata` for each committed offset. A group with commits but no group metadata is returned with state `empty`, protocol type `consumer` and no members, matching `list_groups`. A group with neither metadata nor offsets is reported as not found.
+
+## Design and limits
+
+The MCP service is a standalone process (`kafscale-mcp`). It is not embedded in the broker. It reads cluster metadata from etcd and scrapes Prometheus metrics from brokers. It is not a replacement for the Kafka protocol or the ops admin APIs.
+
+The Helm chart deploys it only when `mcp.enabled` is true (disabled by default) and defaults to the dedicated namespace `kafscale-mcp`.
+
+The HTTP API is:
+
+- `/mcp`: MCP streamable HTTP transport (SSE).
+- `/healthz` and `/readyz`: unauthenticated probes, described under [Security Notes](#security-notes).
+
+Only the read-only tools listed above are registered. Mutation tools such as `create_topic`, `delete_topic`, `create_partitions`, `update_topic_config`, `delete_group`, and broker drain or flush actions are not implemented.
+
+Auth is an optional static bearer token, `KAFSCALE_MCP_AUTH_TOKEN`. If it is unset, the server is unauthenticated and logs a warning. OIDC, short-lived tokens, RBAC tool allowlists, and audit logging are not implemented.
 
 ## Deployment and Configuration
 
@@ -161,11 +176,35 @@ exist in `mcp.namespace.name` (default `kafscale-mcp`) before install or upgrade
 pod gets `CreateContainerConfigError`. Setting `existingSecretKey` without
 `existingSecret` fails the render.
 
+For a first install into a namespace you created, set `mcp.namespace.create: false`
+as shown below. This overrides `create: true` in the earlier example, so Helm
+does not try to adopt the pre-existing Namespace. For upgrades, retain the release's
+namespace ownership setting: a Namespace already managed by that Helm release
+should keep `create: true`.
+
 ```yaml
 mcp:
+  namespace:
+    name: kafscale-mcp
+    create: false
   auth:
     existingSecret: my-mcp-token
     existingSecretKey: mcp-token
+```
+
+For a new install, create `kafscale-mcp` first with `kubectl create namespace kafscale-mcp` if it does not already exist. Create the Secret referenced above without putting the token in argv:
+
+```bash
+(
+  set -euo pipefail
+  printf 'MCP bearer token: '
+  IFS= read -rs KAFSCALE_MCP_AUTH_TOKEN
+  printf '\n'
+  : "${KAFSCALE_MCP_AUTH_TOKEN:?Token must not be empty}"
+  printf '%s' "$KAFSCALE_MCP_AUTH_TOKEN" | kubectl -n kafscale-mcp create secret generic my-mcp-token \
+    --from-file=mcp-token=/dev/stdin
+  unset KAFSCALE_MCP_AUTH_TOKEN
+)
 ```
 
 Changing the token inside an existing Secret does not restart MCP. After you
@@ -193,7 +232,11 @@ read -rs KAFSCALE_MCP_AUTH_TOKEN
 export KAFSCALE_MCP_AUTH_TOKEN
 ```
 
+`cluster_metrics` rounds floating-point aggregates to six decimal places, matching broker Prometheus sample precision. Integer metrics and the shared metrics snapshot are unchanged.
+
 ### Quick Test (port-forward)
+
+Run the port-forward in a second terminal and leave it running. Inspector opens and closes connections during requests, so kubectl can print `connection reset by peer` when a client closes its forwarded connection. If the Inspector call succeeded, that close message alone is harmless; failed calls or a port-forward that exits still need investigation.
 
 ```bash
 kubectl -n kafscale-mcp get svc

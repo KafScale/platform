@@ -264,7 +264,7 @@ Release date: 2026-11-20
   - The broker StatefulSet and the LFS proxy Deployment pod templates now carry a `kafscale.io/s3-credentials-checksum` annotation computed over the credential keys present in the secret (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `KAFSCALE_S3_ACCESS_KEY`, `KAFSCALE_S3_SECRET_KEY`, `KAFSCALE_S3_SESSION_TOKEN`).
   - When `spec.s3.credentialsSecretRef` is set, brokers and the LFS proxy roll once after the upgrade and roll again whenever those keys change, so running pods pick up rotated or fixed keys.
   - Other keys in the secret do not roll them, and clusters without a `credentialsSecretRef` see no template change.
-  - The schema registry from the Helm chart does not roll when the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys in the Secret named by `schemaRegistry.s3.credentialsSecret` change, and it keeps using the old keys until it restarts. Once the old keys are revoked or expire, every request that has to read or write S3 fails with HTTP 500 and error code 50001. Update the Secret, restart the registry, check the rollout, and only then revoke the old keys. The chart passes no session token to the registry, so temporary credentials from that Secret are not supported. Pointing `schemaRegistry.s3.credentialsSecret` at a different Secret changes the pod template and rolls it. [`docs/operations.md`](/operations/) and [`docs/schema-registry.md`](/schema-registry/) show how to find the Deployment by its labels and restart it (#361).
+  - The schema registry from the Helm chart does not roll when the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys in the Secret named by `schemaRegistry.s3.credentialsSecret` change, and it keeps using the old keys until it restarts. Once the old keys are revoked or expire, every request that has to read or write S3 fails with HTTP 500 and error code 50001. Update the Secret, restart the registry, check the rollout, and only then revoke the old keys. The chart passes no session token to the registry, so temporary credentials from that Secret are not supported. Pointing `schemaRegistry.s3.credentialsSecret` at a different Secret changes the pod template and rolls it. docs/operations.md and docs/schema-registry.md show how to find the Deployment by its labels and restart it (#361).
   - This rollout also runs when the managed etcd snapshot check fails: once the broker StatefulSet exists, the operator still applies the broker and LFS proxy workloads, with every broker and LFS proxy spec change (for example image, replicas and resources), not only credential changes, and publishes the matching cluster metadata to etcd, so a scale-down does not leave removed brokers as partition leaders.
   - It then sets `Ready` to `False` with `SnapshotAccessFailed` and retries.
   - This is a behavior change: in earlier releases a failed snapshot check held back all broker and LFS proxy workload updates, so pods also kept old, possibly revoked keys.
@@ -444,7 +444,7 @@ The main Helm chart is version `2.0.0`; processor charts are version `0.2.0`. Al
   CRDs with `kubectl apply` before upgrading the chart, because Helm does not
   upgrade `crds/`. Go code should import `api/v1`; `api/v1alpha1` still compiles
   and is deprecated. See
-  [CRD API version v1](https://github.com/KafScale/platform/blob/v2.0.0/docs/upgrade-compatibility.md#crd-api-version-v1).
+  [CRD API version v1](/upgrade-compatibility/#crd-api-version-v1).
 - `broker.CoordinatorConfig` and `broker.NewGroupCoordinator` are deprecated.
   Use `CoordinatorOptions` with `NewGroupCoordinatorWithOptions`. Both old APIs
   still work in this release and no removal version is set. See
@@ -456,15 +456,5 @@ The main Helm chart is version `2.0.0`; processor charts are version `0.2.0`. Al
   release.
 
 No exported Go API was removed or changed incompatibly since v1.6.3.
-
-
-## Known issues and warnings
-
-- **One S3 object per produce request.** With sync flush, every produce request writes its own segment, so small batches create many objects: one test topic held 171,936 objects for 300,001 records. On self-hosted S3 such as MinIO this also uses many inodes. In the QA soak the box ran out of inodes, and brokers stopped accepting writes until space was freed. Batch on the client and watch object and inode counts.
-- **Recovery after a full etcd session loss replays from S3.** When every broker loses its etcd session, the brokers that take over partitions restore them from S3 before they serve reads. With the 2.0 fix this took 83 to 85 seconds for 171,936 segments on kind, and it grows with the segment count.
-- **[`docs/supported.md`](/supported/) puts S3 secrets on the command line.** Its credential examples for AWS S3, DigitalOcean Spaces, Cloudflare R2, Backblaze B2, Wasabi and Google Cloud Storage use `--from-literal=AWS_SECRET_ACCESS_KEY=...`. Use the quickstart pattern instead, which reads the key with `read -rs` and passes it with `--from-file`. This is unchanged from 1.6.3.
-- **Avro decoder advisories.** `hamba/avro` is archived and has no fix for GO-2026-5046, GO-2026-5047 and GO-2026-5048. The registry does not decode Avro record payloads. See [docs/security-dependencies.md](https://github.com/KafScale/platform/blob/v2.0.0/docs/security-dependencies.md).
-- **Go module version.** Fixed in [v2.0.1](/releases/v2.0.1/). In v2.0.0 the Go module path is `github.com/KafScale/platform` without `/v2`, so `go get github.com/KafScale/platform@v2.0.0` is refused (the module path must match the major version). From v2.0.1 the path is `github.com/KafScale/platform/v2`. Use `go get github.com/KafScale/platform/v2@v2.0.1` and change imports to `github.com/KafScale/platform/v2/...`. Images, the Helm chart and the CLI were not affected. No exported Go API was removed or changed incompatibly since v1.6.3.
-- **Compose demo image.** Fixed in [v2.0.1](/releases/v2.0.1/). In v2.0.0 the compose `demo` profile uses `ghcr.io/kafscale/kafscale-e72-browser-demo` (default tag `v2.0.0`), but that image was not published and the repo had no Dockerfile or demo app source for it (only the browser SDK in `lfs-client-sdk/js-browser`). 1.6.3 pulled it from a private registry (`192.168.0.131:5100`, tag `dev`). The default compose stack does not need it. v2.0.1 publishes the image and adds the demo source.
 
 [Full changelog](https://github.com/KafScale/platform/compare/v1.6.3...v2.0.0)

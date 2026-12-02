@@ -19,24 +19,21 @@ Kafka-compatible streaming platform. Scale streaming and analytics cloud-native 
 - [View on GitHub](https://github.com/KafScale/platform)
 - [Demos](https://kafscale.io/demos/) for the CLI, schema registry, MCP, ops and processor walkthroughs
 
-The current release is v2.1.0.
+The current release is [v2.2.0](https://kafscale.io/releases/v2.2.0/).
 
-## What's new in v2.1.0
+## What's new in v2.2.0
 
-### Idempotent producers
+### Kafka tools work as usual
 
-Default Java and Kafka clients can produce without turning off idempotence. Leave transactional.id unset and use acks=all. Transactions are still unsupported. Upgrade every broker and proxy before you enable this on an existing cluster. See [protocol details](https://kafscale.io/protocol/) and [upgrade notes](https://kafscale.io/upgrade-compatibility/).
+Create topics without counts, change topic configs with kafka-configs.sh --alter, look up offsets by time, and reset groups with --to-datetime. The Kafka CLI, kcat and Kpow were checked against v2.2.0. See [Kafka tools](https://kafscale.io/kafka-tools/).
 
-### New topic IDs on recreate
+### Faster SQL scans
 
-Deleting a topic and creating one with the same name now assigns a new topic ID. Clients that still have the old ID get UNKNOWN_TOPIC_ID and should refresh metadata. Existing topics keep their IDs across the upgrade.
+A cold query now reads each segment once. Parallel reads, a segment cache and a decompression limit are configurable. Gzip, snappy, lz4 and zstd batches decode in both the SQL and Iceberg processors. See the [SQL processor](https://kafscale.io/processors/sql/).
 
-### Local quick start and native CLI
+### Iceberg tables on Cloudflare R2
 
-Start a development stack with Docker Compose and a native kcat client, with no Go toolchain or Kubernetes cluster. Install kafscale-cli with Homebrew, or download a Linux or macOS archive.
-
-- [Local quick start](https://kafscale.io/local-quickstart/)
-- [Install the CLI](https://kafscale.io/cli-install/)
+The Iceberg processor writes topics into R2 Data Catalog. A how-to covers the bucket, Helm values, etcd snapshots and a DuckDB query. See the [R2 how-to](https://kafscale.io/howto/cloudflare-r2/) and the [release notes](https://kafscale.io/releases/v2.2.0/).
 
 ## Why teams adopt KafScale
 
@@ -124,7 +121,7 @@ The .kfs segment format is documented. Build processors for your use case withou
 - [Storage format](https://kafscale.io/storage-format/): Segment layout, index structure, S3 key paths, and cache architecture
 - [Operations](https://kafscale.io/operations/): Deployment, scaling, backups, monitoring, and production hardening
 - [Docs home](https://kafscale.io/docs/)
-- [Release notes](https://kafscale.io/releases/), latest: [v2.1.0](https://kafscale.io/releases/v2.1.0/)
+- [Release notes](https://kafscale.io/releases/), latest: [v2.2.0](https://kafscale.io/releases/v2.2.0/)
 
 ## Get started
 

@@ -10,6 +10,8 @@
   url: /demos/
 - title: Docs
   url: /docs/
+- title: Kafka tools
+  url: /kafka-tools/
 - title: Comparison
   url: /comparison/
 - title: From WarpStream

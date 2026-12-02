@@ -9,6 +9,46 @@
     {% endfor %}
 
 
+    {% assign howtos = items | where: "nav_group", "How-to" %}
+    {% if howtos.size > 0 %}
+      {% assign howtos_current = false %}
+      {% for item in howtos %}
+        {% if page.url == item.url %}
+          {% assign howtos_current = true %}
+        {% endif %}
+      {% endfor %}
+      <details class="doc-sidebar-group" {% if howtos_current %}open{% endif %}>
+        <summary class="doc-sidebar-group-title">How-to</summary>
+        <div class="doc-sidebar-group-links">
+          {% for item in howtos %}
+            {% if item.nav_title %}
+            <a href="{{ item.url }}" {% if page.url == item.url %}aria-current="page"{% endif %}>{{ item.nav_title }}</a>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </details>
+    {% endif %}
+
+    {% assign tools = items | where: "nav_group", "Kafka tools" %}
+    {% if tools.size > 0 %}
+      {% assign tools_current = false %}
+      {% for item in tools %}
+        {% if page.url == item.url %}
+          {% assign tools_current = true %}
+        {% endif %}
+      {% endfor %}
+      <details class="doc-sidebar-group" {% if tools_current %}open{% endif %}>
+        <summary class="doc-sidebar-group-title">Kafka tools</summary>
+        <div class="doc-sidebar-group-links">
+          {% for item in tools %}
+            {% if item.nav_title %}
+            <a href="{{ item.url }}" {% if page.url == item.url %}aria-current="page"{% endif %}>{{ item.nav_title }}</a>
+            {% endif %}
+          {% endfor %}
+        </div>
+      </details>
+    {% endif %}
+
     {% assign lfs = items | where: "nav_group", "LFS" %}
     {% if lfs.size > 0 %}
       {% assign lfs_current = false %}

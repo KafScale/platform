@@ -81,9 +81,9 @@ Helm does not upgrade schemas stored under the chart's `crds/` directory.
 Apply the CRDs before you install the new operator or add `spec.security`:
 
 ```sh
-kubectl apply --server-side --field-manager=kafscale-crd-upgrade -f deploy/helm/kafscale/crds/
+kubectl apply --server-side --force-conflicts --field-manager=kafscale-crd-upgrade -f deploy/helm/kafscale/crds/
 kubectl wait --for=condition=Established crd/kafscaleclusters.kafscale.io
-kubectl explain kafscalecluster.spec.security --api-version=kafscale.io/v1alpha1
+kubectl explain kafscalecluster.spec.security --api-version=kafscale.io/v1
 ```
 
 Then:
@@ -288,7 +288,7 @@ Properties:
 - Unauthorized ID lookups return the same unknown-ID response as absent IDs, without revealing the name.
 - Listing metadata omits unauthorized topics. Explicit requests return an authorization error.
 - Unauthorized metadata requests cannot auto-create topics.
-- Broker auto-create keeps its existing behavior for older clients and for clients that omit the AllowAutoTopicCreation flag. The produce ACL is checked before creation.
+- Metadata v4 and later auto-create topics only when both the broker setting and the client's `AllowAutoTopicCreation` flag allow it. Earlier versions have no client flag and use the broker setting. The produce ACL is checked before creation.
 
 ## Trust boundary and what is not covered
 
