@@ -701,6 +701,13 @@ func (h *handler) backpressureErrorCode() int16 {
 	return code
 }
 
+func (h *handler) fetchBackpressureErrorCode() int16 {
+	if h.s3Health.State() == broker.S3StateDegraded {
+		return protocol.NOT_LEADER_OR_FOLLOWER
+	}
+	return protocol.KAFKA_STORAGE_ERROR
+}
+
 func (h *handler) backpressureError() (int16, string) {
 	switch h.s3Health.State() {
 	case broker.S3StateDegraded:
@@ -2116,7 +2123,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			case broker.S3StateDegraded, broker.S3StateUnavailable:
 				p := kmsg.NewFetchResponseTopicPartition()
 				p.Partition = part.Partition
-				p.ErrorCode = h.backpressureErrorCode()
+				p.ErrorCode = h.fetchBackpressureErrorCode()
 				partitionResponses = append(partitionResponses, p)
 				continue
 			}
@@ -2131,7 +2138,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 				} else if errors.Is(err, metadata.ErrInvalidTopic) {
 					errorCode = protocol.INVALID_TOPIC_EXCEPTION
 				} else if errors.Is(err, storage.ErrObjectStorage) {
-					errorCode = h.backpressureErrorCode()
+					errorCode = h.fetchBackpressureErrorCode()
 				}
 				p := kmsg.NewFetchResponseTopicPartition()
 				p.Partition = part.Partition
@@ -2187,7 +2194,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 						} else if errors.Is(err, storage.ErrOffsetOutOfRange) {
 							errorCode = protocol.OFFSET_OUT_OF_RANGE
 						} else {
-							errorCode = h.backpressureErrorCode()
+							errorCode = h.fetchBackpressureErrorCode()
 							if h.traceKafka {
 								h.logger.Debug("fetch read error", "topic", topicName, "partition", part.Partition, "error", err)
 							}

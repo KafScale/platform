@@ -92,7 +92,9 @@ a broker, always use `NOT_LEADER_OR_FOLLOWER` and never `REQUEST_TIMED_OUT`: the
 Java consumer throws an `IllegalStateException` from `poll()` when a fetch
 partition carries code 7, while it, librdkafka and franz-go all refresh metadata
 and retry on code 6. The same holds for the broker when its metadata store is
-unavailable or the wait for new offsets is cancelled. These partitions carry
+unavailable, the wait for new offsets is cancelled, or S3 is degraded. While
+S3 is unavailable the broker still uses `KAFKA_STORAGE_ERROR` (56) on Fetch,
+which those clients also retry. These partitions carry
 high watermark and offsets `-1` and no leader, diverging epoch, snapshot or
 preferred replica hint.
 
