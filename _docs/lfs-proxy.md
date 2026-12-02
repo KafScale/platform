@@ -3,9 +3,9 @@ layout: doc
 title: "KafScale LFS Proxy: Large File Support"
 description: Large File Support proxy for streaming binary payloads via S3 and Kafka.
 permalink: /lfs-proxy/
-nav_title: LFS Proxy
-nav_order: 1
-nav_group: LFS
+nav_title: LFS proxy
+nav_order: 180
+nav_group: Large files
 ---
 
 <!--

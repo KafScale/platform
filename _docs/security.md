@@ -4,7 +4,8 @@ title: "KafScale Security Overview: Posture and Hardening"
 description: Current security posture, hardening guidance, and security model for KafScale.
 permalink: /security/
 nav_title: Security
-nav_order: 7
+nav_order: 310
+nav_group: Run it
 ---
 
 <!--

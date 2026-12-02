@@ -3,9 +3,9 @@ layout: doc
 title: "KafScale LFS Demos: Large File Examples"
 description: Runnable demos for the KafScale Large File Support system, from Docker Compose to a kind cluster.
 permalink: /lfs-demos/
-nav_title: LFS Demos
-nav_order: 4
-nav_group: LFS
+nav_title: Demos
+nav_order: 210
+nav_group: Large files
 ---
 
 <!--

@@ -4,8 +4,8 @@ title: "KafScale Metrics and Dashboards: Prometheus and Grafana"
 description: Prometheus metrics and Grafana dashboards for KafScale.
 permalink: /metrics/
 nav_title: Metrics
-nav_order: 4
-nav_group: References
+nav_order: 340
+nav_group: Run it
 ---
 
 <!--

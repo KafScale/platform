@@ -4,8 +4,8 @@ title: "KafScale Storage Layer: Segments, Buffers, and S3"
 description: "Storage package plan for immutable segments in S3."
 permalink: /storage/
 nav_title: Storage layer
-nav_order: 10
-nav_group: References
+nav_order: 530
+nav_group: Reference
 ---
 
 <!--

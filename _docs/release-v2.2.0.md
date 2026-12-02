@@ -4,7 +4,7 @@ title: "KafScale Release v2.2.0"
 description: "Release notes for KafScale v2.2.0: Kafka tool compatibility, faster SQL scans, Iceberg on Cloudflare R2, and the v2.1.0 to v2.2.0 upgrade."
 permalink: /releases/v2.2.0/
 nav_title: v2.2.0
-nav_order: 23
+nav_order: 620
 nav_group: Releases
 ---
 

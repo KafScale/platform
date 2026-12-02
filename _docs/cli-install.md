@@ -2,8 +2,9 @@
 layout: doc
 title: "Install the native CLI"
 permalink: /cli-install/
-nav_title: "Install the native CLI"
-nav_order: 4
+nav_title: Install the CLI
+nav_order: 50
+nav_group: Get started
 ---
 
 <!--

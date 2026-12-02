@@ -4,7 +4,8 @@ title: "KafScale mTLS: Kafka Client Authentication at the Proxy"
 description: Set up TLS 1.3 and mTLS for Kafka clients at the KafScale proxy. URI SAN principal mapping, broker ACLs, Secrets, Helm and CRD fields, rotation and limits.
 permalink: /kafka-authentication/
 nav_title: mTLS authentication
-nav_order: 7
+nav_order: 320
+nav_group: Run it
 ---
 
 <!--

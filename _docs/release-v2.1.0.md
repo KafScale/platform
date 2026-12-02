@@ -4,7 +4,7 @@ title: "KafScale Release v2.1.0"
 description: "Release notes for KafScale v2.1.0: idempotent producers, new topic IDs, and a native CLI."
 permalink: /releases/v2.1.0/
 nav_title: v2.1.0
-nav_order: 22
+nav_order: 630
 nav_group: Releases
 ---
 

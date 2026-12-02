@@ -3,9 +3,9 @@ layout: doc
 title: "KafScale Storage Format: Segments, Indexes, and Cache"
 description: Segment file format, index layout, cache architecture, and S3 key structure for KafScale storage.
 permalink: /storage-format/
-nav_title: Storage Format
-nav_order: 6
-nav_group: References
+nav_title: Storage format
+nav_order: 520
+nav_group: Reference
 ---
 
 # Storage Format

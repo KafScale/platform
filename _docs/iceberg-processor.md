@@ -4,7 +4,7 @@ title: "KafScale Iceberg Processor: Table Sink Addon"
 description: Deploy and operate the Iceberg processor addon.
 permalink: /processors/iceberg/
 nav_title: Iceberg
-nav_order: 1
+nav_order: 170
 nav_group: Processors
 ---
 

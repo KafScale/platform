@@ -4,7 +4,8 @@ title: "Bento with KafScale"
 description: Use Bento, the MIT-licensed stream processor, to read from and write to KafScale with the kafka_franz input and output.
 permalink: /bento/
 nav_title: Bento
-nav_order: 12
+nav_order: 420
+nav_group: How-to
 ---
 
 # Bento with KafScale

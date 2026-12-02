@@ -2,8 +2,9 @@
 layout: doc
 title: "Connect your S3"
 permalink: /s3-connection/
-nav_title: "Connect your S3"
-nav_order: 3
+nav_title: Connect your S3
+nav_order: 40
+nav_group: Get started
 ---
 
 <!--

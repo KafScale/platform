@@ -4,7 +4,7 @@ title: "How to run KafScale on Cloudflare R2"
 description: "Run diskless Kafka on Cloudflare R2: 10 GB of storage free each month and no egress fees. Bucket, token, Secret, Helm values, etcd snapshots, Iceberg tables in R2 Data Catalog, what was tested for KafScale v2.2.0, and the free tier limits."
 permalink: /howto/cloudflare-r2/
 nav_title: Cloudflare R2
-nav_order: 1
+nav_order: 400
 nav_group: How-to
 schema:
   "@type": HowTo
@@ -155,14 +155,22 @@ Ready=True Ready
 
 ### Settings R2 needs
 
-| Setting | Value for R2 | Notes |
-| --- | --- | --- |
-| `spec.s3.endpoint` | `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` | For an EU jurisdiction bucket, use the EU endpoint Cloudflare shows for the bucket. |
-| `spec.s3.region` | `auto` | R2 ignores the region, but the AWS SDK needs one. |
-| Path-style addressing | On | The operator sets `KAFSCALE_S3_PATH_STYLE=true` whenever `endpoint` is set. Nothing to configure. |
-| `spec.s3.bucket` | Your bucket | Must exist. |
-| `spec.s3.credentialsSecretRef` | `kafscale-s3` | Keys `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. |
-| AWS SDK checksums | Default | R2 accepts the SDK's default CRC32 checksums. See [Checksums](#checksums). |
+The cluster YAML in step 3 already has these fields. This is the R2 set in one place:
+
+```yaml
+spec:
+  s3:
+    # For an EU jurisdiction bucket, use the EU endpoint Cloudflare shows for the bucket.
+    endpoint: https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+    region: auto          # R2 ignores the region, but the AWS SDK needs one.
+    bucket: <your-bucket> # Must exist.
+    credentialsSecretRef: kafscale-s3
+    # Secret keys: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+    # Path-style addressing is on. The operator sets KAFSCALE_S3_PATH_STYLE=true
+    # whenever endpoint is set. Nothing to configure.
+```
+
+AWS SDK checksums stay at the default. R2 accepts the SDK's default CRC32 checksums. See [Checksums](#checksums).
 
 Running the broker outside Kubernetes uses the same values as environment variables: `KAFSCALE_S3_ENDPOINT`, `KAFSCALE_S3_REGION=auto`, `KAFSCALE_S3_BUCKET` and `KAFSCALE_S3_PATH_STYLE=true`.
 

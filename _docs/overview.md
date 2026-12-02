@@ -4,7 +4,8 @@ title: "KafScale Overview: Philosophy and Non-Goals"
 description: "What KafScale optimizes for, and the workloads it does not try to cover."
 permalink: /overview/
 nav_title: Philosophy
-nav_order: 9
+nav_order: 700
+nav_group: Project
 ---
 
 <!--

@@ -27,9 +27,9 @@ limitations under the License.
 
 # Kafscale Quickstart
 
-For a first local run, start with the [Docker Compose quick start](https://github.com/KafScale/platform/blob/main/docs/local-quickstart.md).
+For a first local run, start with the [Docker Compose quick start](/local-quickstart/).
 This guide covers a minimal installation on a cloud Kubernetes cluster using the Helm chart in this repo.
-[Connect your S3](https://github.com/KafScale/platform/blob/main/docs/s3-connection.md) explains bucket, region, endpoint and credentials settings across Helm, Compose and the native CLI.
+[Connect your S3](/s3-connection/) explains bucket, region, endpoint and credentials settings across Helm, Compose and the native CLI.
 
 ## Prerequisites
 
@@ -250,7 +250,7 @@ kubectl -n kafscale delete pod kcat-client
 Or enable the Kafka proxy (`proxy.enabled=true`) and set
 `proxy.advertisedHost` / `proxy.advertisedPort` to an address the client can
 reach. For local clusters, pin `proxy.service.nodePort` (see
-[`docs/operations.md`](/operations/)).
+`docs/operations.md`).
 
 Port-forward to `svc/<cluster>-broker` only works when `spec.brokers.replicas`
 is `1` and `spec.brokers.advertisedHost` is set to an address the client can
@@ -341,6 +341,6 @@ unset CONSOLE_PASSWORD
 
 ## Next Steps
 
-- [`docs/operations.md`](/operations/) for etcd/S3 HA and backup guidance
-- [`docs/development.md`](/development/) for build/test workflows
-- [`docs/user-guide.md`](/user-guide/) for runtime behavior and limits
+- `docs/operations.md` for etcd/S3 HA and backup guidance
+- `docs/development.md` for build/test workflows
+- `docs/user-guide.md` for runtime behavior and limits

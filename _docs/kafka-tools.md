@@ -4,7 +4,7 @@ title: "How to work with Kafka tools and KafScale"
 description: "Use the Apache Kafka CLI, kcat, Kpow and other Kafka tools with KafScale v2.2.0. Copy-paste steps, how tools see a proxied cluster, and which admin APIs work."
 permalink: /kafka-tools/
 nav_title: Overview
-nav_order: 1
+nav_order: 110
 nav_group: Kafka tools
 schema:
   "@type": CollectionPage

@@ -3,9 +3,9 @@ layout: doc
 title: "KafScale LFS Helm: Kubernetes Deployment"
 description: Deploy and configure LFS via the KafscaleCluster CRD and Helm chart.
 permalink: /lfs-helm/
-nav_title: LFS Helm
-nav_order: 2
-nav_group: LFS
+nav_title: Helm
+nav_order: 190
+nav_group: Large files
 ---
 
 <!--

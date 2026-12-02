@@ -4,7 +4,8 @@ title: "KafScale Contributing: Setup, Tests, and Pull Requests"
 description: Development setup, testing, and PR process for KafScale.
 permalink: /contributing/
 nav_title: Contributing
-nav_order: 11
+nav_order: 740
+nav_group: Project
 ---
 
 <!--

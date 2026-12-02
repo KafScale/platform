@@ -3,8 +3,9 @@ layout: doc
 title: "KafScale Quickstart: First Topic on Kubernetes"
 description: Install the KafScale operator, create your first topic, and stream messages in minutes.
 permalink: /quickstart/
-nav_title: Quickstart
-nav_order: 2
+nav_title: Quickstart on Kubernetes
+nav_order: 30
+nav_group: Get started
 redirect_from:
   - /installation/
 ---

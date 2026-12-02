@@ -4,8 +4,8 @@ title: "KafScale Benchmarks: Throughput and Latency"
 description: Repeatable benchmark scenarios and baseline results for KafScale.
 permalink: /benchmarks/
 nav_title: Benchmarks
-nav_order: 9
-nav_group: References
+nav_order: 540
+nav_group: Reference
 ---
 
 <!--

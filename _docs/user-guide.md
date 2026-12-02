@@ -3,8 +3,9 @@ layout: doc
 title: "KafScale User Guide: Clients, Limits, and Operations"
 description: How to interact with KafScale once it is deployed.
 permalink: /user-guide/
-nav_title: User Guide
-nav_order: 3
+nav_title: User guide
+nav_order: 100
+nav_group: Use it
 ---
 
 <!--

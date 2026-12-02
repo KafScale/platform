@@ -4,7 +4,8 @@ title: "KafScale Latency, Producer Batching and Trade-offs"
 description: KafScale latency is S3 latency. How produce and fetch map to S3 requests, AWS published S3 latency figures, which workloads fit, batching settings and the deliberate trade-offs.
 permalink: /latency/
 nav_title: Latency and batching
-nav_order: 5
+nav_order: 330
+nav_group: Run it
 schema:
   "@type": FAQPage
   mainEntity:

@@ -4,7 +4,7 @@ title: "KafScale Release v1.1.0"
 description: "Release notes for KafScale v1.1.0."
 permalink: /releases/v1.1.0/
 nav_title: v1.1.0
-nav_order: 11
+nav_order: 659
 nav_group: Releases
 ---
 

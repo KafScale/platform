@@ -1,4 +1,37 @@
 (() => {
+  const el = document.querySelector("details.doc-sidebar-collapse");
+  if (!el || !window.matchMedia) {
+    return;
+  }
+  const mq = window.matchMedia("(max-width: 960px)");
+  const sync = () => {
+    el.open = !mq.matches;
+  };
+  if (mq.addEventListener) {
+    mq.addEventListener("change", sync);
+  } else if (mq.addListener) {
+    mq.addListener(sync);
+  }
+  sync();
+})();
+
+(() => {
+  const content = document.querySelector(".doc-content");
+  if (!content) {
+    return;
+  }
+  content.querySelectorAll("table").forEach((table) => {
+    if (table.parentElement && table.parentElement.classList.contains("table-wrap")) {
+      return;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    table.parentNode.insertBefore(wrap, table);
+    wrap.appendChild(table);
+  });
+})();
+
+(() => {
   const toc = document.querySelector(".doc-toc");
   const tocNav = document.querySelector(".doc-toc-nav");
   const content = document.querySelector(".doc-content");

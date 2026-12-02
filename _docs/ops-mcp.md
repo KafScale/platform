@@ -4,7 +4,8 @@ title: "KafScale Ops MCP: Operations Guide"
 description: "Configure and use the experimental KafScale MCP service for operations."
 permalink: /ops-mcp/
 nav_title: MCP
-nav_order: 5
+nav_order: 370
+nav_group: Run it
 redirect_from:
   - /mcp/
   - /mcp-server/

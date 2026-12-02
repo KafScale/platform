@@ -4,7 +4,8 @@ title: "KafScale FAQ: Compatibility, Licensing, and S3"
 description: Common questions about KafScale, Kafka compatibility, and S3 durability.
 permalink: /faq/
 nav_title: FAQ
-nav_order: 10
+nav_order: 720
+nav_group: Project
 ---
 
 # FAQ
