@@ -101,6 +101,26 @@ func ReportFooter(lister Lister, segment SegmentRef, ok bool) {
 	}
 }
 
+type FooterVerifier interface {
+	VerifyFooter(ctx context.Context, segment SegmentRef) (bool, error)
+}
+
+func VerifyFooter(ctx context.Context, lister Lister, segment SegmentRef) (bool, error) {
+	if verifier, found := lister.(FooterVerifier); found {
+		return verifier.VerifyFooter(ctx, segment)
+	}
+	listed, err := ListTopics(ctx, lister, []string{segment.Topic})
+	if err != nil {
+		return false, err
+	}
+	for _, listedSegment := range listed {
+		if listedSegment.SegmentKey == segment.SegmentKey {
+			return !listedSegment.Unverified, nil
+		}
+	}
+	return false, nil
+}
+
 func filterTopics(segments []SegmentRef, topics []string) []SegmentRef {
 	want := topicSet(topics)
 	out := segments[:0:0]
@@ -212,12 +232,24 @@ func (l *s3Lister) ReportFooter(segment SegmentRef, ok bool) {
 		return
 	}
 	id := verifiedID{size: segment.SizeBytes, modified: segment.LastModified}
-	entry, found := l.verified.get(segment.SegmentKey, id)
-	if !found {
-		entry = verifiedEntry{key: segment.SegmentKey, id: id}
+	l.verified.update(segment.SegmentKey, id, func(entry *verifiedEntry) {
+		entry.footerChecked = true
+	})
+}
+
+func (l *s3Lister) VerifyFooter(ctx context.Context, segment SegmentRef) (bool, error) {
+	id := verifiedID{size: segment.SizeBytes, modified: segment.LastModified}
+	if entry, found := l.verified.get(segment.SegmentKey, id); found && entry.footerChecked {
+		return true, nil
 	}
-	entry.footerChecked = true
-	l.verified.put(entry)
+	complete, err := l.hasFooterMagic(ctx, segment.SegmentKey)
+	if err != nil || !complete {
+		return false, err
+	}
+	l.verified.update(segment.SegmentKey, id, func(entry *verifiedEntry) {
+		entry.footerChecked = true
+	})
+	return true, nil
 }
 
 func (l *s3Lister) listTopics(ctx context.Context, topics []string, deferFooter bool) ([]SegmentRef, error) {
@@ -357,7 +389,8 @@ func (l *s3Lister) verify(ctx context.Context, segment *SegmentRef, deferFooter 
 	if !ok {
 		entry = verifiedEntry{key: segment.SegmentKey, id: id}
 	}
-	if !entry.footerChecked {
+	footerOK := entry.footerChecked
+	if !footerOK {
 		if deferFooter {
 			segment.Unverified = true
 		} else {
@@ -365,24 +398,34 @@ func (l *s3Lister) verify(ctx context.Context, segment *SegmentRef, deferFooter 
 			if err != nil || !complete {
 				return false
 			}
-			entry.footerChecked = true
+			footerOK = true
 		}
 	}
-	if l.timeIndex != nil {
-		if entry.timeIndex == nil && !entry.noTimeIndex {
-			footer, err := l.timeIndex.footerFor(ctx, segment.SegmentKey)
-			switch {
-			case err == nil:
-				entry.timeIndex = &footer
-			case isPermanentTimeIndexError(err):
-				entry.noTimeIndex = true
-			}
-		}
-		if entry.timeIndex != nil {
-			applyTimeIndexFooter(segment, *entry.timeIndex)
+	var fetched *timeIndexFooter
+	noTimeIndex := false
+	if l.timeIndex != nil && entry.timeIndex == nil && !entry.noTimeIndex {
+		footer, err := l.timeIndex.footerFor(ctx, segment.SegmentKey)
+		switch {
+		case err == nil:
+			fetched = &footer
+		case isPermanentTimeIndexError(err):
+			noTimeIndex = true
 		}
 	}
-	l.verified.put(entry)
+	entry = l.verified.update(segment.SegmentKey, id, func(updated *verifiedEntry) {
+		if footerOK {
+			updated.footerChecked = true
+		}
+		if fetched != nil {
+			updated.timeIndex = fetched
+		}
+		if noTimeIndex {
+			updated.noTimeIndex = true
+		}
+	})
+	if entry.timeIndex != nil {
+		applyTimeIndexFooter(segment, *entry.timeIndex)
+	}
 	return true
 }
 
@@ -487,6 +530,10 @@ func (c *cachedLister) ListTopics(ctx context.Context, topics []string) ([]Segme
 
 func (c *cachedLister) ListTopicsForScan(ctx context.Context, topics []string) ([]SegmentRef, error) {
 	return c.listTopics(ctx, topics, true)
+}
+
+func (c *cachedLister) VerifyFooter(ctx context.Context, segment SegmentRef) (bool, error) {
+	return VerifyFooter(ctx, c.inner, segment)
 }
 
 func (c *cachedLister) ReportFooter(segment SegmentRef, ok bool) {

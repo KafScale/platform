@@ -119,6 +119,10 @@ func (m *manifestLister) ReportFooter(segment SegmentRef, ok bool) {
 	ReportFooter(m.fallback, segment, ok)
 }
 
+func (m *manifestLister) VerifyFooter(ctx context.Context, segment SegmentRef) (bool, error) {
+	return VerifyFooter(ctx, m.fallback, segment)
+}
+
 func (m *manifestLister) listTopics(ctx context.Context, topics []string, forScan bool) ([]SegmentRef, error) {
 	now := time.Now()
 	m.mu.Lock()

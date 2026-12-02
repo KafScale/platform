@@ -17,6 +17,7 @@ package discovery
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -175,5 +176,40 @@ func TestManifestListerPassesScanListingAndFooterReportsToItsFallback(t *testing
 	ReportFooter(m, scan[0], true)
 	if entry, ok := base.verified.get(scan[0].SegmentKey, verifiedID{size: scan[0].SizeBytes, modified: scan[0].LastModified}); !ok || !entry.footerChecked {
 		t.Fatalf("footer report did not reach the fallback lister: %+v", entry)
+	}
+}
+
+func TestVerifiedCacheUpdateIsSafeForConcurrentReports(t *testing.T) {
+	b := newFakeBucket()
+	for i := 0; i < 32; i++ {
+		b.addSegment("orders", 0, int64(i), true)
+	}
+	l := testLister(b, 0, 0)
+	ctx := context.Background()
+	segments, err := l.ListTopicsForScan(ctx, []string{"orders"})
+	if err != nil || len(segments) != 32 {
+		t.Fatalf("scan listing: %d segments, %v", len(segments), err)
+	}
+	var wg sync.WaitGroup
+	for n := 0; n < 8; n++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 64; i++ {
+				l.ReportFooter(segments[i%len(segments)], true)
+				if _, err := l.ListTopicsForScan(ctx, []string{"orders"}); err != nil {
+					t.Errorf("scan listing: %v", err)
+					return
+				}
+				if _, err := l.ListTopics(ctx, []string{"orders"}); err != nil {
+					t.Errorf("strict listing: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if l.verified.len() != 32 {
+		t.Fatalf("verified cache holds %d entries, want 32", l.verified.len())
 	}
 }
