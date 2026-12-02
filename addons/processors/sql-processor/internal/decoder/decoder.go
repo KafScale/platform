@@ -233,7 +233,7 @@ func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, Segm
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := readBody(resp.Body, resp.ContentLength)
 	metrics.ObserveDuration(d.metrics.duration.WithLabelValues(op), time.Since(start))
 	if err != nil {
 		d.metrics.errors.WithLabelValues(op).Inc()
@@ -241,6 +241,27 @@ func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, Segm
 	}
 	d.metrics.bytes.Add(float64(len(data)))
 	return data, SegmentVersion{Size: int64(len(data)), Modified: aws.ToTime(resp.LastModified), ETag: aws.ToString(resp.ETag)}, nil
+}
+
+const maxPresizedBody = 256 << 20
+
+func readBody(body io.Reader, length *int64) ([]byte, error) {
+	if length == nil || *length <= 0 || *length > maxPresizedBody {
+		return io.ReadAll(body)
+	}
+	data := make([]byte, *length)
+	n, err := io.ReadFull(body, data)
+	if err != nil {
+		return nil, err
+	}
+	rest, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	if len(rest) > 0 {
+		data = append(data[:n:n], rest...)
+	}
+	return data, nil
 }
 
 func decodeSegment(segment []byte, topic string, partition int32, budget int64) ([]Record, error) {

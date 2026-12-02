@@ -111,6 +111,11 @@ func (c *segmentCache) put(key, topic string, version SegmentVersion, data []byt
 	if int64(len(data)) > c.maxSegmentBytes {
 		return
 	}
+	if cap(data) > len(data) {
+		trimmed := make([]byte, len(data))
+		copy(trimmed, data)
+		data = trimmed
+	}
 	c.entries[key] = c.order.PushFront(&cachedSegment{key: key, topic: topic, version: version, data: data})
 	c.size += int64(len(data))
 	for c.size > c.maxBytes {

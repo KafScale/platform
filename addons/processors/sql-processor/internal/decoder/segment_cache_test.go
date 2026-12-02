@@ -39,9 +39,10 @@ type versionedObject struct {
 }
 
 type versionedClient struct {
-	mu      sync.Mutex
-	objects map[string]versionedObject
-	calls   map[string]int
+	mu         sync.Mutex
+	withLength bool
+	objects    map[string]versionedObject
+	calls      map[string]int
 }
 
 func newVersionedClient() *versionedClient {
@@ -57,11 +58,15 @@ func (c *versionedClient) GetObject(_ context.Context, params *s3.GetObjectInput
 	if !ok {
 		return nil, &types.NoSuchKey{}
 	}
-	return &s3.GetObjectOutput{
+	out := &s3.GetObjectOutput{
 		Body:         io.NopCloser(bytes.NewReader(object.data)),
 		ETag:         aws.String(object.etag),
 		LastModified: aws.Time(object.modified),
-	}, nil
+	}
+	if c.withLength {
+		out.ContentLength = aws.Int64(int64(len(object.data)))
+	}
+	return out, nil
 }
 
 func (c *versionedClient) put(key, value, etag string, modified time.Time) Segment {
@@ -265,5 +270,88 @@ func TestSegmentCacheKeepsTheDecompressedBudget(t *testing.T) {
 	}
 	if dec.cache.len() != 0 {
 		t.Fatal("cached a segment over the decompressed budget")
+	}
+}
+
+func cachedData(t *testing.T, dec *s3Decoder, key string) []byte {
+	t.Helper()
+	dec.cache.mu.Lock()
+	defer dec.cache.mu.Unlock()
+	elem, ok := dec.cache.entries[key]
+	if !ok {
+		t.Fatalf("%s is not cached", key)
+	}
+	return elem.Value.(*cachedSegment).data
+}
+
+func TestSegmentCachePutStoresATrimmedCopy(t *testing.T) {
+	cache := newSegmentCache(1<<20, 1<<20)
+	data := make([]byte, 100, 200)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	cache.put("a.kfs", "orders", SegmentVersion{Size: 100, ETag: "e"}, data)
+	cache.mu.Lock()
+	stored := cache.entries["a.kfs"].Value.(*cachedSegment).data
+	cache.mu.Unlock()
+	if len(stored) != 100 || cap(stored) != 100 {
+		t.Fatalf("stored len %d cap %d, want both 100", len(stored), cap(stored))
+	}
+	if !bytes.Equal(stored, data) {
+		t.Fatal("stored bytes differ")
+	}
+	if got := cache.bytes(); got != 100 {
+		t.Fatalf("cache counts %d bytes, want 100", got)
+	}
+}
+
+func TestSegmentCacheKeepsTheBufferWhenItAlreadyFitsTheLength(t *testing.T) {
+	cache := newSegmentCache(1<<20, 1<<20)
+	data := make([]byte, 64)
+	cache.put("a.kfs", "orders", SegmentVersion{Size: 64, ETag: "e"}, data)
+	cache.mu.Lock()
+	stored := cache.entries["a.kfs"].Value.(*cachedSegment).data
+	cache.mu.Unlock()
+	if &stored[0] != &data[0] {
+		t.Fatal("copied a buffer that needed no trimming")
+	}
+}
+
+func TestCachedSegmentBufferMatchesItsLengthWithAndWithoutContentLength(t *testing.T) {
+	for _, withLength := range []bool{false, true} {
+		client := newVersionedClient()
+		client.withLength = withLength
+		segment := client.put("a.kfs", "a value long enough to make the read buffer grow", `"e1"`, listed)
+		dec := newCachedDecoder(client, 1<<20, 1<<20)
+		decodeValue(t, dec, segment)
+		stored := cachedData(t, dec, "a.kfs")
+		if int64(len(stored)) != segment.Version.Size || cap(stored) != len(stored) {
+			t.Fatalf("content length %v: cached len %d cap %d, want both %d", withLength, len(stored), cap(stored), segment.Version.Size)
+		}
+		if got := dec.cache.bytes(); got != segment.Version.Size {
+			t.Fatalf("content length %v: cache counts %d bytes, want %d", withLength, got, segment.Version.Size)
+		}
+	}
+}
+
+func TestReadBodyUsesTheContentLengthAndKeepsAllBytes(t *testing.T) {
+	payload := bytes.Repeat([]byte("kafscale"), 1000)
+	size := int64(len(payload))
+	data, err := readBody(bytes.NewReader(payload), &size)
+	if err != nil || !bytes.Equal(data, payload) || cap(data) != len(payload) {
+		t.Fatalf("exact length: err %v len %d cap %d", err, len(data), cap(data))
+	}
+	short := size - 10
+	data, err = readBody(bytes.NewReader(payload), &short)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("body longer than the length: err %v len %d", err, len(data))
+	}
+	long := size + 10
+	if _, err = readBody(bytes.NewReader(payload), &long); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("body shorter than the length: got %v, want io.ErrUnexpectedEOF", err)
+	}
+	data, err = readBody(bytes.NewReader(payload), nil)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("no length: err %v len %d", err, len(data))
 	}
 }
