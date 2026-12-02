@@ -222,3 +222,75 @@ func TestFailureClassIsStableAcrossAttempts(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+func TestStalledGaugeClearsWhenAnotherPodCommittedPastTheFailedSegment(t *testing.T) {
+	metrics.PartitionStalled.Reset()
+	first := discovery.SegmentRef{Topic: "orders", Partition: 0, BaseOffset: 0, SegmentKey: "segment-0"}
+	second := discovery.SegmentRef{Topic: "orders", Partition: 0, BaseOffset: 10, SegmentKey: "segment-1"}
+	lister := &testLister{segments: []discovery.SegmentRef{first, second}}
+	store := &testStore{}
+	p := newStalledProcessor(lister, store, &failingDecoder{
+		fail: func(key string, attempt int) error {
+			if key == "segment-0" {
+				return alwaysFail(key, attempt)
+			}
+			return nil
+		},
+		testDecoder: testDecoder{records: map[string][]decoder.Record{
+			"segment-0": {{Topic: "orders", Partition: 0, Offset: 0}},
+			"segment-1": {{Topic: "orders", Partition: 0, Offset: 10}},
+		}},
+	})
+	if err := p.poll(context.Background(), "worker"); err != nil {
+		t.Fatal(err)
+	}
+	if got := stalledValue(t, "partition=0 topic=orders"); got != 1 {
+		t.Fatalf("gauge %v after the first failure, want 1", got)
+	}
+	if _, ok := p.decodeFailures["segment-0"]; !ok {
+		t.Fatal("expected a failure entry for segment-0")
+	}
+
+	store.mu.Lock()
+	if store.offsets == nil {
+		store.offsets = map[string]int64{}
+	}
+	store.offsets[offsetKey("orders", 0)] = 9
+	store.mu.Unlock()
+	if err := p.poll(context.Background(), "worker"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.decodeFailures["segment-0"]; ok {
+		t.Fatalf("failure entry kept after the checkpoint moved past the segment: %v", p.decodeFailures)
+	}
+	if got := stalledValue(t, "partition=0 topic=orders"); got != 0 {
+		t.Fatalf("gauge %v after another pod committed past the segment, want 0", got)
+	}
+}
+
+func TestStalledGaugeClearsWhenARememberedSegmentEndsAtTheCommittedOffset(t *testing.T) {
+	metrics.PartitionStalled.Reset()
+	seg := discovery.SegmentRef{Topic: "orders", Partition: 0, BaseOffset: 0, SegmentKey: "segment-0"}
+	lister := &testLister{segments: []discovery.SegmentRef{seg}}
+	store := &testStore{}
+	p := newStalledProcessor(lister, store, &failingDecoder{fail: alwaysFail})
+	if err := p.poll(context.Background(), "worker"); err != nil {
+		t.Fatal(err)
+	}
+	p.segmentEnd = map[string]int64{"segment-0": 4}
+	store.mu.Lock()
+	if store.offsets == nil {
+		store.offsets = map[string]int64{}
+	}
+	store.offsets[offsetKey("orders", 0)] = 4
+	store.mu.Unlock()
+	if err := p.poll(context.Background(), "worker"); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.decodeFailures) != 0 {
+		t.Fatalf("failure entry kept: %v", p.decodeFailures)
+	}
+	if got := stalledValue(t, "partition=0 topic=orders"); got != 0 {
+		t.Fatalf("gauge %v, want 0", got)
+	}
+}

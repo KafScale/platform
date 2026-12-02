@@ -250,6 +250,14 @@ func failureClass(err error) string {
 	return "decode"
 }
 
+func (p *Processor) forgetFailure(seg discovery.SegmentRef) {
+	if _, ok := p.decodeFailures[seg.SegmentKey]; !ok {
+		return
+	}
+	delete(p.decodeFailures, seg.SegmentKey)
+	p.refreshStalled(seg.Topic, seg.Partition)
+}
+
 func (p *Processor) refreshStalled(topic string, partition int32) {
 	value := 0.0
 	for _, failure := range p.decodeFailures {
@@ -352,9 +360,11 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 			return nil
 		}
 		if i+1 < len(work.segments) && work.segments[i+1].BaseOffset <= committed+1 {
+			p.forgetFailure(seg)
 			continue
 		}
 		if end, ok := p.segmentEnd[seg.SegmentKey]; ok && end <= committed {
+			p.forgetFailure(seg)
 			continue
 		}
 
