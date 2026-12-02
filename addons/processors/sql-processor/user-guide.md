@@ -121,6 +121,10 @@ discovery_cache:
   verified_max_entries: 100000
   check_concurrency: 16
 
+segment_cache:
+  max_bytes: 268435456
+  max_segment_bytes: 33554432
+
 query:
   default_limit: 1000
   require_time_bound: true
@@ -133,6 +137,7 @@ query:
   max_concurrent: 20
   queue_size: 50
   queue_timeout_seconds: 10
+  read_concurrency: 16
 
 result_cache:
   ttl_seconds: 30
@@ -224,6 +229,8 @@ Guardrails:
 - `query.max_rows` caps returned rows.
 - `query.timeout_seconds` cancels slow queries.
 - `query.max_concurrent` + queue settings cap concurrent work.
+- `query.read_concurrency` caps how many segments one query downloads and
+  decodes at a time (default 16). See Segment Reads.
 
 EXPLAIN provides best-effort estimates using segment sizes and any available
 manifest/time index metadata.
@@ -340,6 +347,33 @@ remembered topics, including topics with no segments. Expired topic entries are
 dropped on the next listing, not only when the segment cap is exceeded. A topic
 with more segments than `max_entries` is not cached; its listing still skips
 the footer reads of segments it has seen.
+
+## Segment Reads
+
+A query downloads and decodes up to `query.read_concurrency` segments at a time
+(default 16, `KAFSQL_QUERY_READ_CONCURRENCY`). Rows still come back in segment
+order, so `LIMIT`, `TAIL` and `ORDER BY` give the same results as reading one
+segment after the other. A query that fails, hits its `LIMIT`, times out or is
+canceled stops the reads it has started and starts no new ones. Each segment is
+still checked against `query.max_decompressed_bytes` and each batch against
+256 MiB, so one query can hold up to `read_concurrency` decoded segments at
+once. Lower `read_concurrency` if memory is tight and segments are large.
+
+Downloaded segments are kept in memory for later queries. The segment cache
+holds at most `segment_cache.max_bytes` of segment data (default 256 MiB,
+`KAFSQL_SEGMENT_CACHE_MAX_BYTES`) and drops the least recently used segments
+first. A segment larger than `segment_cache.max_segment_bytes` (default 32 MiB,
+`KAFSQL_SEGMENT_CACHE_MAX_SEGMENT_BYTES`) is not cached. A negative
+`max_bytes` turns the cache off. The cache is shared by all queries of one
+executor and counts toward its memory, so size the pod for it.
+
+A cached segment is used only while the listing shows the same object key,
+size, last modified time and ETag. A segment that was rewritten is downloaded
+again, and a segment that no longer shows up in a listing of its topic is
+dropped from the cache. A download that does not match the listing, or a
+segment that cannot be decoded, is not cached.
+`kafsql_segment_cache_hits_total`, `kafsql_segment_cache_misses_total` and
+`kafsql_segment_cache_bytes` show how well the cache works.
 
 ## Connections, TLS and Passwords
 
@@ -461,9 +495,10 @@ and `KAFSQL_TIME_INDEX_BUILD_LEASE_TTL_SECONDS`.
 ## Metrics
 
 Prometheus metrics are exposed on `server.metrics_listen` (default `:9090`):
-- Query totals/durations/rows/bytes.
-- S3 request counts and durations.
-- Queue depth and rejection counters.
+- Query totals, rows and bytes, and `kafsql_query_duration_seconds`.
+- S3 request counts and `kafsql_s3_request_duration_seconds` by operation.
+- Queue depth and rejection counters, and `kafsql_query_queue_wait_seconds`.
+- Segment cache hits, misses and bytes (see Segment Reads).
 - `kafsql_decode_errors_total`: segments that could not be decoded.
 
 ## Logs and Audit

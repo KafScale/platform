@@ -121,6 +121,21 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   `sslmode=verify-full` with the FQDN, or if you override
   `KAFSQL_PROXY_UPSTREAMS` to that host; the proxy checks the host of the
   address it dials. See the SQL processor user guide.
+- The SQL processor duration histograms now record seconds and end in
+  `_seconds`: `kafsql_s3_request_duration_ms` is now
+  `kafsql_s3_request_duration_seconds`, `kafsql_query_duration_ms` is now
+  `kafsql_query_duration_seconds`, and `kafsql_query_queue_wait_ms` is now
+  `kafsql_query_queue_wait_seconds`. The old histograms recorded milliseconds
+  in buckets meant for seconds, so almost every value landed in `+Inf`. Update
+  dashboards and alerts to the new names, and divide millisecond thresholds by
+  1000. The query histogram has buckets up to 300 seconds.
+- The SQL processor reads up to `query.read_concurrency` segments of a query at
+  a time (default 16, `KAFSQL_QUERY_READ_CONCURRENCY`) and keeps downloaded
+  segments in a cache of `segment_cache.max_bytes` (default 256 MiB,
+  `KAFSQL_SEGMENT_CACHE_MAX_BYTES`). Both raise executor memory use. Set a
+  memory limit that covers the cache, or set `segment_cache.max_bytes` to a
+  negative value to turn it off. See Segment Reads in the SQL processor user
+  guide.
 
 ## Upgrading from v2.0.1 to v2.1.0
 
