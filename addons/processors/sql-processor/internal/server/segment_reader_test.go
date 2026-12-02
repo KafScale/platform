@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -47,6 +48,7 @@ type fakeS3 struct {
 	objects     map[string]fakeS3Object
 	latency     func(key string) time.Duration
 	block       chan struct{}
+	blockFor    map[string]bool
 	started     chan string
 	calls       map[string]int
 	total       int
@@ -73,6 +75,9 @@ func (f *fakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, _ ...
 		latency = f.latency(key)
 	}
 	block, started := f.block, f.started
+	if f.blockFor != nil && !f.blockFor[key] {
+		block = nil
+	}
 	object, ok := f.objects[key]
 	f.mu.Unlock()
 	defer func() {
@@ -236,7 +241,7 @@ func TestCountOverTwoThousandSegmentsFinishesWellUnderTheQueryTimeout(t *testing
 	client := newFakeS3()
 	client.latency = func(string) time.Duration { return 65 * time.Millisecond }
 	segments := client.addSegments(t, 2000, time.Now().UnixMilli()-1000)
-	srv := newReadTestServer(&mockLister{segments: segments}, client, 0, 256<<20)
+	srv := newReadTestServer(&mockLister{segments: segments}, client, 16, 256<<20)
 
 	start := time.Now()
 	rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
@@ -251,8 +256,8 @@ func TestCountOverTwoThousandSegmentsFinishesWellUnderTheQueryTimeout(t *testing
 		t.Fatalf("cold count took %s, want well under the 30s query timeout", cold)
 	}
 	total, maxInflight, _, _ := client.stats()
-	if total != 2000 || maxInflight > defaultReadConcurrency {
-		t.Fatalf("cold run: %d S3 calls, %d at once, want 2000 and at most %d", total, maxInflight, defaultReadConcurrency)
+	if total != 2000 || maxInflight > 16 {
+		t.Fatalf("cold run: %d S3 calls, %d at once, want 2000 and at most 16", total, maxInflight)
 	}
 
 	start = time.Now()
@@ -314,29 +319,28 @@ func TestParallelReadsKeepSegmentOrder(t *testing.T) {
 func TestSegmentReadErrorStopsTheRemainingReads(t *testing.T) {
 	client := newFakeS3()
 	segments := client.addSegments(t, 50, time.Now().UnixMilli()-1000)
-	delete(client.objects, segments[0].SegmentKey)
+	delete(client.objects, segments[1].SegmentKey)
 	client.block = make(chan struct{})
+	client.blockFor = map[string]bool{}
+	for _, segment := range segments[2:] {
+		client.blockFor[segment.SegmentKey] = true
+	}
 	client.started = make(chan string, len(segments))
 	dec := decoder.NewS3(client, config.Config{S3: config.S3Config{Bucket: "test-bucket"}})
 
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := scanSegments(context.Background(), dec, segments, 4, func(discovery.SegmentRef, []decoder.Record) (bool, error) {
-			return true, nil
-		})
-		errCh <- err
-	}()
-	err := <-errCh
+	_, err := scanSegments(context.Background(), dec, segments, 4, func(discovery.SegmentRef, []decoder.Record) (bool, error) {
+		return true, nil
+	})
 	var missing *types.NoSuchKey
 	if !errors.As(err, &missing) {
 		t.Fatalf("got %v, want the missing segment error", err)
 	}
 	total, maxInflight, inflight, canceled := client.stats()
-	if total != 4 || maxInflight > 4 {
-		t.Fatalf("%d reads started, %d at once, want 4", total, maxInflight)
+	if total != 3 || maxInflight > 2 {
+		t.Fatalf("%d reads started, %d at once, want 3 and at most 2", total, maxInflight)
 	}
-	if inflight != 0 || canceled != 3 {
-		t.Fatalf("after the error %d reads still run and %d were canceled, want 0 and 3", inflight, canceled)
+	if inflight != 0 || canceled != 1 {
+		t.Fatalf("after the error %d reads still run and %d were canceled, want 0 and 1", inflight, canceled)
 	}
 }
 
@@ -344,6 +348,10 @@ func TestContextCancellationStopsSegmentReads(t *testing.T) {
 	client := newFakeS3()
 	segments := client.addSegments(t, 100, time.Now().UnixMilli()-1000)
 	client.block = make(chan struct{})
+	client.blockFor = map[string]bool{}
+	for _, segment := range segments[1:] {
+		client.blockFor[segment.SegmentKey] = true
+	}
 	client.started = make(chan string, len(segments))
 	dec := decoder.NewS3(client, config.Config{S3: config.S3Config{Bucket: "test-bucket"}})
 
@@ -355,7 +363,7 @@ func TestContextCancellationStopsSegmentReads(t *testing.T) {
 		})
 		errCh <- err
 	}()
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 3; i++ {
 		select {
 		case <-client.started:
 		case <-time.After(5 * time.Second):
@@ -372,11 +380,11 @@ func TestContextCancellationStopsSegmentReads(t *testing.T) {
 		t.Fatal("scan did not stop after cancel")
 	}
 	total, maxInflight, inflight, canceled := client.stats()
-	if total != 6 || maxInflight != 6 {
-		t.Fatalf("%d reads started, %d at once, want 6", total, maxInflight)
+	if total != 3 || maxInflight != 2 {
+		t.Fatalf("%d reads started, %d at once, want 3 and 2", total, maxInflight)
 	}
-	if inflight != 0 || canceled != 6 {
-		t.Fatalf("after cancel %d reads still run and %d were canceled, want 0 and 6", inflight, canceled)
+	if inflight != 0 || canceled != 2 {
+		t.Fatalf("after cancel %d reads still run and %d were canceled, want 0 and 2", inflight, canceled)
 	}
 }
 
@@ -406,5 +414,138 @@ func TestQueriesDropCachedSegmentsThatTheListingNoLongerShows(t *testing.T) {
 	}
 	if _, ok := keys[segments[0].SegmentKey]; ok {
 		t.Fatalf("deleted segment %s was kept", segments[0].SegmentKey)
+	}
+}
+
+type gateDecoder struct {
+	mu        sync.Mutex
+	gates     map[string]chan struct{}
+	started   int
+	active    int
+	maxActive int
+	notify    chan struct{}
+}
+
+func newGateDecoder() *gateDecoder {
+	return &gateDecoder{gates: map[string]chan struct{}{}, notify: make(chan struct{}, 1024)}
+}
+
+func (g *gateDecoder) gate(key string) chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ch := make(chan struct{})
+	g.gates[key] = ch
+	return ch
+}
+
+func (g *gateDecoder) Decode(ctx context.Context, segmentKey, indexKey string, topic string, partition int32) ([]decoder.Record, error) {
+	g.mu.Lock()
+	g.started++
+	g.active++
+	g.maxActive = max(g.maxActive, g.active)
+	gate := g.gates[segmentKey]
+	g.mu.Unlock()
+	select {
+	case g.notify <- struct{}{}:
+	default:
+	}
+	defer func() {
+		g.mu.Lock()
+		g.active--
+		g.mu.Unlock()
+	}()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else {
+		runtime.Gosched()
+	}
+	return []decoder.Record{{Topic: topic, Offset: 1}}, nil
+}
+
+func (g *gateDecoder) counts() (started, active, maxActive int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.started, g.active, g.maxActive
+}
+
+func (g *gateDecoder) waitStarted(t *testing.T, want int) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		if started, _, _ := g.counts(); started >= want {
+			return
+		}
+		select {
+		case <-g.notify:
+		case <-deadline:
+			started, _, _ := g.counts()
+			t.Fatalf("only %d reads started, want %d", started, want)
+		}
+	}
+}
+
+func namedSegments(prefix string, n int) []discovery.SegmentRef {
+	out := make([]discovery.SegmentRef, n)
+	for i := range out {
+		out[i] = discovery.SegmentRef{Topic: "orders", SegmentKey: fmt.Sprintf("%s-%d", prefix, i), BaseOffset: int64(i)}
+	}
+	return out
+}
+
+func TestReadWindowStartsAtOneAndDoublesUpToTheConcurrency(t *testing.T) {
+	dec := newGateDecoder()
+	segments := namedSegments("seg", 40)
+	gates := make([]chan struct{}, len(segments))
+	for i, segment := range segments {
+		gates[i] = dec.gate(segment.SegmentKey)
+	}
+	wantStarted := []int{1, 3, 6, 11, 12}
+	maxStarted := []int{1, 3, 6, 11, 12, 13}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := scanSegments(context.Background(), dec, segments, 8, func(segment discovery.SegmentRef, _ []decoder.Record) (bool, error) {
+			stage := int(segment.BaseOffset)
+			if stage < len(maxStarted) {
+				if started, _, _ := dec.counts(); started > maxStarted[stage] {
+					return false, fmt.Errorf("after segment %d %d reads had started, want at most %d", stage, started, maxStarted[stage])
+				}
+			}
+			return true, nil
+		})
+		errCh <- err
+	}()
+	for stage, want := range wantStarted {
+		dec.waitStarted(t, want)
+		close(gates[stage])
+	}
+	for i := len(wantStarted); i < len(gates); i++ {
+		close(gates[i])
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, maxActive := dec.counts(); maxActive > 8 {
+		t.Fatalf("%d reads at once, want at most 8", maxActive)
+	}
+}
+
+func TestLimitSatisfiedByTheFirstSegmentReadsOnlyThatSegment(t *testing.T) {
+	client := newFakeS3()
+	segments := client.addSegments(t, 50, time.Now().UnixMilli()-1000)
+	srv := newReadTestServer(&mockLister{segments: segments}, client, 16, 0)
+
+	rows, err := runSelect(t, srv, "SELECT _offset FROM orders LAST 1h LIMIT 1;")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || string(rows[0][0]) != "0" {
+		t.Fatalf("rows %q", rows)
+	}
+	if total, _, inflight, _ := client.stats(); total > 2 || inflight != 0 {
+		t.Fatalf("LIMIT 1 issued %d GETs with %d still running, want at most 2", total, inflight)
 	}
 }

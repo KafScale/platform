@@ -61,32 +61,36 @@ func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	results := make([]chan segmentResult, len(segments))
 	defer func() {
 		cancel()
 		wg.Wait()
 	}()
-	results := make([]chan segmentResult, len(segments))
 	launched := 0
-	launch := func(limit int) {
-		for launched < len(segments) && launched < limit {
-			ch := make(chan segmentResult, 1)
-			results[launched] = ch
-			segment := segments[launched]
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				records, err := decodeSegmentRef(ctx, dec, segment)
-				ch <- segmentResult{records: records, err: err}
-			}()
-			launched++
-		}
+	start := func() {
+		ch := make(chan segmentResult, 1)
+		results[launched] = ch
+		segment := segments[launched]
+		launched++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			records, err := decodeSegmentRef(ctx, dec, segment)
+			ch <- segmentResult{records: records, err: err}
+		}()
 	}
+	window := 1
 	scanned := 0
 	for i, segment := range segments {
 		if err := ctx.Err(); err != nil {
 			return scanned, err
 		}
-		launch(i + concurrency)
+		if launched == i {
+			start()
+		}
+		for launched < len(segments) && launched < i+window {
+			start()
+		}
 		var result segmentResult
 		select {
 		case result = <-results[i]:
@@ -95,6 +99,9 @@ func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery
 		}
 		results[i] = nil
 		scanned++
+		if window < concurrency {
+			window = min(window*2, concurrency)
+		}
 		if result.err != nil {
 			return scanned, result.err
 		}
