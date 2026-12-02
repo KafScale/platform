@@ -33,7 +33,7 @@ Or request the HTML URL with Accept: text/markdown once the Cloudflare Worker ro
 - [How to work with Kpow and KafScale](https://kafscale.io/kafka-tools/kpow/): Get the free Kpow Community Edition UI running against KafScale v2.2.0 with an env file and mTLS, plus a short video
 - [Bento with KafScale](https://kafscale.io/bento/): Run Bento pipelines against KafScale with the kafka_franz input and output
 - [Project overview](https://kafscale.io/overview/): What KafScale optimizes for, and what it leaves out
-- [Release notes](https://kafscale.io/releases/): Changes, upgrade notes and fixes for each release. Latest: [v2.1.0](https://kafscale.io/releases/v2.1.0/)
+- [Release notes](https://kafscale.io/releases/): Changes, upgrade notes and fixes for each release. Latest: [v2.2.0](https://kafscale.io/releases/v2.2.0/)
 
 ## Related projects
 

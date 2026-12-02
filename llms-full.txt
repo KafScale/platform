@@ -121,7 +121,7 @@ Commercial support and an enterprise version of KafScale are available from Scal
 - mTLS authentication: https://kafscale.io/kafka-authentication/
 - Protocol compatibility: https://kafscale.io/protocol/
 - FAQ: https://kafscale.io/faq/
-- Release notes: https://kafscale.io/releases/ (latest: v2.1.0, https://kafscale.io/releases/v2.1.0/)
+- Release notes: https://kafscale.io/releases/ (latest: v2.2.0, https://kafscale.io/releases/v2.2.0/)
 - Local quick start: https://kafscale.io/local-quickstart/
 - Install the CLI: https://kafscale.io/cli-install/
 - Run KafScale on Cloudflare R2 (how-to): https://kafscale.io/howto/cloudflare-r2/

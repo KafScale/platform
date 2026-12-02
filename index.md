@@ -47,20 +47,20 @@ description: Kafka-compatible streaming with stateless brokers, S3-native storag
 </section>
 
 <section class="section">
-  <h2>What's new in v2.1.0</h2>
-  <p>The current release is <a href="/releases/v2.1.0/">v2.1.0</a>.</p>
+  <h2>What's new in v2.2.0</h2>
+  <p>The current release is <a href="/releases/v2.2.0/">v2.2.0</a>.</p>
   <div class="grid grid-3x2">
     <div class="card">
-      <h3>Idempotent producers</h3>
-      <p>Default Java and Kafka clients can produce without turning off idempotence. Leave <code>transactional.id</code> unset and use <code>acks=all</code>. Transactions are still unsupported. Upgrade every broker and proxy before you enable this on an existing cluster. <a href="/protocol/#idempotent-producers">Protocol details</a></p>
+      <h3>Kafka tools work as usual</h3>
+      <p>Create topics without counts, change topic configs with <code>kafka-configs.sh --alter</code>, look up offsets by time, and reset groups with <code>--to-datetime</code>. The Kafka CLI, kcat and Kpow were checked against v2.2.0. <a href="/kafka-tools/">Kafka tools</a></p>
     </div>
     <div class="card">
-      <h3>New topic IDs on recreate</h3>
-      <p>Deleting a topic and creating one with the same name now assigns a new topic ID. Clients that still have the old ID get <code>UNKNOWN_TOPIC_ID</code> and should refresh metadata. Existing topics keep their IDs across the upgrade. <a href="/upgrade-compatibility/#upgrading-from-v201-to-v210">Upgrade notes</a></p>
+      <h3>Faster SQL scans</h3>
+      <p>A cold query now reads each segment once. Parallel reads, a segment cache and a decompression limit are configurable. Gzip, snappy, lz4 and zstd batches decode in both the SQL and Iceberg processors. <a href="/processors/sql/">SQL processor</a></p>
     </div>
     <div class="card">
-      <h3>Local quick start and native CLI</h3>
-      <p>Start a development stack with Docker Compose and a native kcat client, with no Go toolchain or Kubernetes cluster. Install <code>kafscale-cli</code> with Homebrew, or download a Linux or macOS archive. <a href="/local-quickstart/">Local quick start</a> · <a href="/cli-install/">Install the CLI</a></p>
+      <h3>Iceberg tables on Cloudflare R2</h3>
+      <p>The Iceberg processor writes topics into R2 Data Catalog. A how-to covers the bucket, Helm values, etcd snapshots and a DuckDB query. <a href="/howto/cloudflare-r2/">R2 how-to</a> · <a href="/releases/v2.2.0/">Release notes</a></p>
     </div>
   </div>
 </section>
