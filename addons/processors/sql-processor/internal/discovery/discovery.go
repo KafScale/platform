@@ -390,7 +390,6 @@ func newCachedLister(inner Lister, ttl time.Duration, maxEntries int) *cachedLis
 func (c *cachedLister) ListCompleted(ctx context.Context) ([]SegmentRef, error) {
 	now := time.Now()
 	c.mu.Lock()
-	c.dropExpired(now)
 	if len(c.segments) > 0 && now.Before(c.expiresAt) {
 		metrics.DiscoveryCacheHits.Inc()
 		cached := cloneSegments(c.segments)
@@ -422,7 +421,7 @@ func (c *cachedLister) ListTopics(ctx context.Context, topics []string) ([]Segme
 	var out, full []SegmentRef
 	var missing []string
 	c.mu.Lock()
-	c.dropExpired(now)
+	c.expireTopics(now)
 	if len(c.segments) > 0 && now.Before(c.expiresAt) {
 		full = c.segments
 	}
@@ -464,47 +463,55 @@ func (c *cachedLister) ListTopics(ctx context.Context, topics []string) ([]Segme
 	return out, nil
 }
 
-func topicCacheCost(segments []SegmentRef) int {
-	return max(1, len(segments))
-}
-
-func (c *cachedLister) dropExpired(now time.Time) {
+func (c *cachedLister) expireTopics(now time.Time) {
 	for name, entry := range c.topics {
 		if !now.Before(entry.expiresAt) {
-			c.topicSize -= topicCacheCost(entry.segments)
+			c.topicSize -= len(entry.segments)
 			delete(c.topics, name)
 		}
 	}
+}
+
+func (c *cachedLister) evictOldestTopic() {
+	oldest := ""
+	for name, entry := range c.topics {
+		if oldest == "" || entry.expiresAt.Before(c.topics[oldest].expiresAt) {
+			oldest = name
+		}
+	}
+	if oldest == "" {
+		return
+	}
+	c.topicSize -= len(c.topics[oldest].segments)
+	delete(c.topics, oldest)
 }
 
 func (c *cachedLister) storeTopic(topic string, segments []SegmentRef, expiresAt, now time.Time) {
 	if c.topics == nil {
 		c.topics = make(map[string]*topicCacheEntry)
 	}
-	c.dropExpired(now)
+	c.expireTopics(now)
+	_, exists := c.topics[topic]
 	if old, ok := c.topics[topic]; ok {
-		c.topicSize -= topicCacheCost(old.segments)
+		c.topicSize -= len(old.segments)
 		delete(c.topics, topic)
 	}
 	if c.maxEntries > 0 && len(segments) > c.maxEntries {
 		return
 	}
-	cost := topicCacheCost(segments)
-	for c.maxEntries > 0 && c.topicSize+cost > c.maxEntries {
-		oldest := ""
-		for name, entry := range c.topics {
-			if oldest == "" || entry.expiresAt.Before(c.topics[oldest].expiresAt) {
-				oldest = name
-			}
+	if c.maxEntries > 0 && !exists {
+		for len(c.topics) >= c.maxEntries {
+			c.evictOldestTopic()
 		}
-		if oldest == "" {
+	}
+	for c.maxEntries > 0 && c.topicSize+len(segments) > c.maxEntries {
+		if len(c.topics) == 0 {
 			break
 		}
-		c.topicSize -= topicCacheCost(c.topics[oldest].segments)
-		delete(c.topics, oldest)
+		c.evictOldestTopic()
 	}
 	c.topics[topic] = &topicCacheEntry{segments: segments, expiresAt: expiresAt}
-	c.topicSize += cost
+	c.topicSize += len(segments)
 }
 
 func sortSegments(segments []SegmentRef) {

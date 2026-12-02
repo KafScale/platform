@@ -335,11 +335,11 @@ The listing of each topic is then cached for `discovery_cache.ttl_seconds`
 (default 60, `KAFSQL_DISCOVERY_CACHE_TTL_SECONDS`), so new segments show up in
 queries within that time. Topics are cached separately, and together they hold
 at most `discovery_cache.max_entries` segments (default 10000,
-`KAFSQL_DISCOVERY_CACHE_MAX_ENTRIES`). A topic with no segments still counts as
-one, so empty listings cannot grow without bound. A listing past its TTL is
-dropped the next time the cache is used, even if there is room under the limit.
-A topic with more segments than `max_entries` is not cached; its listing still
-skips the footer reads of segments it has seen.
+`KAFSQL_DISCOVERY_CACHE_MAX_ENTRIES`). That limit also caps the number of
+remembered topics, including topics with no segments. Expired topic entries are
+dropped on the next listing, not only when the segment cap is exceeded. A topic
+with more segments than `max_entries` is not cached; its listing still skips
+the footer reads of segments it has seen.
 
 ## Connections, TLS and Passwords
 
