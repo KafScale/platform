@@ -597,7 +597,7 @@ func (r *S3Resolver) listPrefixes(ctx context.Context, prefix string) ([]string,
 		start := time.Now()
 		metrics.S3Requests.WithLabelValues("list").Inc()
 		page, err := paginator.NextPage(ctx)
-		metrics.S3Duration.WithLabelValues("list").Observe(float64(time.Since(start).Milliseconds()))
+		metrics.ObserveDuration(metrics.S3Duration.WithLabelValues("list"), time.Since(start))
 		if err != nil {
 			metrics.S3Errors.WithLabelValues("list").Inc()
 			return nil, err

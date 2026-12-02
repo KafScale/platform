@@ -423,7 +423,7 @@ func (s *Server) handlePreparedQuery(ctx context.Context, backend *pgproto3.Back
 			status = "error"
 		}
 		metrics.QueriesTotal.WithLabelValues("set", status).Inc()
-		metrics.QueryDuration.WithLabelValues("set", status).Observe(float64(time.Since(start).Milliseconds()))
+		metrics.ObserveDuration(metrics.QueryDuration.WithLabelValues("set", status), time.Since(start))
 		metrics.QueryRows.WithLabelValues("set").Add(float64(result.rows))
 		s.logger.Printf("query_complete type=set status=%s duration_ms=%d rows=%d segments=%d bytes=%d query=%q",
 			status,
@@ -449,7 +449,7 @@ func (s *Server) handlePreparedQuery(ctx context.Context, backend *pgproto3.Back
 		status = "error"
 	}
 	metrics.QueriesTotal.WithLabelValues(queryType, status).Inc()
-	metrics.QueryDuration.WithLabelValues(queryType, status).Observe(float64(time.Since(start).Milliseconds()))
+	metrics.ObserveDuration(metrics.QueryDuration.WithLabelValues(queryType, status), time.Since(start))
 	metrics.QueryRows.WithLabelValues(queryType).Add(float64(result.rows))
 	metrics.QuerySegments.Add(float64(result.segments))
 	metrics.QueryBytes.Add(float64(result.bytes))
@@ -570,7 +570,7 @@ func (s *Server) handleQuery(ctx context.Context, backend *pgproto3.Backend, que
 			status = "error"
 		}
 		metrics.QueriesTotal.WithLabelValues("catalog", status).Inc()
-		metrics.QueryDuration.WithLabelValues("catalog", status).Observe(float64(time.Since(start).Milliseconds()))
+		metrics.ObserveDuration(metrics.QueryDuration.WithLabelValues("catalog", status), time.Since(start))
 		metrics.QueryRows.WithLabelValues("catalog").Add(float64(result.rows))
 		s.logger.Printf("query_complete type=catalog status=%s duration_ms=%d rows=%d segments=%d bytes=%d query=%q",
 			status,
@@ -589,7 +589,7 @@ func (s *Server) handleQuery(ctx context.Context, backend *pgproto3.Backend, que
 			status = "error"
 		}
 		metrics.QueriesTotal.WithLabelValues("set", status).Inc()
-		metrics.QueryDuration.WithLabelValues("set", status).Observe(float64(time.Since(start).Milliseconds()))
+		metrics.ObserveDuration(metrics.QueryDuration.WithLabelValues("set", status), time.Since(start))
 		metrics.QueryRows.WithLabelValues("set").Add(float64(result.rows))
 		s.logger.Printf("query_complete type=set status=%s duration_ms=%d rows=%d segments=%d bytes=%d query=%q",
 			status,
@@ -605,7 +605,7 @@ func (s *Server) handleQuery(ctx context.Context, backend *pgproto3.Backend, que
 	parsed, err := kafsql.Parse(query)
 	if err != nil {
 		metrics.QueriesTotal.WithLabelValues("parse", "error").Inc()
-		metrics.QueryDuration.WithLabelValues("parse", "error").Observe(float64(time.Since(start).Milliseconds()))
+		metrics.ObserveDuration(metrics.QueryDuration.WithLabelValues("parse", "error"), time.Since(start))
 		s.logger.Printf("query_error type=parse err=%v query=%q", err, trimQuery(query))
 		return err
 	}
@@ -624,7 +624,7 @@ func (s *Server) handleQuery(ctx context.Context, backend *pgproto3.Backend, que
 	}
 
 	metrics.QueriesTotal.WithLabelValues(queryType, status).Inc()
-	metrics.QueryDuration.WithLabelValues(queryType, status).Observe(float64(time.Since(start).Milliseconds()))
+	metrics.ObserveDuration(metrics.QueryDuration.WithLabelValues(queryType, status), time.Since(start))
 	metrics.QueryRows.WithLabelValues(queryType).Add(float64(result.rows))
 	metrics.QuerySegments.Add(float64(result.segments))
 	metrics.QueryBytes.Add(float64(result.bytes))

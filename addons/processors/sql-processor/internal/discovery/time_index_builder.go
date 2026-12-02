@@ -127,7 +127,7 @@ func (b *TimeIndexBuilder) Build(ctx context.Context) error {
 			Body:        bytes.NewReader(footer),
 			ContentType: aws.String("application/octet-stream"),
 		})
-		metrics.S3Duration.WithLabelValues("put_time_index").Observe(float64(time.Since(start).Milliseconds()))
+		metrics.ObserveDuration(metrics.S3Duration.WithLabelValues("put_time_index"), time.Since(start))
 		if err != nil {
 			metrics.S3Errors.WithLabelValues("put_time_index").Inc()
 			return fmt.Errorf("put time index: %w", err)

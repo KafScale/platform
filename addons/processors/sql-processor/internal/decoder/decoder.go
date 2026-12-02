@@ -173,13 +173,13 @@ func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, erro
 	})
 	if err != nil {
 		d.metrics.errors.WithLabelValues(op).Inc()
-		d.metrics.duration.WithLabelValues(op).Observe(float64(time.Since(start).Milliseconds()))
+		metrics.ObserveDuration(d.metrics.duration.WithLabelValues(op), time.Since(start))
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(resp.Body)
-	d.metrics.duration.WithLabelValues(op).Observe(float64(time.Since(start).Milliseconds()))
+	metrics.ObserveDuration(d.metrics.duration.WithLabelValues(op), time.Since(start))
 	if err != nil {
 		d.metrics.errors.WithLabelValues(op).Inc()
 		return nil, err

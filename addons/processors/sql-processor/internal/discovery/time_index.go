@@ -125,7 +125,7 @@ func (r *timeIndexReader) readFooter(ctx context.Context, key string) (timeIndex
 		Key:    aws.String(key),
 		Range:  aws.String(fmt.Sprintf("bytes=-%d", timeIndexFooterSize)),
 	})
-	metrics.S3Duration.WithLabelValues("get_time_index").Observe(float64(time.Since(start).Milliseconds()))
+	metrics.ObserveDuration(metrics.S3Duration.WithLabelValues("get_time_index"), time.Since(start))
 	if err != nil {
 		metrics.S3Errors.WithLabelValues("get_time_index").Inc()
 		return timeIndexFooter{}, err
