@@ -274,7 +274,7 @@ func TestSegmentReadKeysHaveDefaultsAndEnvOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Query.ReadConcurrency != 4 || cfg.Query.MaxParallelReads != 32 || cfg.SegmentCache.MaxBytes != 256<<20 || cfg.SegmentCache.MaxSegmentBytes != 32<<20 {
+	if cfg.Query.ReadConcurrency != 8 || cfg.Query.MaxParallelReads != 32 || cfg.SegmentCache.MaxBytes != 256<<20 || cfg.SegmentCache.MaxSegmentBytes != 32<<20 {
 		t.Fatalf("defaults: read_concurrency %d, max_parallel_reads %d, max_bytes %d, max_segment_bytes %d", cfg.Query.ReadConcurrency, cfg.Query.MaxParallelReads, cfg.SegmentCache.MaxBytes, cfg.SegmentCache.MaxSegmentBytes)
 	}
 	t.Setenv("KAFSQL_QUERY_READ_CONCURRENCY", "6")

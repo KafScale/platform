@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	defaultReadConcurrency  = 4
+	defaultReadConcurrency  = 8
 	defaultMaxParallelReads = 32
 )
 

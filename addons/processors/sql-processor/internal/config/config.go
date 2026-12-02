@@ -290,7 +290,7 @@ func applyDefaults(cfg *Config) {
 		cfg.Metadata.Snapshot.Key = "/kafscale/metadata/snapshot"
 	}
 	if cfg.Query.ReadConcurrency <= 0 {
-		cfg.Query.ReadConcurrency = 4
+		cfg.Query.ReadConcurrency = 8
 	}
 	if cfg.Query.MaxParallelReads <= 0 {
 		cfg.Query.MaxParallelReads = 32

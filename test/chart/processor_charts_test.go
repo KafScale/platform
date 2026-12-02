@@ -921,7 +921,7 @@ func TestSQLProcessorChartConfigCarriesTheSegmentReadKeys(t *testing.T) {
 		}
 	}
 	query, _ := rendered["query"].(map[string]any)
-	for key, want := range map[string]float64{"read_concurrency": 4, "max_parallel_reads": 32} {
+	for key, want := range map[string]float64{"read_concurrency": 8, "max_parallel_reads": 32} {
 		if got, ok := query[key].(float64); !ok || got != want {
 			t.Errorf("rendered query.%s = %v, want %v", key, query[key], want)
 		}

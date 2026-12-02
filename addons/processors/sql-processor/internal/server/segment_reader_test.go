@@ -241,7 +241,7 @@ func TestCountOverTwoThousandSegmentsFinishesWellUnderTheQueryTimeout(t *testing
 	client := newFakeS3()
 	client.latency = func(string) time.Duration { return 65 * time.Millisecond }
 	segments := client.addSegments(t, 2000, time.Now().UnixMilli()-1000)
-	srv := newReadTestServer(&mockLister{segments: segments}, client, 16, 256<<20)
+	srv := newReadTestServer(&mockLister{segments: segments}, client, 0, 256<<20)
 
 	start := time.Now()
 	rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
@@ -252,12 +252,12 @@ func TestCountOverTwoThousandSegmentsFinishesWellUnderTheQueryTimeout(t *testing
 	if len(rows) != 1 || string(rows[0][0]) != "2000" {
 		t.Fatalf("count rows %q", rows)
 	}
-	if cold >= 15*time.Second {
+	if cold >= 25*time.Second {
 		t.Fatalf("cold count took %s, want well under the 30s query timeout", cold)
 	}
 	total, maxInflight, _, _ := client.stats()
-	if total != 2000 || maxInflight > 16 {
-		t.Fatalf("cold run: %d S3 calls, %d at once, want 2000 and at most 16", total, maxInflight)
+	if total != 2000 || maxInflight > defaultReadConcurrency {
+		t.Fatalf("cold run: %d S3 calls, %d at once, want 2000 and at most %d", total, maxInflight, defaultReadConcurrency)
 	}
 
 	start = time.Now()

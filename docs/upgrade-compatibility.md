@@ -130,7 +130,7 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   dashboards and alerts to the new names, and divide millisecond thresholds by
   1000. The query histogram has buckets up to 300 seconds.
 - The SQL processor reads up to `query.read_concurrency` segments of a query at
-  a time (default 4, `KAFSQL_QUERY_READ_CONCURRENCY`), starting with one and
+  a time (default 8, `KAFSQL_QUERY_READ_CONCURRENCY`), starting with one and
   doubling. All queries share a read-ahead limit, `query.max_parallel_reads`
   (default 32, `KAFSQL_QUERY_MAX_PARALLEL_READS`). It also keeps downloaded
   segments in a cache of `segment_cache.max_bytes` (default 256 MiB,

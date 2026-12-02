@@ -87,5 +87,5 @@ query:
   max_concurrent: 20
   queue_size: 50
   queue_timeout_seconds: 10
-  read_concurrency: 4
+  read_concurrency: 8
   max_parallel_reads: 32

@@ -137,7 +137,7 @@ query:
   max_concurrent: 20
   queue_size: 50
   queue_timeout_seconds: 10
-  read_concurrency: 4
+  read_concurrency: 8
   max_parallel_reads: 32
 
 result_cache:
@@ -231,7 +231,7 @@ Guardrails:
 - `query.timeout_seconds` cancels slow queries.
 - `query.max_concurrent` + queue settings cap concurrent work.
 - `query.read_concurrency` caps how many segments one query downloads and
-  decodes at a time (default 4), and `query.max_parallel_reads` caps the
+  decodes at a time (default 8), and `query.max_parallel_reads` caps the
   read-ahead of all queries together (default 32). See Segment Reads.
 
 EXPLAIN provides best-effort estimates using segment sizes and any available
@@ -353,7 +353,7 @@ the footer reads of segments it has seen.
 ## Segment Reads
 
 A query downloads and decodes up to `query.read_concurrency` segments at a time
-(default 4, `KAFSQL_QUERY_READ_CONCURRENCY`). It starts with one segment and
+(default 8, `KAFSQL_QUERY_READ_CONCURRENCY`). It starts with one segment and
 doubles the number it reads ahead as segments are consumed, up to that limit,
 so a query with a small `LIMIT` that the first segment satisfies reads one
 segment, not a full window. Rows still come back in segment order, so `LIMIT`,
@@ -383,7 +383,7 @@ use, and up to 52 GiB if every segment decodes to the full 1 GiB budget. Lower
 `max_parallel_reads` or `max_decompressed_bytes` if segments are large and
 memory is tight. To read faster, raise `read_concurrency` for the topics you
 scan most: at 65 ms per segment read, a cold scan of 2000 segments takes about
-32 s at 4 reads at a time and about 8 s at 16.
+16 s at the default of 8, and about 8 s at 16.
 
 Downloaded segments are kept in memory for later queries. The segment cache
 holds at most `segment_cache.max_bytes` of segment data (default 256 MiB,
