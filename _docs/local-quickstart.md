@@ -2,8 +2,9 @@
 layout: doc
 title: "Try KafScale locally"
 permalink: /local-quickstart/
-nav_title: "Try KafScale locally"
-nav_order: 1
+nav_title: Try KafScale locally
+nav_order: 20
+nav_group: Get started
 ---
 
 <!--

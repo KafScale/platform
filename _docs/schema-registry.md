@@ -4,7 +4,8 @@ title: "KafScale Schema Registry: Built-in Registry and Migration"
 description: "Run the built-in Confluent-compatible schema registry, move schemas into it and configure compatibility."
 permalink: /schema-registry/
 nav_title: Schema Registry
-nav_order: 6
+nav_order: 150
+nav_group: Use it
 ---
 
 <!--

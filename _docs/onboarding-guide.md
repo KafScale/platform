@@ -3,8 +3,9 @@ layout: doc
 title: "KafScale Onboarding Guide: Clients to Stream Processing"
 description: Progressive tutorial from basic Kafka clients to stream processing with KafScale.
 permalink: /onboarding-guide/
-nav_title: Onboarding Guide
-nav_order: 4
+nav_title: Onboarding guide
+nav_order: 60
+nav_group: Get started
 ---
 
 <!--

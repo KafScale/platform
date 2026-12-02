@@ -4,7 +4,8 @@ title: "KafScale Development Guide: Build and Test Locally"
 description: How to build, test, and contribute to KafScale locally.
 permalink: /development/
 nav_title: Development
-nav_order: 10
+nav_order: 730
+nav_group: Project
 ---
 
 <!--

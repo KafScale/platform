@@ -4,8 +4,8 @@ title: "KafScale Ops API v1: Admin Operations"
 description: Kafka admin APIs exposed by KafScale to support operator workflows.
 permalink: /ops-api/
 nav_title: Ops API
-nav_order: 3
-nav_group: References
+nav_order: 510
+nav_group: Reference
 ---
 
 <!--

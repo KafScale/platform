@@ -4,8 +4,8 @@ title: "KafScale Protocol Compatibility: Kafka APIs"
 description: Supported Kafka protocol versions, API keys, and internal gRPC surfaces.
 permalink: /protocol/
 nav_title: Protocol
-nav_order: 2
-nav_group: References
+nav_order: 500
+nav_group: Reference
 ---
 
 <!--

@@ -4,7 +4,8 @@ title: "KafScale Roadmap: Shipped Work and Open Gaps"
 description: Completed milestones, current work, and what is planned next.
 permalink: /roadmap/
 nav_title: Roadmap
-nav_order: 8
+nav_order: 710
+nav_group: Project
 ---
 
 <!--

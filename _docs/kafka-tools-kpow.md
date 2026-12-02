@@ -4,7 +4,7 @@ title: "How to work with Kpow and KafScale"
 description: "Get the free Kpow Community Edition Kafka UI running against KafScale v2.2.0. Docker setup with an env file, mTLS, and a short video."
 permalink: /kafka-tools/kpow/
 nav_title: Kpow
-nav_order: 4
+nav_order: 140
 nav_group: Kafka tools
 schema:
   "@type": TechArticle

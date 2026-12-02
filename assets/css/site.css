@@ -466,9 +466,27 @@ pre.highlight {
   min-width: 0;
 }
 
+.content-inner,
+.doc-shell,
 .doc-content {
   max-width: 100%;
   min-width: 0;
+}
+
+.doc-content {
+  overflow-wrap: anywhere;
+}
+
+.doc-content .table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 1rem 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+.doc-content .table-wrap > table {
+  margin: 0;
+  width: 100%;
 }
 
 .doc-shell {
@@ -596,6 +614,35 @@ pre.highlight {
   padding: 0.2rem 0 0.3rem 0.4rem;
 }
 
+.doc-sidebar-subgroup {
+  margin-top: 0.15rem;
+  border-top: 0;
+  padding-top: 0;
+}
+
+.doc-sidebar-subgroup .doc-sidebar-group-title {
+  text-transform: none;
+  letter-spacing: 0.02em;
+  font-size: 0.8rem;
+  color: var(--text);
+}
+
+.doc-sidebar-collapse > summary.doc-sidebar-title {
+  list-style: none;
+  cursor: default;
+  pointer-events: none;
+}
+
+.doc-sidebar-collapse > summary.doc-sidebar-title::-webkit-details-marker,
+.doc-sidebar-collapse > summary.doc-sidebar-title::marker {
+  display: none;
+}
+
+/* Beat the user-agent rule that hides children of a closed <details>. */
+.doc-sidebar-collapse:not([open]) > .doc-sidebar-nav {
+  display: grid;
+}
+
 .doc-content h1,
 .doc-content h2,
 .doc-content h3 {
@@ -617,6 +664,13 @@ pre.highlight {
   box-shadow: none;
   max-width: 100%;
   min-width: 0;
+  overflow-x: auto;
+}
+
+.doc-content pre {
+  overflow-x: auto;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .doc-content code {
@@ -628,6 +682,9 @@ pre.highlight {
   border: 1px solid rgba(14, 165, 233, 0.2);
   border-radius: 8px;
   padding: 0.1rem 0.35rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
 }
 
 .doc-content table {
@@ -641,6 +698,21 @@ pre.highlight {
   border-bottom: 1px solid var(--border);
   padding: 0.6rem 0.4rem;
   text-align: left;
+  overflow-wrap: break-word;
+  vertical-align: top;
+}
+
+.doc-content th:first-child,
+.doc-content td:first-child {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.doc-content th:first-child code,
+.doc-content td:first-child code {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .diagram {
@@ -1077,6 +1149,16 @@ pre.highlight {
   opacity: 0.8;
 }
 
+@media (max-width: 1100px) {
+  .doc-shell {
+    grid-template-columns: 220px minmax(0, 1fr);
+  }
+
+  .doc-toc {
+    display: none;
+  }
+}
+
 @media (max-width: 960px) {
   .site-nav {
     grid-template-columns: auto 1fr auto auto;
@@ -1115,20 +1197,46 @@ pre.highlight {
   }
 
   .doc-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .doc-sidebar {
     position: static;
-    order: 2;
+    order: -1;
   }
 
   .doc-content {
-    order: 1;
+    order: 0;
   }
 
   .doc-toc {
     display: none;
+  }
+
+  .doc-sidebar-collapse > summary.doc-sidebar-title {
+    cursor: pointer;
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0;
+  }
+
+  .doc-sidebar-collapse > summary.doc-sidebar-title::after {
+    content: "+";
+    color: var(--muted);
+  }
+
+  .doc-sidebar-collapse[open] > summary.doc-sidebar-title::after {
+    content: "-";
+  }
+
+  .doc-sidebar-collapse:not([open]) > .doc-sidebar-nav {
+    display: none;
+  }
+
+  .doc-sidebar-collapse[open] .doc-sidebar-title {
+    margin-bottom: 0.75rem;
   }
 }
 

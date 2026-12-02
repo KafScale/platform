@@ -62,38 +62,44 @@ SKIP = {
     "docs/media/videos/README.md": "persona video tape notes, not a docs page",
 }
 
+# Sidebar groups are rendered from _data/docs_groups.yml. This script
+# keeps existing front matter when the site page already exists, so
+# nav_group and nav_order set on gh-pages are not overwritten. The
+# values below are used only when a page is created for the first time.
 NEW_FRONT = {
     "docs/schema-registry.md": {
         "title": "KafScale Schema Registry: Built-in Registry and Migration",
         "description": "Run the built-in Confluent-compatible schema registry, move schemas into it and configure compatibility.",
         "nav_title": "Schema Registry",
-        "nav_order": "6",
+        "nav_order": "150",
+        "nav_group": "Use it",
     },
     "docs/upgrade-compatibility.md": {
         "title": "KafScale Upgrade and Compatibility Guide",
         "description": "Compatibility boundaries and migration steps for upgrading KafScale.",
         "nav_title": "Upgrade guide",
-        "nav_order": "8",
+        "nav_order": "610",
         "nav_group": "Releases",
     },
     "CONTRIBUTING.md": {
         "title": "KafScale Contributing: Setup, Tests, and Pull Requests",
         "description": "Development setup, testing, and PR process for KafScale.",
         "nav_title": "Contributing",
-        "nav_order": "11",
+        "nav_order": "740",
+        "nav_group": "Project",
     },
     "addons/processors/iceberg-processor/README.md": {
         "title": "KafScale Iceberg Processor: Table Sink Addon",
         "description": "Deploy and operate the Iceberg processor addon.",
         "nav_title": "Iceberg",
-        "nav_order": "1",
+        "nav_order": "170",
         "nav_group": "Processors",
     },
     "addons/processors/sql-processor/README.md": {
         "title": "KafScale SQL Processor: KAFSQL Addon",
         "description": "Deploy and operate the KAFSQL processor addon.",
         "nav_title": "SQL",
-        "nav_order": "2",
+        "nav_order": "160",
         "nav_group": "Processors",
     },
 }
@@ -215,7 +221,7 @@ def new_front(rel, link):
             "title": f"KafScale Release v{v}",
             "description": f"Release notes for KafScale v{v}.",
             "nav_title": f"v{v}",
-            "nav_order": "99",
+            "nav_order": "615",
             "nav_group": "Releases",
         }
     lines = ["---", "layout: doc"]

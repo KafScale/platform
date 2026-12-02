@@ -4,7 +4,8 @@ title: "Migrate from WarpStream to KafScale"
 description: Move topics from WarpStream to KafScale with a kaf-mirror dual run and a planned cutover. Includes what KafScale does not support.
 permalink: /migrate-from-warpstream/
 nav_title: Migrate from WarpStream
-nav_order: 11
+nav_order: 410
+nav_group: How-to
 ---
 
 # Migrate from WarpStream

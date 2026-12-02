@@ -4,8 +4,8 @@ title: "KafScale Grafana Dashboards: Broker Overview"
 description: "Import the broker dashboard and the metrics it shows."
 permalink: /grafana/
 nav_title: Grafana
-nav_order: 11
-nav_group: References
+nav_order: 350
+nav_group: Run it
 ---
 
 <!--

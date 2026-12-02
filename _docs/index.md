@@ -4,7 +4,8 @@ title: "KafScale Documentation: Stateless Kafka on S3"
 description: Guides, reference, and architecture docs for KafScale.
 permalink: /docs/
 nav_title: Overview
-nav_order: 1
+nav_order: 10
+nav_group: Get started
 ---
 
 # Docs
@@ -15,68 +16,59 @@ KafScale keeps brokers stateless and moves processing into add-on services, so y
 
 ## Get started
 
-- [Project overview](/overview/)
-- [Try it locally](/local-quickstart/)
+- [Try KafScale locally](/local-quickstart/)
+- [Quickstart on Kubernetes](/quickstart/)
+- [Connect your S3](/s3-connection/)
 - [Install the CLI](/cli-install/)
-- [Quickstart](/quickstart/)
+- [Onboarding guide](/onboarding-guide/): E10–E50 progressive tutorial
+
+## Use it
+
 - [User guide](/user-guide/)
-- [v2.2.0 release notes](/releases/v2.2.0/)
-- [Onboarding Guide](/onboarding-guide/): E10–E50 progressive tutorial
-- [Architecture](/architecture/)
+- Kafka tools: [Overview](/kafka-tools/), [Kafka CLI](/kafka-tools/kafka-cli/), [kcat](/kafka-tools/kcat/), [Kpow](/kafka-tools/kpow/)
+- [Schema Registry](/schema-registry/)
+- <span id="processors"></span>Processors: [SQL](/processors/sql/), [Iceberg](/processors/iceberg/)
+- Large files: [LFS proxy](/lfs-proxy/), [Helm](/lfs-helm/), [SDKs](/lfs-sdks/), [Demos](/lfs-demos/)
 
-## Configure and operate
+## Run it
 
-- [Environment variable index](/operations/#environment-variable-index)
-- [MCP](/ops-mcp/)
 - [Operations](/operations/)
-- [Schema registry](/schema-registry/)
 - [Security](/security/)
+- [mTLS authentication](/kafka-authentication/)
+- [Latency and batching](/latency/)
+- [Metrics](/metrics/)
+- [Grafana](/grafana/)
+- [S3 health](/s3-health/)
+- [MCP](/ops-mcp/)
 
 ## How-to
 
-- [How to run KafScale on Cloudflare R2](/howto/cloudflare-r2/): 10 GB of storage free each month and no egress fees
-
-## Kafka tools
-
-- [How to work with Kafka tools and KafScale](/kafka-tools/): what tools see and which admin APIs work
-- [Kafka CLI](/kafka-tools/kafka-cli/)
-- [kcat](/kafka-tools/kcat/)
-- [Kpow](/kafka-tools/kpow/)
+- [Cloudflare R2](/howto/cloudflare-r2/): 10 GB of storage free each month and no egress fees
+- [Migrate from WarpStream](/migrate-from-warpstream/)
 - [Bento](/bento/)
 
 ## Reference
 
 - [Protocol](/protocol/)
 - [Ops API](/ops-api/)
-- [Metrics](/metrics/)
-- [Grafana](/grafana/)
-- [Latency and batching](/latency/)
-- [Benchmarks](/benchmarks/)
-- [Installing with Helm](/operations/#installing-with-helm)
 - [Storage format](/storage-format/)
 - [Storage layer](/storage/)
-- [S3 health](/s3-health/)
-- [Upgrade guide](/upgrade-compatibility/)
+- [Benchmarks](/benchmarks/)
+
+## Releases
+
 - [Release notes](/releases/)
-
-## Large File Support (LFS)
-
-- [LFS Proxy](/lfs-proxy/): claim-check proxy for large binary payloads via S3 and Kafka
-- [LFS Helm Deployment](/lfs-helm/): Kubernetes deployment and configuration
-- [LFS Client SDKs](/lfs-sdks/): Java, Python, JS, and browser SDKs
-- [LFS Demos](/lfs-demos/): runnable demos from local IDoc processing to full Kubernetes pipelines
-
-## Processors
-
-- [Iceberg Processor](/processors/iceberg/)
-- [SQL Processor (KAFSQL)](/processors/sql/)
+- [Upgrade guide](/upgrade-compatibility/)
+- [v2.2.0](/releases/v2.2.0/)
+- [v2.1.0](/releases/v2.1.0/)
+- [v2.0.1](/releases/v2.0.1/)
 
 ## Project
 
+- [Philosophy](/overview/)
 - [Roadmap](/roadmap/)
 - [FAQ](/faq/)
-- [Comparison](/comparison/)
-- [Rationale](/rationale/)
-- [Supported storage](/supported/)
 - [Development](/development/)
 - [Contributing](/contributing/)
+
+Also on the site: [Architecture](/architecture/), a [comparison](/comparison/) with other platforms, the [rationale](/rationale/), and [supported storage](/supported/).

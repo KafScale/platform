@@ -3,9 +3,9 @@ layout: doc
 title: "KafScale LFS Client SDKs: Java, Python, and JavaScript"
 description: Multi-language SDKs for producing and consuming large files via KafScale LFS.
 permalink: /lfs-sdks/
-nav_title: LFS SDKs
-nav_order: 3
-nav_group: LFS
+nav_title: SDKs
+nav_order: 200
+nav_group: Large files
 ---
 
 <!--

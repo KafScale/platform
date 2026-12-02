@@ -4,7 +4,7 @@ title: "KafScale SQL Processor: KAFSQL Addon"
 description: Deploy and operate the KAFSQL processor addon.
 permalink: /processors/sql/
 nav_title: SQL
-nav_order: 2
+nav_order: 160
 nav_group: Processors
 ---
 

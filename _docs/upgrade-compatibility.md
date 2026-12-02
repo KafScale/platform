@@ -4,7 +4,7 @@ title: "KafScale Upgrade and Compatibility Guide"
 description: "Compatibility boundaries and migration steps for upgrading KafScale."
 permalink: /upgrade-compatibility/
 nav_title: Upgrade guide
-nav_order: 8
+nav_order: 610
 nav_group: Releases
 ---
 

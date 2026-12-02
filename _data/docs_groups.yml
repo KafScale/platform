@@ -1,0 +1,20 @@
+# Sidebar group list for docs pages. This file lives only on gh-pages
+# and is not overwritten when docs are synced from main.
+# Page membership and order come from nav_group and nav_order in each
+# page's front matter. Subgroup titles match nav_group on those pages.
+groups:
+  - title: Get started
+    default_open: true
+  - title: Use it
+    subgroups:
+      - title: Kafka tools
+      - title: Processors
+      - title: Large files
+  - title: Run it
+  - title: How-to
+  - title: Reference
+  - title: Releases
+    # Show only the newest version pages, by nav_order, plus Release notes
+    # and the Upgrade guide. Older notes stay on the release notes page.
+    latest_releases: 3
+  - title: Project

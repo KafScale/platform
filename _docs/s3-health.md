@@ -3,9 +3,9 @@ layout: doc
 title: "KafScale S3 Health States: Metrics and Alerts"
 description: Definitions, metrics, and alert thresholds for KafScale S3 health state transitions.
 permalink: /s3-health/
-nav_title: S3 Health
-nav_order: 7
-nav_group: References
+nav_title: S3 health
+nav_order: 360
+nav_group: Run it
 ---
 
 # S3 Health States

@@ -4,7 +4,8 @@ title: "KafScale Operations Guide: Production Clusters"
 description: "Production operations guidance: monitoring, scaling, backups, upgrades, and troubleshooting for KafScale."
 permalink: /operations/
 nav_title: Operations
-nav_order: 6
+nav_order: 300
+nav_group: Run it
 ---
 
 <!--

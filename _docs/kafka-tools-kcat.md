@@ -4,7 +4,7 @@ title: "How to work with kcat and KafScale"
 description: "Produce, consume and list metadata on KafScale v2.2.0 with kcat (formerly kafkacat). Copy-paste commands for keys, headers, consumer groups, offset lookups by time and mTLS with a config file."
 permalink: /kafka-tools/kcat/
 nav_title: kcat
-nav_order: 3
+nav_order: 130
 nav_group: Kafka tools
 schema:
   "@type": TechArticle

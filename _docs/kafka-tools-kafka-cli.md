@@ -4,7 +4,7 @@ title: "How to work with the Kafka CLI and KafScale"
 description: "Use kafka-topics, kafka-console-producer, kafka-console-consumer, kafka-consumer-groups, kafka-configs and kafka-get-offsets with KafScale, over plaintext or mTLS, with copy-paste commands for KafScale v2.2.0."
 permalink: /kafka-tools/kafka-cli/
 nav_title: Kafka CLI
-nav_order: 2
+nav_order: 120
 nav_group: Kafka tools
 schema:
   "@type": TechArticle
