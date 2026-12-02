@@ -900,3 +900,44 @@ func TestSQLProcessorChartConfigCarriesTheDiscoveryCacheKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLProcessorChartConfigCarriesTheSegmentReadKeys(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	data := helmTemplateProcessor(t, c.dir)
+	var rendered map[string]any
+	for _, doc := range splitYAML(data) {
+		var cm corev1.ConfigMap
+		if err := yaml.Unmarshal(doc, &cm); err == nil && cm.Kind == "ConfigMap" && cm.Data["config.yaml"] != "" {
+			if err := yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &rendered); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cache, _ := rendered["segment_cache"].(map[string]any)
+	for key, want := range map[string]float64{"max_bytes": 268435456, "max_segment_bytes": 33554432} {
+		if got, ok := cache[key].(float64); !ok || got != want {
+			t.Errorf("rendered segment_cache.%s = %v, want %v", key, cache[key], want)
+		}
+	}
+	query, _ := rendered["query"].(map[string]any)
+	if got, ok := query["read_concurrency"].(float64); !ok || got != 16 {
+		t.Errorf("rendered query.read_concurrency = %v, want 16", query["read_concurrency"])
+	}
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(c.guide), "config", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reference map[string]any
+	if err := yaml.Unmarshal(raw, &reference); err != nil {
+		t.Fatal(err)
+	}
+	for _, section := range []string{"segment_cache", "query"} {
+		got, _ := rendered[section].(map[string]any)
+		for key := range reference[section].(map[string]any) {
+			if _, ok := got[key]; !ok {
+				t.Errorf("config/config.yaml %s.%s is missing from the chart config", section, key)
+			}
+		}
+	}
+}

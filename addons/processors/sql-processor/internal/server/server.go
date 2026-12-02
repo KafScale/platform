@@ -1451,6 +1451,7 @@ func (s *Server) handleSelect(ctx context.Context, backend *pgproto3.Backend, pa
 	if err != nil {
 		return queryResult{}, err
 	}
+	s.retainCachedSegments(dec, []string{parsed.Topic}, segments)
 
 	timeMin := parsed.TsMin
 	timeMax := parsed.TsMax
@@ -1495,19 +1496,11 @@ func (s *Server) handleSelect(ctx context.Context, backend *pgproto3.Backend, pa
 	}
 
 	sent := 0
-	segmentsScanned := 0
 	bytesScanned := int64(0)
+	limitReached := false
 	var rows []rowResult
 	var tailRows []rowResult
-	for _, segment := range candidates {
-		if err := ctx.Err(); err != nil {
-			return queryResult{}, err
-		}
-		segmentsScanned++
-		records, err := dec.Decode(ctx, segment.SegmentKey, segment.IndexKey, segment.Topic, segment.Partition)
-		if err != nil {
-			return queryResult{}, err
-		}
+	segmentsScanned, err := scanSegments(ctx, dec, candidates, s.readConcurrency(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			if timeMin != nil && record.Timestamp < *timeMin {
 				continue
@@ -1535,14 +1528,22 @@ func (s *Server) handleSelect(ctx context.Context, backend *pgproto3.Backend, pa
 				continue
 			}
 			if err := s.send(backend, collector, &pgproto3.DataRow{Values: row.values}); err != nil {
-				return queryResult{}, err
+				return false, err
 			}
 			sent++
 			if sent >= limit {
-				_ = s.send(backend, collector, &pgproto3.CommandComplete{CommandTag: commandTag(sent)})
-				return queryResult{rows: sent, segments: segmentsScanned, bytes: bytesScanned}, nil
+				limitReached = true
+				return false, nil
 			}
 		}
+		return true, nil
+	})
+	if err != nil {
+		return queryResult{}, err
+	}
+	if limitReached {
+		_ = s.send(backend, collector, &pgproto3.CommandComplete{CommandTag: commandTag(sent)})
+		return queryResult{rows: sent, segments: segmentsScanned, bytes: bytesScanned}, nil
 	}
 
 	if parsed.OrderBy != "" {
@@ -1866,17 +1867,8 @@ func (s *Server) handleAggregateSelect(ctx context.Context, backend *pgproto3.Ba
 	}
 
 	groups := make(map[string]*groupState)
-	segmentsScanned := 0
 	bytesScanned := int64(0)
-	for _, segment := range segments {
-		if err := ctx.Err(); err != nil {
-			return queryResult{}, err
-		}
-		segmentsScanned++
-		records, err := dec.Decode(ctx, segment.SegmentKey, segment.IndexKey, segment.Topic, segment.Partition)
-		if err != nil {
-			return queryResult{}, err
-		}
+	segmentsScanned, err := scanSegments(ctx, dec, segments, s.readConcurrency(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			if timeMin != nil && record.Timestamp < *timeMin {
 				continue
@@ -1911,6 +1903,10 @@ func (s *Server) handleAggregateSelect(ctx context.Context, backend *pgproto3.Ba
 				updateAgg(&state.Aggs[i], spec, rowCtx)
 			}
 		}
+		return true, nil
+	})
+	if err != nil {
+		return queryResult{}, err
 	}
 
 	groupKeys := make([]string, 0, len(groups))
@@ -2441,6 +2437,7 @@ func (s *Server) handleJoinSelect(ctx context.Context, backend *pgproto3.Backend
 	if err != nil {
 		return queryResult{}, err
 	}
+	s.retainCachedSegments(dec, []string{parsed.Topic, parsed.JoinTopic}, segments)
 
 	timeMin := parsed.TsMin
 	timeMax := parsed.TsMax
@@ -2558,21 +2555,24 @@ type joinRecord struct {
 func (s *Server) loadRecords(ctx context.Context, dec decoder.Decoder, segments []discovery.SegmentRef, topic string) ([]joinRecord, int64, error) {
 	out := make([]joinRecord, 0)
 	bytesScanned := int64(0)
+	matching := make([]discovery.SegmentRef, 0, len(segments))
 	for _, segment := range segments {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
+		if segment.Topic == topic {
+			matching = append(matching, segment)
 		}
-		if segment.Topic != topic {
-			continue
-		}
-		records, err := dec.Decode(ctx, segment.SegmentKey, segment.IndexKey, segment.Topic, segment.Partition)
-		if err != nil {
-			return nil, 0, err
-		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	_, err := scanSegments(ctx, dec, matching, s.readConcurrency(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			bytesScanned += int64(len(record.Key) + len(record.Value))
 			out = append(out, joinRecord{Record: record, SegmentKey: segment.SegmentKey})
 		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 	return out, bytesScanned, nil
 }

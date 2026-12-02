@@ -34,6 +34,7 @@ type Config struct {
 	Metadata       MetaConfig           `yaml:"metadata"`
 	Query          QueryConfig          `yaml:"query"`
 	DiscoveryCache DiscoveryCacheConfig `yaml:"discovery_cache"`
+	SegmentCache   SegmentCacheConfig   `yaml:"segment_cache"`
 	Manifest       ManifestConfig       `yaml:"discovery_manifest"`
 	TimeIndex      TimeIndexConfig      `yaml:"time_index"`
 	Proxy          ProxyConfig          `yaml:"proxy"`
@@ -112,6 +113,12 @@ type QueryConfig struct {
 	MaxConcurrent        int   `yaml:"max_concurrent"`
 	QueueSize            int   `yaml:"queue_size"`
 	QueueTimeoutSec      int   `yaml:"queue_timeout_seconds"`
+	ReadConcurrency      int   `yaml:"read_concurrency"`
+}
+
+type SegmentCacheConfig struct {
+	MaxBytes        int64 `yaml:"max_bytes"`
+	MaxSegmentBytes int64 `yaml:"max_segment_bytes"`
 }
 
 type DiscoveryCacheConfig struct {
@@ -281,6 +288,15 @@ func applyDefaults(cfg *Config) {
 	if cfg.Metadata.Snapshot.Key == "" {
 		cfg.Metadata.Snapshot.Key = "/kafscale/metadata/snapshot"
 	}
+	if cfg.Query.ReadConcurrency <= 0 {
+		cfg.Query.ReadConcurrency = 16
+	}
+	if cfg.SegmentCache.MaxBytes == 0 {
+		cfg.SegmentCache.MaxBytes = 256 << 20
+	}
+	if cfg.SegmentCache.MaxSegmentBytes <= 0 {
+		cfg.SegmentCache.MaxSegmentBytes = 32 << 20
+	}
 	if cfg.DiscoveryCache.TTLSeconds == 0 {
 		cfg.DiscoveryCache.TTLSeconds = 60
 	}
@@ -366,6 +382,9 @@ func applyEnvOverrides(cfg *Config) {
 	setInt(&cfg.Query.MaxConcurrent, "KAFSQL_QUERY_MAX_CONCURRENT")
 	setInt(&cfg.Query.QueueSize, "KAFSQL_QUERY_QUEUE_SIZE")
 	setInt(&cfg.Query.QueueTimeoutSec, "KAFSQL_QUERY_QUEUE_TIMEOUT_SECONDS")
+	setInt(&cfg.Query.ReadConcurrency, "KAFSQL_QUERY_READ_CONCURRENCY")
+	setInt64(&cfg.SegmentCache.MaxBytes, "KAFSQL_SEGMENT_CACHE_MAX_BYTES")
+	setInt64(&cfg.SegmentCache.MaxSegmentBytes, "KAFSQL_SEGMENT_CACHE_MAX_SEGMENT_BYTES")
 
 	setInt(&cfg.DiscoveryCache.TTLSeconds, "KAFSQL_DISCOVERY_CACHE_TTL_SECONDS")
 	setInt(&cfg.DiscoveryCache.MaxEntries, "KAFSQL_DISCOVERY_CACHE_MAX_ENTRIES")

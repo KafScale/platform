@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,11 +41,14 @@ func (m *mockLister) ListCompleted(ctx context.Context) ([]discovery.SegmentRef,
 }
 
 type mockDecoder struct {
+	mu      sync.Mutex
 	records map[string][]decoder.Record
 	keys    []string
 }
 
 func (m *mockDecoder) Decode(ctx context.Context, segmentKey, indexKey string, topic string, partition int32) ([]decoder.Record, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.keys = append(m.keys, segmentKey)
 	return m.records[segmentKey], nil
 }

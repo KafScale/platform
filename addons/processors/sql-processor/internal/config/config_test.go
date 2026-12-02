@@ -267,3 +267,24 @@ func TestLoadRejectsAnUnreadableUpstreamTLSSetting(t *testing.T) {
 		t.Fatal("a CA file without upstream TLS must fail")
 	}
 }
+
+func TestSegmentReadKeysHaveDefaultsAndEnvOverrides(t *testing.T) {
+	path := writeTempConfig(t, []byte("s3:\n  bucket: test-bucket\n"))
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Query.ReadConcurrency != 16 || cfg.SegmentCache.MaxBytes != 256<<20 || cfg.SegmentCache.MaxSegmentBytes != 32<<20 {
+		t.Fatalf("defaults: read_concurrency %d, max_bytes %d, max_segment_bytes %d", cfg.Query.ReadConcurrency, cfg.SegmentCache.MaxBytes, cfg.SegmentCache.MaxSegmentBytes)
+	}
+	t.Setenv("KAFSQL_QUERY_READ_CONCURRENCY", "4")
+	t.Setenv("KAFSQL_SEGMENT_CACHE_MAX_BYTES", "-1")
+	t.Setenv("KAFSQL_SEGMENT_CACHE_MAX_SEGMENT_BYTES", "2048")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Query.ReadConcurrency != 4 || cfg.SegmentCache.MaxBytes != -1 || cfg.SegmentCache.MaxSegmentBytes != 2048 {
+		t.Fatalf("env: read_concurrency %d, max_bytes %d, max_segment_bytes %d", cfg.Query.ReadConcurrency, cfg.SegmentCache.MaxBytes, cfg.SegmentCache.MaxSegmentBytes)
+	}
+}

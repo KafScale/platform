@@ -45,6 +45,7 @@ type SegmentRef struct {
 	IndexKey     string
 	SizeBytes    int64
 	LastModified time.Time
+	ETag         string
 	MinOffset    *int64
 	MaxOffset    *int64
 	MinTimestamp *int64
@@ -202,6 +203,7 @@ func (l *s3Lister) list(ctx context.Context, prefixes []string, want map[string]
 			IndexKey:     entry.indexKey,
 			SizeBytes:    entry.kfsSize,
 			LastModified: entry.kfsModified,
+			ETag:         entry.kfsETag,
 			MinOffset:    int64Ptr(key.baseOffset),
 		})
 	}
@@ -279,6 +281,7 @@ func (l *s3Lister) collect(ctx context.Context, prefix string, want map[string]b
 				entry.kfsKey = key
 				entry.kfsSize = aws.ToInt64(obj.Size)
 				entry.kfsModified = aws.ToTime(obj.LastModified)
+				entry.kfsETag = aws.ToString(obj.ETag)
 			} else {
 				entry.indexKey = key
 			}
@@ -361,6 +364,7 @@ type segmentEntry struct {
 	indexKey    string
 	kfsSize     int64
 	kfsModified time.Time
+	kfsETag     string
 }
 
 type cachedLister struct {

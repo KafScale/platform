@@ -1,0 +1,410 @@
+// Copyright 2025, 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+// This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/jackc/pgproto3/v2"
+
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/config"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/decoder"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/discovery"
+	kafsql "github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/sql"
+)
+
+type fakeS3Object struct {
+	data     []byte
+	modified time.Time
+	etag     string
+}
+
+type fakeS3 struct {
+	mu          sync.Mutex
+	objects     map[string]fakeS3Object
+	latency     func(key string) time.Duration
+	block       chan struct{}
+	started     chan string
+	calls       map[string]int
+	total       int
+	inflight    int
+	maxInflight int
+	canceled    int
+}
+
+func newFakeS3() *fakeS3 {
+	return &fakeS3{objects: map[string]fakeS3Object{}, calls: map[string]int{}}
+}
+
+func (f *fakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	key := aws.ToString(params.Key)
+	f.mu.Lock()
+	f.calls[key]++
+	f.total++
+	f.inflight++
+	if f.inflight > f.maxInflight {
+		f.maxInflight = f.inflight
+	}
+	latency := time.Duration(0)
+	if f.latency != nil {
+		latency = f.latency(key)
+	}
+	block, started := f.block, f.started
+	object, ok := f.objects[key]
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.inflight--
+		f.mu.Unlock()
+	}()
+	if started != nil {
+		started <- key
+	}
+	if !ok {
+		return nil, &types.NoSuchKey{}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, f.cancel(ctx)
+		}
+	}
+	if latency > 0 {
+		timer := time.NewTimer(latency)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, f.cancel(ctx)
+		}
+	}
+	return &s3.GetObjectOutput{
+		Body:          io.NopCloser(bytes.NewReader(object.data)),
+		ContentLength: aws.Int64(int64(len(object.data))),
+		ETag:          aws.String(object.etag),
+		LastModified:  aws.Time(object.modified),
+	}, nil
+}
+
+func (f *fakeS3) cancel(ctx context.Context) error {
+	f.mu.Lock()
+	f.canceled++
+	f.mu.Unlock()
+	return ctx.Err()
+}
+
+func (f *fakeS3) stats() (total, maxInflight, inflight, canceled int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.total, f.maxInflight, f.inflight, f.canceled
+}
+
+func (f *fakeS3) addSegments(t *testing.T, n int, timestamp int64) []discovery.SegmentRef {
+	t.Helper()
+	modified := time.Unix(1_800_000_000, 0).UTC()
+	refs := make([]discovery.SegmentRef, 0, n)
+	for i := 0; i < n; i++ {
+		partition := int32(i % 4)
+		key := fmt.Sprintf("ns/orders/%d/segment-%020d.kfs", partition, i)
+		data := buildSegment(buildBatch(int64(i), timestamp, []recordSpec{{key: []byte(fmt.Sprint(i)), value: []byte(`{"n":1}`)}}))
+		etag := fmt.Sprintf(`"etag-%d"`, i)
+		f.objects[key] = fakeS3Object{data: data, modified: modified, etag: etag}
+		refs = append(refs, discovery.SegmentRef{
+			Topic:        "orders",
+			StorageTopic: "orders",
+			Partition:    partition,
+			BaseOffset:   int64(i),
+			SegmentKey:   key,
+			IndexKey:     fmt.Sprintf("ns/orders/%d/segment-%020d.index", partition, i),
+			SizeBytes:    int64(len(data)),
+			LastModified: modified,
+			ETag:         etag,
+		})
+	}
+	return refs
+}
+
+func newReadTestServer(lister discovery.Lister, client decoder.GetObjectAPI, concurrency int, cacheBytes int64) *Server {
+	cfg := config.Config{
+		S3: config.S3Config{Bucket: "test-bucket"},
+		Query: config.QueryConfig{
+			DefaultLimit:     100000,
+			MaxUnbounded:     100000,
+			RequireTimeBound: true,
+			ReadConcurrency:  concurrency,
+		},
+		SegmentCache: config.SegmentCacheConfig{MaxBytes: cacheBytes, MaxSegmentBytes: cacheBytes},
+	}
+	srv := New(cfg, nil)
+	srv.lister = lister
+	srv.listerInit = true
+	srv.decoder = decoder.NewS3(client, cfg)
+	srv.decoderInit = true
+	return srv
+}
+
+func runSelect(t *testing.T, srv *Server, query string) ([][][]byte, error) {
+	t.Helper()
+	parsed, err := kafsql.Parse(query)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	backend, frontend, cleanup := newPipeBackend(t)
+	defer cleanup()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := srv.handleSelect(context.Background(), backend, parsed, nil)
+		if err != nil {
+			cleanup()
+		}
+		errCh <- err
+	}()
+	rows := make([][][]byte, 0)
+	for {
+		msg, err := frontend.Receive()
+		if err != nil {
+			return rows, <-errCh
+		}
+		switch m := msg.(type) {
+		case *pgproto3.DataRow:
+			row := make([][]byte, len(m.Values))
+			for i, value := range m.Values {
+				row[i] = append([]byte(nil), value...)
+			}
+			rows = append(rows, row)
+		case *pgproto3.CommandComplete:
+			return rows, <-errCh
+		}
+	}
+}
+
+func TestParallelSegmentReadsStayWithinTheConcurrencyBound(t *testing.T) {
+	client := newFakeS3()
+	client.latency = func(string) time.Duration { return 5 * time.Millisecond }
+	segments := client.addSegments(t, 64, time.Now().UnixMilli()-1000)
+	srv := newReadTestServer(&mockLister{segments: segments}, client, 4, 0)
+
+	rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 1h;")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || string(rows[0][0]) != "64" {
+		t.Fatalf("count rows %q", rows)
+	}
+	total, maxInflight, inflight, _ := client.stats()
+	if total != 64 {
+		t.Fatalf("S3 calls %d, want one per segment", total)
+	}
+	for key, n := range client.calls {
+		if n != 1 {
+			t.Fatalf("segment %s read %d times", key, n)
+		}
+	}
+	if maxInflight != 4 {
+		t.Fatalf("max concurrent reads %d, want the bound of 4", maxInflight)
+	}
+	if inflight != 0 {
+		t.Fatalf("%d reads still running after the query", inflight)
+	}
+}
+
+func TestCountOverTwoThousandSegmentsFinishesWellUnderTheQueryTimeout(t *testing.T) {
+	client := newFakeS3()
+	client.latency = func(string) time.Duration { return 65 * time.Millisecond }
+	segments := client.addSegments(t, 2000, time.Now().UnixMilli()-1000)
+	srv := newReadTestServer(&mockLister{segments: segments}, client, 0, 256<<20)
+
+	start := time.Now()
+	rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
+	cold := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || string(rows[0][0]) != "2000" {
+		t.Fatalf("count rows %q", rows)
+	}
+	if cold >= 15*time.Second {
+		t.Fatalf("cold count took %s, want well under the 30s query timeout", cold)
+	}
+	total, maxInflight, _, _ := client.stats()
+	if total != 2000 || maxInflight > defaultReadConcurrency {
+		t.Fatalf("cold run: %d S3 calls, %d at once, want 2000 and at most %d", total, maxInflight, defaultReadConcurrency)
+	}
+
+	start = time.Now()
+	rows, err = runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
+	warm := time.Since(start)
+	if err != nil || len(rows) != 1 || string(rows[0][0]) != "2000" {
+		t.Fatalf("warm count %q %v", rows, err)
+	}
+	if total, _, _, _ := client.stats(); total != 2000 {
+		t.Fatalf("warm run downloaded again: %d S3 calls in total", total)
+	}
+	if warm >= cold {
+		t.Fatalf("warm run %s is not faster than the cold run %s", warm, cold)
+	}
+}
+
+func TestParallelReadsKeepSegmentOrder(t *testing.T) {
+	client := newFakeS3()
+	client.latency = func(key string) time.Duration {
+		sum := 0
+		for _, c := range key {
+			sum += int(c)
+		}
+		return time.Duration(sum%5) * time.Millisecond
+	}
+	segments := client.addSegments(t, 40, time.Now().UnixMilli()-1000)
+	srv := newReadTestServer(&mockLister{segments: segments}, client, 8, 0)
+
+	rows, err := runSelect(t, srv, "SELECT _offset FROM orders LAST 1h;")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 40 {
+		t.Fatalf("got %d rows, want 40", len(rows))
+	}
+	for i, row := range rows {
+		if string(row[0]) != fmt.Sprint(i) {
+			t.Fatalf("row %d has offset %s, want segment order", i, row[0])
+		}
+	}
+
+	before, _, _, _ := client.stats()
+	rows, err = runSelect(t, srv, "SELECT _offset FROM orders LAST 1h LIMIT 3;")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || string(rows[0][0]) != "0" || string(rows[2][0]) != "2" {
+		t.Fatalf("limit rows %q", rows)
+	}
+	after, _, inflight, _ := client.stats()
+	if after-before > 3+8 {
+		t.Fatalf("LIMIT 3 started %d reads, want at most %d", after-before, 3+8)
+	}
+	if inflight != 0 {
+		t.Fatalf("%d reads still running after LIMIT", inflight)
+	}
+}
+
+func TestSegmentReadErrorStopsTheRemainingReads(t *testing.T) {
+	client := newFakeS3()
+	segments := client.addSegments(t, 50, time.Now().UnixMilli()-1000)
+	delete(client.objects, segments[0].SegmentKey)
+	client.block = make(chan struct{})
+	client.started = make(chan string, len(segments))
+	dec := decoder.NewS3(client, config.Config{S3: config.S3Config{Bucket: "test-bucket"}})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := scanSegments(context.Background(), dec, segments, 4, func(discovery.SegmentRef, []decoder.Record) (bool, error) {
+			return true, nil
+		})
+		errCh <- err
+	}()
+	err := <-errCh
+	var missing *types.NoSuchKey
+	if !errors.As(err, &missing) {
+		t.Fatalf("got %v, want the missing segment error", err)
+	}
+	total, maxInflight, inflight, canceled := client.stats()
+	if total != 4 || maxInflight > 4 {
+		t.Fatalf("%d reads started, %d at once, want 4", total, maxInflight)
+	}
+	if inflight != 0 || canceled != 3 {
+		t.Fatalf("after the error %d reads still run and %d were canceled, want 0 and 3", inflight, canceled)
+	}
+}
+
+func TestContextCancellationStopsSegmentReads(t *testing.T) {
+	client := newFakeS3()
+	segments := client.addSegments(t, 100, time.Now().UnixMilli()-1000)
+	client.block = make(chan struct{})
+	client.started = make(chan string, len(segments))
+	dec := decoder.NewS3(client, config.Config{S3: config.S3Config{Bucket: "test-bucket"}})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := scanSegments(ctx, dec, segments, 6, func(discovery.SegmentRef, []decoder.Record) (bool, error) {
+			return true, nil
+		})
+		errCh <- err
+	}()
+	for i := 0; i < 6; i++ {
+		select {
+		case <-client.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("reads did not start")
+		}
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan did not stop after cancel")
+	}
+	total, maxInflight, inflight, canceled := client.stats()
+	if total != 6 || maxInflight != 6 {
+		t.Fatalf("%d reads started, %d at once, want 6", total, maxInflight)
+	}
+	if inflight != 0 || canceled != 6 {
+		t.Fatalf("after cancel %d reads still run and %d were canceled, want 0 and 6", inflight, canceled)
+	}
+}
+
+type retainSpy struct {
+	mockDecoder
+	retained map[string]map[string]struct{}
+}
+
+func (r *retainSpy) RetainSegments(topic string, keys map[string]struct{}) {
+	if r.retained == nil {
+		r.retained = map[string]map[string]struct{}{}
+	}
+	r.retained[topic] = keys
+}
+
+func TestQueriesDropCachedSegmentsThatTheListingNoLongerShows(t *testing.T) {
+	client := newFakeS3()
+	segments := client.addSegments(t, 3, time.Now().UnixMilli()-1000)
+	spy := &retainSpy{}
+	srv := newTestServer(&mockLister{segments: segments[1:]}, spy)
+	if _, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 1h;"); err != nil {
+		t.Fatal(err)
+	}
+	keys := spy.retained["orders"]
+	if len(keys) != 2 {
+		t.Fatalf("retained %v, want the two listed segments", keys)
+	}
+	if _, ok := keys[segments[0].SegmentKey]; ok {
+		t.Fatalf("deleted segment %s was kept", segments[0].SegmentKey)
+	}
+}

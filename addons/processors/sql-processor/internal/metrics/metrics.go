@@ -172,6 +172,27 @@ var (
 			Help:      "Total discovery cache misses.",
 		},
 	)
+	SegmentCacheHits = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "segment_cache_hits_total",
+			Help:      "Segment reads served from the segment cache.",
+		},
+	)
+	SegmentCacheMisses = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "segment_cache_misses_total",
+			Help:      "Segment reads that downloaded the segment from S3.",
+		},
+	)
+	SegmentCacheBytes = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "segment_cache_bytes",
+			Help:      "Bytes of segment data held in the segment cache.",
+		},
+	)
 	QueryQueueDepth = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -224,6 +245,9 @@ func init() {
 		SchemaMiss,
 		DiscoveryCacheHits,
 		DiscoveryCacheMisses,
+		SegmentCacheHits,
+		SegmentCacheMisses,
+		SegmentCacheBytes,
 		QueryQueueDepth,
 		QueryQueueRejected,
 		QueryQueueTimeout,

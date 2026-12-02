@@ -61,7 +61,22 @@ type Decoder interface {
 	Decode(ctx context.Context, segmentKey, indexKey string, topic string, partition int32) ([]Record, error)
 }
 
-type getObjectAPI interface {
+type Segment struct {
+	Key       string
+	Topic     string
+	Partition int32
+	Version   SegmentVersion
+}
+
+type SegmentDecoder interface {
+	DecodeSegment(ctx context.Context, segment Segment) ([]Record, error)
+}
+
+type SegmentRetainer interface {
+	RetainSegments(topic string, keys map[string]struct{})
+}
+
+type GetObjectAPI interface {
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 }
 
@@ -91,19 +106,25 @@ func New(cfg config.Config) (Decoder, error) {
 		}
 	})
 
+	return NewS3(client, cfg), nil
+}
+
+func NewS3(client GetObjectAPI, cfg config.Config) Decoder {
 	return &s3Decoder{
 		client:        client,
 		bucket:        cfg.S3.Bucket,
 		metrics:       newS3Metrics(),
 		segmentBudget: segmentBudgetOrDefault(cfg.Query.MaxDecompressedBytes),
-	}, nil
+		cache:         newSegmentCache(cfg.SegmentCache.MaxBytes, cfg.SegmentCache.MaxSegmentBytes),
+	}
 }
 
 type s3Decoder struct {
-	client        getObjectAPI
+	client        GetObjectAPI
 	bucket        string
 	metrics       s3Metrics
 	segmentBudget int64
+	cache         *segmentCache
 }
 
 type s3Metrics struct {
@@ -126,20 +147,54 @@ func newS3Metrics() s3Metrics {
 
 // Decode only needs the segment payload; segment/index pairing is validated during discovery.
 func (d *s3Decoder) Decode(ctx context.Context, segmentKey, _ string, topic string, partition int32) ([]Record, error) {
-	segmentBytes, err := d.getObject(ctx, "get", segmentKey)
-	if err != nil {
-		return nil, fmt.Errorf("download segment: %w", err)
+	return d.DecodeSegment(ctx, Segment{Key: segmentKey, Topic: topic, Partition: partition})
+}
+
+func (d *s3Decoder) DecodeSegment(ctx context.Context, segment Segment) ([]Record, error) {
+	cacheable := d.cache != nil && segment.Version.known()
+	var segmentBytes []byte
+	cached := false
+	if cacheable {
+		segmentBytes, cached = d.cache.get(segment.Key, segment.Version)
+		if cached {
+			metrics.SegmentCacheHits.Inc()
+		} else {
+			metrics.SegmentCacheMisses.Inc()
+		}
+	}
+	var object SegmentVersion
+	if !cached {
+		var err error
+		segmentBytes, object, err = d.getObject(ctx, "get", segment.Key)
+		if err != nil {
+			if d.cache != nil {
+				d.cache.remove(segment.Key)
+			}
+			return nil, fmt.Errorf("download segment: %w", err)
+		}
 	}
 
-	records, err := decodeSegment(segmentBytes, topic, partition, d.segmentBudget)
+	records, err := decodeSegment(segmentBytes, segment.Topic, segment.Partition, d.segmentBudget)
 	if err != nil {
-		d.metrics.decodeErrors.Inc()
-		if decodeFailureLog.first(segmentKey, err.Error()) {
-			log.Printf("decode segment topic=%s partition=%d segment=%s failed: %v", topic, partition, segmentKey, err)
+		if d.cache != nil {
+			d.cache.remove(segment.Key)
 		}
-		return nil, fmt.Errorf("decode segment %s: %w", segmentKey, err)
+		d.metrics.decodeErrors.Inc()
+		if decodeFailureLog.first(segment.Key, err.Error()) {
+			log.Printf("decode segment topic=%s partition=%d segment=%s failed: %v", segment.Topic, segment.Partition, segment.Key, err)
+		}
+		return nil, fmt.Errorf("decode segment %s: %w", segment.Key, err)
+	}
+	if cacheable && !cached && segment.Version.matchesObject(object) {
+		d.cache.put(segment.Key, segment.Topic, segment.Version, segmentBytes)
 	}
 	return records, nil
+}
+
+func (d *s3Decoder) RetainSegments(topic string, keys map[string]struct{}) {
+	if d.cache != nil {
+		d.cache.retain(topic, keys)
+	}
 }
 
 const decodeFailureLogLimit = 4096
@@ -164,7 +219,7 @@ func (l *failureLog) first(key, reason string) bool {
 	return true
 }
 
-func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, error) {
+func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, SegmentVersion, error) {
 	start := time.Now()
 	d.metrics.requests.WithLabelValues(op).Inc()
 	resp, err := d.client.GetObject(ctx, &s3.GetObjectInput{
@@ -174,7 +229,7 @@ func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, erro
 	if err != nil {
 		d.metrics.errors.WithLabelValues(op).Inc()
 		metrics.ObserveDuration(d.metrics.duration.WithLabelValues(op), time.Since(start))
-		return nil, err
+		return nil, SegmentVersion{}, err
 	}
 	defer resp.Body.Close()
 
@@ -182,10 +237,10 @@ func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, erro
 	metrics.ObserveDuration(d.metrics.duration.WithLabelValues(op), time.Since(start))
 	if err != nil {
 		d.metrics.errors.WithLabelValues(op).Inc()
-		return nil, err
+		return nil, SegmentVersion{}, err
 	}
 	d.metrics.bytes.Add(float64(len(data)))
-	return data, nil
+	return data, SegmentVersion{Size: int64(len(data)), Modified: aws.ToTime(resp.LastModified), ETag: aws.ToString(resp.ETag)}, nil
 }
 
 func decodeSegment(segment []byte, topic string, partition int32, budget int64) ([]Record, error) {
