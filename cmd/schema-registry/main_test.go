@@ -59,6 +59,7 @@ func TestLoadSettingsOverrides(t *testing.T) {
 		"KAFSCALE_S3_ACCESS_KEY":                      "ak",
 		"KAFSCALE_S3_SECRET_KEY":                      "sk",
 		"KAFSCALE_S3_SESSION_TOKEN":                   "st",
+		"KAFSCALE_S3_CREDENTIALS_DIR":                 "/etc/kafscale/s3-credentials",
 		"KAFSCALE_S3_KMS_ARN":                         " kms\n",
 	}))
 	if err != nil {
@@ -68,7 +69,7 @@ func TestLoadSettingsOverrides(t *testing.T) {
 		t.Fatalf("settings %+v", s)
 	}
 	c := s.s3
-	if c == nil || c.Bucket != "bucket" || c.Region != "eu-west-1" || c.Endpoint != "http://minio:9000" || c.ForcePathStyle || c.AccessKeyID != "ak" || c.SecretAccessKey != "sk" || c.SessionToken != "st" || c.KMSKeyARN != "kms" {
+	if c == nil || c.Bucket != "bucket" || c.Region != "eu-west-1" || c.Endpoint != "http://minio:9000" || c.ForcePathStyle || c.AccessKeyID != "ak" || c.SecretAccessKey != "sk" || c.SessionToken != "st" || c.KMSKeyARN != "kms" || c.CredentialsDir != "/etc/kafscale/s3-credentials" {
 		t.Fatalf("s3 %+v", c)
 	}
 	s, err = loadSettings(env(map[string]string{"KAFSCALE_SCHEMA_REGISTRY_ETCD_ENDPOINTS": "e:2379", "KAFSCALE_S3_BUCKET": "b", "KAFSCALE_S3_ENDPOINT": "http://minio:9000"}))

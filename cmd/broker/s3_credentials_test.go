@@ -145,3 +145,20 @@ func TestBrokerS3ClientIgnoresWhitespaceKafscaleKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildS3ConfigsFromEnvCredentialsDir(t *testing.T) {
+	t.Setenv("KAFSCALE_USE_MEMORY_S3", "")
+	for _, key := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "KAFSCALE_S3_ACCESS_KEY", "KAFSCALE_S3_SECRET_KEY", "KAFSCALE_S3_SESSION_TOKEN"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("KAFSCALE_S3_CREDENTIALS_DIR", "/etc/kafscale/s3-credentials")
+	writeCfg, readCfg, _, credsProvided, _ := buildS3ConfigsFromEnv()
+	if !credsProvided {
+		t.Fatal("a credentials dir counts as provided credentials")
+	}
+	for _, cfg := range []storage.S3Config{writeCfg, readCfg} {
+		if cfg.CredentialsDir != "/etc/kafscale/s3-credentials" {
+			t.Fatalf("CredentialsDir = %q", cfg.CredentialsDir)
+		}
+	}
+}

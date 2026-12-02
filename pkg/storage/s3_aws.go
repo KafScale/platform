@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
+	"github.com/KafScale/platform/v2/internal/s3env"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -60,7 +62,14 @@ func NewS3Client(ctx context.Context, cfg S3Config) (S3Client, error) {
 	loadOpts := []func(*config.LoadOptions) error{
 		config.WithRegion(cfg.Region),
 	}
-	if cfg.AccessKeyID != "" && cfg.SecretAccessKey != "" {
+	switch {
+	case cfg.CredentialsDir != "":
+		provider, err := s3env.FileCredentials(ctx, cfg.CredentialsDir)
+		if err != nil {
+			return nil, fmt.Errorf("load s3 credentials: %w", err)
+		}
+		loadOpts = append(loadOpts, config.WithCredentialsProvider(provider))
+	case cfg.AccessKeyID != "" && cfg.SecretAccessKey != "":
 		loadOpts = append(loadOpts, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, cfg.SessionToken)))
 	}
 	awsCfg, err := config.LoadDefaultConfig(ctx, loadOpts...)
@@ -160,8 +169,44 @@ func (c *awsS3Client) UploadSegment(ctx context.Context, key string, body []byte
 	return c.put(ctx, key, body, true, "")
 }
 
+var indexVerifyBackoff = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
+
 func (c *awsS3Client) UploadIndex(ctx context.Context, key string, body []byte) error {
-	return c.putObject(ctx, key, body)
+	err := c.put(ctx, key, body, true, "")
+	if !errors.Is(err, ErrPreconditionFailed) && !errors.Is(err, ErrConditionalConflict) {
+		return err
+	}
+	retried := false
+	for i := 0; i <= len(indexVerifyBackoff); i++ {
+		existing, getErr := c.DownloadIndexObject(ctx, key)
+		switch {
+		case getErr == nil && bytes.Equal(existing.Body, body):
+			return nil
+		case getErr == nil:
+			return fmt.Errorf("put object %s: index holds other bytes: %w", key, ErrPreconditionFailed)
+		case errors.Is(getErr, ErrNotFound) && !retried:
+			retried = true
+			err = c.put(ctx, key, body, true, "")
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, ErrPreconditionFailed) && !errors.Is(err, ErrConditionalConflict) {
+				return err
+			}
+		}
+		if i < len(indexVerifyBackoff) {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("put object %s: %w: %w", key, err, ctx.Err())
+			case <-time.After(indexVerifyBackoff[i]):
+			}
+		}
+	}
+	return err
+}
+
+func (c *awsS3Client) UploadUnconditional(ctx context.Context, key string, body []byte) error {
+	return c.put(ctx, key, body, false, "")
 }
 
 func (c *awsS3Client) DeleteSegment(ctx context.Context, key string) error {
@@ -206,10 +251,6 @@ func (c *awsS3Client) DownloadIndexObject(ctx context.Context, key string) (Inde
 	return obj, nil
 }
 
-func (c *awsS3Client) putObject(ctx context.Context, key string, body []byte) error {
-	return c.put(ctx, key, body, false, "")
-}
-
 func (c *awsS3Client) put(ctx context.Context, key string, body []byte, ifAbsent bool, ifMatch string) error {
 	input := &s3.PutObjectInput{
 		Bucket: aws.String(c.bucket),
@@ -229,6 +270,9 @@ func (c *awsS3Client) put(ctx context.Context, key string, body []byte, ifAbsent
 	}
 	_, err := c.api.PutObject(ctx, input)
 	if err != nil {
+		if isObjectLockedErr(err) {
+			return fmt.Errorf("put object %s: %w: %w", key, ErrObjectLocked, err)
+		}
 		if cond := conditionalErr(err); conditional && cond != nil {
 			return fmt.Errorf("put object %s: %w: %w", key, cond, err)
 		}
@@ -246,9 +290,17 @@ func (c *awsS3Client) deleteObject(ctx context.Context, key string) error {
 		Key:    aws.String(key),
 	})
 	if err != nil {
+		if isObjectLockedErr(err) {
+			return fmt.Errorf("delete object %s: %w: %w", key, ErrObjectLocked, err)
+		}
 		return fmt.Errorf("delete object %s: %w", key, err)
 	}
 	return nil
+}
+
+func isObjectLockedErr(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "ObjectLockedByBucketPolicy"
 }
 
 func isNotFoundErr(err error) bool {

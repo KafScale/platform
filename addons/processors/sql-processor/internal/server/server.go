@@ -17,6 +17,8 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,6 +39,7 @@ import (
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/discovery"
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/metadata"
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/metrics"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/pgwire"
 	kafsql "github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/sql"
 )
 
@@ -47,6 +50,7 @@ type Server struct {
 	logger         *log.Logger
 	resultCache    *resultCache
 	limiter        *queryLimiter
+	tlsConfig      *tls.Config
 
 	cfg          config.Config
 	resolverMu   sync.Mutex
@@ -90,6 +94,14 @@ func New(cfg config.Config, logger *log.Logger) *Server {
 }
 
 func (s *Server) Run(ctx context.Context) error {
+	tlsConfig, err := pgwire.LoadTLS(s.cfg.Server.TLS.CertFile, s.cfg.Server.TLS.KeyFile)
+	if err != nil {
+		return fmt.Errorf("server tls: %w", err)
+	}
+	s.tlsConfig = tlsConfig
+	if s.cfg.Server.Auth.Password != "" && s.tlsConfig == nil {
+		s.logger.Printf("server.auth.password is set without server.tls; passwords are sent in plain text")
+	}
 	ln, err := net.Listen("tcp", s.listenAddr)
 	if err != nil {
 		return err
@@ -132,17 +144,24 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
-
 	metrics.ConnectionsTotal.Inc()
 	metrics.ConnectionsActive.Inc()
 	defer metrics.ConnectionsActive.Dec()
 
-	backend := pgproto3.NewBackend(pgproto3.NewChunkReader(conn), conn)
-	if _, err := backend.ReceiveStartupMessage(); err != nil {
+	_ = conn.SetDeadline(time.Now().Add(pgwire.StartupTimeout))
+	conn, backend, startup, err := pgwire.Startup(conn, s.tlsConfig)
+	defer func() { _ = conn.Close() }()
+	if err != nil {
 		s.logger.Printf("startup error: %v", err)
 		return
 	}
+	if startup == nil {
+		return
+	}
+	if !s.authenticate(conn, backend, startup) {
+		return
+	}
+	_ = conn.SetDeadline(time.Time{})
 
 	_ = backend.Send(&pgproto3.AuthenticationOk{})
 	_ = backend.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: s.clientEncoding})
@@ -219,6 +238,69 @@ func (s *Server) handleConnection(ctx context.Context, conn net.Conn) {
 			_ = backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 		}
 	}
+}
+
+func constantTimeStringEq(a, b string) bool {
+	n := len(a)
+	if m := len(b); m > n {
+		n = m
+	}
+	eq := subtle.ConstantTimeEq(int32(len(a)), int32(len(b)))
+	for i := 0; i < n; i++ {
+		var ca, cb byte
+		if i < len(a) {
+			ca = a[i]
+		}
+		if i < len(b) {
+			cb = b[i]
+		}
+		eq &= subtle.ConstantTimeByteEq(ca, cb)
+	}
+	return eq == 1
+}
+
+func (s *Server) authenticate(conn net.Conn, backend *pgproto3.Backend, startup *pgproto3.StartupMessage) bool {
+	auth := s.cfg.Server.Auth
+	if auth.Password == "" {
+		return true
+	}
+	user := startup.Parameters["user"]
+	if _, isTLS := conn.(*tls.Conn); s.tlsConfig != nil && !isTLS {
+		metrics.AuthFailures.Inc()
+		_ = backend.Send(&pgproto3.ErrorResponse{
+			Severity: "FATAL",
+			Code:     "28000",
+			Message:  "password authentication requires TLS; connect with sslmode=require",
+		})
+		return false
+	}
+	if err := backend.Send(&pgproto3.AuthenticationCleartextPassword{}); err != nil {
+		return false
+	}
+	if err := backend.SetAuthType(pgproto3.AuthTypeCleartextPassword); err != nil {
+		return false
+	}
+	msg, err := backend.Receive()
+	if err != nil {
+		return false
+	}
+	password, ok := msg.(*pgproto3.PasswordMessage)
+	userOK := auth.Username == "" || constantTimeStringEq(user, auth.Username)
+	passwordOK := false
+	if ok {
+		passwordOK = constantTimeStringEq(password.Password, auth.Password)
+	}
+	if userOK && passwordOK {
+		return true
+	}
+	metrics.AuthFailures.Inc()
+	s.logger.Printf("password authentication failed for user %q", user)
+	_ = backend.Send(&pgproto3.ErrorResponse{
+		Severity: "FATAL",
+		Code:     "28P01",
+		Message:  fmt.Sprintf("password authentication failed for user %q", user),
+	})
+	return false
 }
 
 type connState struct {

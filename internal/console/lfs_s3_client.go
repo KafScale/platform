@@ -20,6 +20,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/KafScale/platform/v2/internal/s3env"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -41,6 +42,8 @@ type LFSS3Config struct {
 	Endpoint       string
 	AccessKey      string
 	SecretKey      string
+	SessionToken   string
+	CredentialsDir string
 	ForcePathStyle bool
 }
 
@@ -64,9 +67,16 @@ func NewLFSS3Client(ctx context.Context, cfg LFSS3Config, logger *log.Logger) (*
 		opts = append(opts, config.WithRegion("us-east-1"))
 	}
 
-	if cfg.AccessKey != "" && cfg.SecretKey != "" {
+	switch {
+	case cfg.CredentialsDir != "":
+		provider, err := s3env.FileCredentials(ctx, cfg.CredentialsDir)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, config.WithCredentialsProvider(provider))
+	case cfg.AccessKey != "" && cfg.SecretKey != "":
 		opts = append(opts, config.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, ""),
+			credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, cfg.SessionToken),
 		))
 	}
 

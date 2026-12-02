@@ -80,7 +80,7 @@ config:
   schema:
     mode: "off"
     registry:
-      base_url: https://schemas.example.com
+      base_url: ""
       timeout_seconds: 5
       cache_seconds: 300
   mappings:

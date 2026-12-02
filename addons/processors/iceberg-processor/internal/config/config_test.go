@@ -19,6 +19,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestLoad(t *testing.T) {
@@ -249,5 +251,54 @@ func TestLoadCatalogTokenFromFileWithoutEnv(t *testing.T) {
 	}
 	if cfg.Iceberg.Catalog.ManagesLocations != true {
 		t.Fatal("manages_locations not read")
+	}
+}
+
+func loadChartConfigWithoutColumns(t *testing.T, doc map[string]any) Config {
+	t.Helper()
+	mapping := doc["mappings"].([]any)[0].(map[string]any)
+	delete(mapping["schema"].(map[string]any), "columns")
+	data, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func readYAML(t *testing.T, path string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func TestChartConfigMappingWithoutColumnsDoesNotUseARegistry(t *testing.T) {
+	chart := filepath.Join("..", "..", "deploy", "helm", "iceberg-processor")
+	values := readYAML(t, filepath.Join(chart, "values.yaml"))
+	sources := map[string]map[string]any{
+		"values.yaml config": values["config"].(map[string]any),
+		"config/config.yaml": readYAML(t, filepath.Join(chart, "config", "config.yaml")),
+	}
+	for name, doc := range sources {
+		t.Run(name, func(t *testing.T) {
+			cfg := loadChartConfigWithoutColumns(t, doc)
+			if cfg.Schema.Registry.BaseURL != "" || cfg.Mappings[0].Schema.Source != "none" {
+				t.Fatalf("base_url=%q source=%q, want no registry for a mapping without columns", cfg.Schema.Registry.BaseURL, cfg.Mappings[0].Schema.Source)
+			}
+		})
 	}
 }

@@ -16,6 +16,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -66,6 +67,19 @@ func (m *MemoryS3Client) UploadSegment(ctx context.Context, key string, body []b
 }
 
 func (m *MemoryS3Client) UploadIndex(ctx context.Context, key string, body []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.index[key]; ok {
+		if bytes.Equal(existing, body) {
+			return nil
+		}
+		return fmt.Errorf("index %s: %w", key, ErrPreconditionFailed)
+	}
+	m.putIndexLocked(key, body)
+	return nil
+}
+
+func (m *MemoryS3Client) UploadUnconditional(ctx context.Context, key string, body []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.putIndexLocked(key, body)

@@ -35,6 +35,9 @@ rbac:
 env: []
 envFromSecret: ""
 
+tls:
+  existingSecret: ""
+
 resources: {}
 
 service:
@@ -55,6 +58,13 @@ proxy:
     extraIngress: []
   env: []
   envFromSecret: ""
+  tls:
+    existingSecret: ""
+  upstreamTLS:
+    enabled: false
+    caSecret:
+      name: ""
+      key: ca.crt
   resources: {}
 
 config:

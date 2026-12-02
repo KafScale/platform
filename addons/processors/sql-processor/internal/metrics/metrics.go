@@ -112,6 +112,13 @@ var (
 			Help:      "Total client connections accepted.",
 		},
 	)
+	AuthFailures = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "auth_failures_total",
+			Help:      "Client connections rejected by password authentication.",
+		},
+	)
 	ActiveQueries = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -200,6 +207,7 @@ func init() {
 		S3Errors,
 		ConnectionsActive,
 		ConnectionsTotal,
+		AuthFailures,
 		ActiveQueries,
 		DecodeErrors,
 		InvalidJSON,

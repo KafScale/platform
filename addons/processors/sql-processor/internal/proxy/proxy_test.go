@@ -17,105 +17,21 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgproto3/v2"
 
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/config"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/pgwire"
 	kafsql "github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/sql"
 )
-
-func TestReceiveStartupHandlesSSL(t *testing.T) {
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-
-	backend := pgproto3.NewBackend(pgproto3.NewChunkReader(serverConn), serverConn)
-	srv := New(configForTest(), log.New(io.Discard, "", 0))
-
-	done := make(chan *pgproto3.StartupMessage, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		msg, err := srv.receiveStartup(backend, serverConn)
-		errCh <- err
-		done <- msg
-	}()
-
-	buf, err := (&pgproto3.SSLRequest{}).Encode(nil)
-	if err != nil {
-		t.Fatalf("encode ssl request: %v", err)
-	}
-	if _, err := clientConn.Write(buf); err != nil {
-		t.Fatalf("send ssl request: %v", err)
-	}
-	reply := make([]byte, 1)
-	if _, err := clientConn.Read(reply); err != nil {
-		t.Fatalf("read ssl reply: %v", err)
-	}
-	if reply[0] != 'N' {
-		t.Fatalf("expected SSL deny, got %q", reply[0])
-	}
-
-	startup := &pgproto3.StartupMessage{
-		ProtocolVersion: pgproto3.ProtocolVersionNumber,
-		Parameters: map[string]string{
-			"user": "test",
-		},
-	}
-	buf, err = startup.Encode(nil)
-	if err != nil {
-		t.Fatalf("encode startup: %v", err)
-	}
-	if _, err := clientConn.Write(buf); err != nil {
-		t.Fatalf("send startup: %v", err)
-	}
-
-	if err := <-errCh; err != nil {
-		t.Fatalf("receive startup: %v", err)
-	}
-	msg := <-done
-	if msg == nil || msg.Parameters["user"] != "test" {
-		t.Fatalf("unexpected startup message: %+v", msg)
-	}
-}
-
-func TestReceiveStartupCancelRequest(t *testing.T) {
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-
-	backend := pgproto3.NewBackend(pgproto3.NewChunkReader(serverConn), serverConn)
-	srv := New(configForTest(), log.New(io.Discard, "", 0))
-
-	done := make(chan *pgproto3.StartupMessage, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		msg, err := srv.receiveStartup(backend, serverConn)
-		errCh <- err
-		done <- msg
-	}()
-
-	buf, err := (&pgproto3.CancelRequest{ProcessID: 1, SecretKey: 2}).Encode(nil)
-	if err != nil {
-		t.Fatalf("encode cancel request: %v", err)
-	}
-	if _, err := clientConn.Write(buf); err != nil {
-		t.Fatalf("send cancel request: %v", err)
-	}
-
-	if err := <-errCh; err != nil {
-		t.Fatalf("receive startup: %v", err)
-	}
-	msg := <-done
-	if msg != nil {
-		t.Fatalf("expected nil startup message")
-	}
-}
 
 func TestHandleConnAllowsQuery(t *testing.T) {
 	srv := New(config.ProxyConfig{
@@ -482,5 +398,211 @@ func readError(frontend *pgproto3.Frontend) (string, error) {
 		if errMsg, ok := msg.(*pgproto3.ErrorResponse); ok {
 			return errMsg.Message, nil
 		}
+	}
+}
+
+func TestHandleConnRelaysPasswordToUpstream(t *testing.T) {
+	srv := New(config.ProxyConfig{Listen: ":0", Upstreams: []string{"upstream"}}, log.New(io.Discard, "", 0))
+	upstreamServer, upstreamClient := net.Pipe()
+	gotPassword := make(chan string, 1)
+	go func() {
+		defer func() { _ = upstreamServer.Close() }()
+		backend := pgproto3.NewBackend(pgproto3.NewChunkReader(upstreamServer), upstreamServer)
+		if _, err := backend.ReceiveStartupMessage(); err != nil {
+			return
+		}
+		_ = backend.Send(&pgproto3.AuthenticationCleartextPassword{})
+		_ = backend.SetAuthType(pgproto3.AuthTypeCleartextPassword)
+		msg, err := backend.Receive()
+		if err != nil {
+			return
+		}
+		if p, ok := msg.(*pgproto3.PasswordMessage); ok {
+			gotPassword <- p.Password
+		}
+		_ = backend.Send(&pgproto3.AuthenticationOk{})
+		_ = backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		_, _ = backend.Receive()
+	}()
+	srv.dialer = func(ctx context.Context, addr string) (net.Conn, error) { return upstreamClient, nil }
+
+	serverConn, clientConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.handleConn(context.Background(), serverConn) }()
+
+	frontend := pgproto3.NewFrontend(pgproto3.NewChunkReader(clientConn), clientConn)
+	if err := sendStartupMessage(clientConn); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := frontend.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := msg.(*pgproto3.AuthenticationCleartextPassword); !ok {
+		t.Fatalf("client got %T, want AuthenticationCleartextPassword", msg)
+	}
+	buf, err := (&pgproto3.PasswordMessage{Password: "relay-me"}).Encode(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientConn.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-gotPassword; got != "relay-me" {
+		t.Fatalf("upstream got password %q", got)
+	}
+	if err := readUntilReady(frontend); err != nil {
+		t.Fatal(err)
+	}
+	buf, err = (&pgproto3.Terminate{}).Encode(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clientConn.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("handleConn: %v", err)
+	}
+}
+
+func passwordUpstream() net.Conn {
+	upstreamServer, upstreamClient := net.Pipe()
+	go func() {
+		defer func() { _ = upstreamServer.Close() }()
+		backend := pgproto3.NewBackend(pgproto3.NewChunkReader(upstreamServer), upstreamServer)
+		if _, err := backend.ReceiveStartupMessage(); err != nil {
+			return
+		}
+		_ = backend.Send(&pgproto3.AuthenticationCleartextPassword{})
+		_ = backend.SetAuthType(pgproto3.AuthTypeCleartextPassword)
+		if _, err := backend.Receive(); err != nil {
+			return
+		}
+		_ = backend.Send(&pgproto3.AuthenticationOk{})
+		_ = backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		_, _ = backend.Receive()
+	}()
+	return upstreamClient
+}
+
+func startProxyConn(t *testing.T, srv *Server) (net.Conn, *pgproto3.Frontend, chan error) {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.handleConn(context.Background(), serverConn) }()
+	return clientConn, pgproto3.NewFrontend(pgproto3.NewChunkReader(clientConn), clientConn), done
+}
+
+func TestProxyRefusesCleartextPasswordWithoutClientTLS(t *testing.T) {
+	srv := New(config.ProxyConfig{Listen: ":0", Upstreams: []string{"upstream"}}, log.New(io.Discard, "", 0))
+	srv.tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	srv.dialer = func(ctx context.Context, addr string) (net.Conn, error) { return passwordUpstream(), nil }
+	client, frontend, done := startProxyConn(t, srv)
+	if err := sendStartupMessage(client); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := frontend.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fail, ok := msg.(*pgproto3.ErrorResponse)
+	if !ok || fail.Code != "28000" {
+		t.Fatalf("client got %T %+v, want FATAL 28000 instead of a password request", msg, msg)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("handleConn must fail")
+	}
+}
+
+func TestProxyWarnsOnceAboutPlaintextPasswords(t *testing.T) {
+	var logs strings.Builder
+	srv := New(config.ProxyConfig{Listen: ":0", Upstreams: []string{"upstream"}}, log.New(&logs, "", 0))
+	srv.dialer = func(ctx context.Context, addr string) (net.Conn, error) { return passwordUpstream(), nil }
+	for i := 0; i < 2; i++ {
+		client, frontend, done := startProxyConn(t, srv)
+		if err := sendStartupMessage(client); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := frontend.Receive(); err != nil {
+			t.Fatal(err)
+		}
+		buf, _ := (&pgproto3.PasswordMessage{Password: "pw-for-test"}).Encode(nil)
+		if _, err := client.Write(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := readUntilReady(frontend); err != nil {
+			t.Fatal(err)
+		}
+		buf, _ = (&pgproto3.Terminate{}).Encode(nil)
+		if _, err := client.Write(buf); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Count(logs.String(), "passwords are sent in plain text"); got != 1 {
+		t.Fatalf("warning logged %d times: %q", got, logs.String())
+	}
+	if strings.Contains(logs.String(), "pw-for-test") {
+		t.Fatal("log leaks the password")
+	}
+}
+
+func TestProxyStartupHasADeadline(t *testing.T) {
+	old := pgwire.StartupTimeout
+	pgwire.StartupTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { pgwire.StartupTimeout = old })
+	srv := New(configForTest(), log.New(io.Discard, "", 0))
+	_, _, done := startProxyConn(t, srv)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("silent client must fail the startup")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("silent client held the proxy connection")
+	}
+}
+
+func TestProxyUpstreamStartupHasADeadline(t *testing.T) {
+	old := pgwire.StartupTimeout
+	pgwire.StartupTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { pgwire.StartupTimeout = old })
+	srv := New(configForTest(), log.New(io.Discard, "", 0))
+	upstream, hung := net.Pipe()
+	t.Cleanup(func() {
+		_ = upstream.Close()
+		_ = hung.Close()
+	})
+	srv.dialer = func(ctx context.Context, addr string) (net.Conn, error) {
+		return upstream, nil
+	}
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.handleConn(context.Background(), serverConn) }()
+	if err := sendStartupMessage(clientConn); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("silent upstream must fail the startup")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("silent upstream held the proxy connection")
 	}
 }

@@ -180,3 +180,87 @@ func writeTempConfig(t *testing.T, data []byte) string {
 	}
 	return path
 }
+
+func TestLoadFromEnvOnly(t *testing.T) {
+	t.Setenv("KAFSQL_S3_BUCKET", "env-bucket")
+	t.Setenv("KAFSQL_METADATA_DISCOVERY", "s3")
+	cfg, err := LoadFromFlag(filepath.Join(t.TempDir(), "missing.yaml"), false)
+	if err != nil {
+		t.Fatalf("env-only load: %v", err)
+	}
+	if cfg.S3.Bucket != "env-bucket" || cfg.Metadata.Discovery != "s3" || cfg.Server.Listen != ":5432" {
+		t.Fatalf("cfg = %+v", cfg)
+	}
+	if _, err := LoadFromFlag(filepath.Join(t.TempDir(), "missing.yaml"), true); err == nil {
+		t.Fatal("an explicit -config path that does not exist must fail")
+	}
+	if _, err := Load(""); err != nil {
+		t.Fatalf("Load with no path: %v", err)
+	}
+}
+
+func TestLoadServerTLSAndAuthFromEnv(t *testing.T) {
+	t.Setenv("KAFSQL_S3_BUCKET", "b")
+	t.Setenv("KAFSQL_SERVER_TLS_CERT_FILE", "/tls/tls.crt")
+	t.Setenv("KAFSQL_SERVER_TLS_KEY_FILE", "/tls/tls.key")
+	t.Setenv("KAFSQL_PROXY_TLS_CERT_FILE", "/ptls/tls.crt")
+	t.Setenv("KAFSQL_PROXY_TLS_KEY_FILE", "/ptls/tls.key")
+	t.Setenv("KAFSQL_SERVER_AUTH_USERNAME", "reader")
+	t.Setenv("KAFSQL_SERVER_AUTH_PASSWORD", "from-env")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.TLS != (TLSConfig{CertFile: "/tls/tls.crt", KeyFile: "/tls/tls.key"}) || cfg.Proxy.TLS != (TLSConfig{CertFile: "/ptls/tls.crt", KeyFile: "/ptls/tls.key"}) {
+		t.Fatalf("tls = %+v %+v", cfg.Server.TLS, cfg.Proxy.TLS)
+	}
+	if cfg.Server.Auth != (AuthConfig{Username: "reader", Password: "from-env"}) {
+		t.Fatalf("auth = %+v", cfg.Server.Auth)
+	}
+}
+
+func TestLoadRejectsIncompleteTLSAndAuth(t *testing.T) {
+	cases := map[string]string{
+		"server cert only": "s3:\n  bucket: b\nserver:\n  tls:\n    cert_file: /c\n",
+		"proxy key only":   "s3:\n  bucket: b\nproxy:\n  tls:\n    key_file: /k\n",
+		"user no password": "s3:\n  bucket: b\nserver:\n  auth:\n    username: reader\n",
+	}
+	for name, body := range cases {
+		if _, err := Load(writeTempConfig(t, []byte(body))); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+func TestLoadProxyUpstreamTLSFromEnv(t *testing.T) {
+	t.Setenv("KAFSQL_S3_BUCKET", "b")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxy.UpstreamTLS || cfg.Proxy.UpstreamCAFile != "" {
+		t.Fatalf("upstream tls must be off by default: %+v", cfg.Proxy)
+	}
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_TLS", "true")
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_CA_FILE", "/etc/kafsql/upstream-ca/ca.crt")
+	cfg, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Proxy.UpstreamTLS || cfg.Proxy.UpstreamCAFile != "/etc/kafsql/upstream-ca/ca.crt" {
+		t.Fatalf("upstream tls = %+v", cfg.Proxy)
+	}
+}
+
+func TestLoadRejectsAnUnreadableUpstreamTLSSetting(t *testing.T) {
+	t.Setenv("KAFSQL_S3_BUCKET", "b")
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_TLS", "yes please")
+	if _, err := Load(""); err == nil {
+		t.Fatal("a value that is not a boolean must fail instead of turning upstream TLS off")
+	}
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_TLS", "false")
+	t.Setenv("KAFSQL_PROXY_UPSTREAM_CA_FILE", "/etc/kafsql/upstream-ca/ca.crt")
+	if _, err := Load(""); err == nil {
+		t.Fatal("a CA file without upstream TLS must fail")
+	}
+}

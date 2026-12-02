@@ -27,7 +27,7 @@ import (
 	procmetadata "github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/metadata"
 )
 
-const topicGenerationPrefix = "/kafscale/topic-generations/"
+const topicGenerationPrefix = procmetadata.TopicGenerationPrefix
 
 type generationSource interface {
 	Generations(ctx context.Context) (map[string]int64, error)
@@ -38,21 +38,7 @@ type etcdGenerations struct {
 }
 
 func (e *etcdGenerations) Generations(ctx context.Context) (map[string]int64, error) {
-	getCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	resp, err := e.client.Get(getCtx, topicGenerationPrefix, clientv3.WithPrefix())
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]int64, len(resp.Kvs))
-	for _, kv := range resp.Kvs {
-		generation, err := strconv.ParseInt(string(kv.Value), 10, 64)
-		if err != nil {
-			return nil, err
-		}
-		out[strings.TrimPrefix(string(kv.Key), topicGenerationPrefix)] = generation
-	}
-	return out, nil
+	return procmetadata.ReadGenerations(ctx, e.client)
 }
 
 func (s *Server) getGenerations() (generationSource, error) {

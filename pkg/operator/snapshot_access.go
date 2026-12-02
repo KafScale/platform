@@ -17,7 +17,9 @@ package operator
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -46,6 +48,8 @@ const (
 	awsAccessKeyEnv                      = "AWS_ACCESS_KEY_ID"
 	awsSecretKeyEnv                      = "AWS_SECRET_ACCESS_KEY"
 	awsSessionTokenEnv                   = "AWS_SESSION_TOKEN"
+	s3ProbePrefixEnv                     = "KAFSCALE_S3_PROBE_PREFIX"
+	s3ProbeSkipDeleteEnv                 = "KAFSCALE_S3_PROBE_SKIP_DELETE"
 )
 
 const (
@@ -112,6 +116,18 @@ func (c *snapshotAccessCache) forget(clusterKey string) {
 
 func snapshotAccessProbeKey(cluster *kafscalev1.KafscaleCluster) string {
 	return path.Join(snapshotPrefix(cluster), "health", snapshotAccessProbeName)
+}
+
+func writeProbe(ctx context.Context, client storage.S3Client, key string) error {
+	if w, ok := client.(storage.UnconditionalWriter); ok {
+		return w.UploadUnconditional(ctx, key, []byte("ok"))
+	}
+	return client.UploadIndex(ctx, key, []byte("ok"))
+}
+
+func uniqueProbeKey(base string) string {
+	ext := path.Ext(base)
+	return strings.TrimSuffix(base, ext) + "-" + strings.ToLower(rand.Text()) + ext
 }
 
 func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster *kafscalev1.KafscaleCluster, resolution EtcdResolution) error {
@@ -181,12 +197,15 @@ func (r *ClusterReconciler) verifySnapshotS3Access(ctx context.Context, cluster 
 			return fail(err)
 		}
 	}
-	if err := client.UploadIndex(checkCtx, probeKey, []byte("ok")); err != nil {
+	objectKey := uniqueProbeKey(probeKey)
+	if err := writeProbe(checkCtx, client, objectKey); err != nil {
 		return fail(err)
 	}
-	if err := client.DeleteIndex(checkCtx, probeKey); err != nil {
-		ctrl.LoggerFrom(ctx).Info("could not delete etcd snapshot access probe; the next check overwrites it",
-			"cluster", clusterKey, "bucket", bucket, "key", probeKey, "error", err.Error())
+	if !parseBoolEnv(s3ProbeSkipDeleteEnv) {
+		if err := client.DeleteIndex(checkCtx, objectKey); err != nil {
+			ctrl.LoggerFrom(ctx).Info("could not delete etcd snapshot access probe; it stays in the bucket",
+				"cluster", clusterKey, "bucket", bucket, "key", objectKey, "objectLocked", errors.Is(err, storage.ErrObjectLocked), "error", err.Error())
+		}
 	}
 	r.snapshotAccess.record(clusterKey, fingerprint, now)
 	r.markSnapshotAccessOK(ctx, cluster, clusterKey, now)
@@ -240,24 +259,7 @@ func (r *ClusterReconciler) loadS3CredentialsVersion(ctx context.Context, cluste
 }
 
 func selectSnapshotS3Credentials(lookup func(string) (string, bool)) (accessKey, secretKey, sessionToken string) {
-	value := func(key string) string {
-		val, _ := lookup(key)
-		return s3env.Trim(val)
-	}
-	kafscaleToken := func() string {
-		if _, ok := lookup(s3SessionTokenEnv); ok {
-			return value(s3SessionTokenEnv)
-		}
-		return value(awsSessionTokenEnv)
-	}
-	switch {
-	case value(s3AccessKeyEnv) != "" && value(s3SecretKeyEnv) != "":
-		return value(s3AccessKeyEnv), value(s3SecretKeyEnv), kafscaleToken()
-	case value(awsAccessKeyEnv) != "" && value(awsSecretKeyEnv) != "":
-		return value(awsAccessKeyEnv), value(awsSecretKeyEnv), value(awsSessionTokenEnv)
-	default:
-		return firstNonBlank(value(s3AccessKeyEnv), value(awsAccessKeyEnv)), firstNonBlank(value(s3SecretKeyEnv), value(awsSecretKeyEnv)), kafscaleToken()
-	}
+	return s3env.SelectCredentials(lookup)
 }
 
 func firstSecretValue(secret *corev1.Secret, keys ...string) string {
@@ -267,15 +269,6 @@ func firstSecretValue(secret *corev1.Secret, keys ...string) string {
 			if trimmed != "" {
 				return trimmed
 			}
-		}
-	}
-	return ""
-}
-
-func firstNonBlank(values ...string) string {
-	for _, val := range values {
-		if val != "" {
-			return val
 		}
 	}
 	return ""

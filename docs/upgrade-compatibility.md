@@ -71,6 +71,55 @@ and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201
   Upgrade every broker before you run `kafka-configs.sh --alter` through a
   proxy, because the proxy advertises the API and an older broker does not
   support it. See [Changing topic configs](protocol.md#changing-topic-configs).
+- Index objects are written with `If-None-Match: *`, like segments. A write
+  that finds an index with other bytes fails and fences the partition log
+  instead of overwriting it. A retry that finds the same bytes succeeds.
+  Custom `storage.S3Client` implementations must make `UploadIndex` a create-only
+  write: return `storage.ErrPreconditionFailed` when the key holds other bytes,
+  and nil when it holds the same bytes.
+  S3 errors with the code `ObjectLockedByBucketPolicy` are now reported as
+  `object locked by bucket policy`.
+- Buckets with Object Lock or a policy that denies deletes can set
+  `operator.s3Probe.skipDelete` (`KAFSCALE_S3_PROBE_SKIP_DELETE`) and
+  `operator.s3Probe.prefix` (`KAFSCALE_S3_PROBE_PREFIX`). The operator snapshot
+  access probe now writes a new `access-probe-<random>.txt` key on every check,
+  without a write condition. With skipDelete or Object Lock the probe objects
+  stay. Add a lifecycle rule that expires objects under
+  `<operator.etcdSnapshot.prefix>/<namespace>/<cluster>/health/` in the snapshot
+  bucket (default prefix `_kafscale/etcd-snapshots`) and under the broker probe
+  prefix (default `__health/`) in the data bucket after one day.
+- The schema registry chart now loads the whole
+  `schemaRegistry.s3.credentialsSecret` with `envFrom`, mounts it, and reads
+  rotated keys without a restart. Every key in that Secret becomes an env var
+  of the registry, so keep only S3 credentials in it. `AWS_SESSION_TOKEN` now
+  reaches the registry. The pod template gains a
+  `kafscale.io/s3-credentials-checksum` annotation, so the upgrade rolls the
+  registry once.
+- `console.lfs.s3.accessKey` and `console.lfs.s3.secretKey` are deprecated.
+  Use `console.lfs.s3.credentialsSecret`. The console chart loads the whole
+  `console.lfs.s3.credentialsSecret` with `envFrom`, so keep only S3 credentials in
+  it. The console pod template gains a `kafscale.io/s3-credentials-checksum`
+  annotation, so the upgrade rolls the console once when the Secret is set.
+- The Iceberg processor chart default for `config.schema.registry.base_url` is
+  now empty. Releases that relied on the example URL must set it. The pod
+  template gains `checksum/config` and, with referenced Secrets,
+  `checksum/secrets`, so the upgrade rolls the processor once.
+- The SQL processor answers an `SSLRequest` with `N`, or upgrades to TLS when
+  `server.tls` is set, and can require a password. With
+  `KAFSQL_METADATA_DISCOVERY=s3` it no longer lists generation folders such as
+  `orders@1` as topics. A rotated TLS Secret needs `kubectl rollout restart`.
+  The proxy connects to the executor in plain text unless you set
+  `proxy.upstreamTLS.enabled` (`KAFSQL_PROXY_UPSTREAM_TLS`) with
+  `proxy.upstreamTLS.caSecret` (`KAFSQL_PROXY_UPSTREAM_CA_FILE`); with it the
+  proxy checks the executor certificate and never falls back to plain text.
+  Without it, an executor with both `tls.existingSecret` and a password refuses
+  the proxy with `FATAL 28000`. The chart upstream address is
+  `<fullname>-executor`, so the executor certificate needs a DNS SAN for that
+  short Service name. The cluster FQDN alone is not enough. Also add
+  `<fullname>-executor.<namespace>.svc.cluster.local` if clients use
+  `sslmode=verify-full` with the FQDN, or if you override
+  `KAFSQL_PROXY_UPSTREAMS` to that host; the proxy checks the host of the
+  address it dials. See the SQL processor user guide.
 
 ## Upgrading from v2.0.1 to v2.1.0
 
@@ -389,7 +438,7 @@ still applies. See [issue #297](https://github.com/KafScale/platform/issues/297)
 - Brokers now upload segments with `PutObject` and `If-None-Match: *` (#324, #327).
   - A broker that lost its partition lease can no longer overwrite segments written by the new owner.
   - The S3 backend must honor the condition. AWS S3 and MinIO do. Backblaze B2 and the Google Cloud Storage XML API do not.
-  - Brokers check this at startup and refuse to start if a second write to the same probe key does not return `412 Precondition Failed` (#336). A backend that rejects the first conditional write with `501` or the error code `NotImplemented` fails startup at once with `backend rejects If-None-Match: *`. A first write that fails with the error code `InvalidArgument` or `InvalidRequest` fails startup at once with `backend rejected the conditional PutObject (If-None-Match: *)`. Allow `s3:DeleteObject` on `__health/` for probe cleanup. See [Conditional writes](supported.md#conditional-writes).
+  - Brokers check this at startup and refuse to start if a second write to the same probe key does not return `412 Precondition Failed` (#336). A backend that rejects the first conditional write with `501` or the error code `NotImplemented` fails startup at once with `backend rejects If-None-Match: *`. A first write that fails with the error code `InvalidArgument` or `InvalidRequest` fails startup at once with `backend rejected the conditional PutObject (If-None-Match: *)`. Allow `s3:DeleteObject` on `__health/` for probe cleanup, or set `KAFSCALE_S3_PROBE_SKIP_DELETE=true` (Helm `operator.s3Probe.skipDelete`) to keep the probes. `KAFSCALE_S3_PROBE_PREFIX` (Helm `operator.s3Probe.prefix`) moves them. See [Conditional writes](supported.md#conditional-writes).
   - Code that implements `storage.S3Client` itself must make `UploadSegment` fail with `storage.ErrPreconditionFailed` when the key already exists.
 
 - With brokers found in etcd, the LFS HTTP API now sends `/lfs/produce` and multipart completion to the broker that owns the partition.

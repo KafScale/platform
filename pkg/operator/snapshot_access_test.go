@@ -18,6 +18,8 @@ package operator
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -57,12 +59,16 @@ type probeRecordingS3 struct {
 	deleteErr error
 }
 
-func (p *probeRecordingS3) UploadIndex(ctx context.Context, key string, body []byte) error {
+func (p *probeRecordingS3) UploadUnconditional(ctx context.Context, key string, body []byte) error {
 	p.uploads = append(p.uploads, key)
 	if p.uploadErr != nil {
 		return p.uploadErr
 	}
-	return p.MemoryS3Client.UploadIndex(ctx, key, body)
+	return p.MemoryS3Client.UploadUnconditional(ctx, key, body)
+}
+
+func (p *probeRecordingS3) UploadIndex(ctx context.Context, key string, body []byte) error {
+	return fmt.Errorf("index %s: %w", key, storage.ErrConditionUnsupported)
 }
 
 func (p *probeRecordingS3) UploadSegment(ctx context.Context, key string, body []byte) error {
@@ -130,7 +136,7 @@ func (h *snapshotAccessHarness) verify(t *testing.T) error {
 	return h.r.verifySnapshotS3Access(context.Background(), h.cluster, EtcdResolution{Managed: true})
 }
 
-func TestVerifySnapshotS3AccessUsesClusterBucketAndDeletesFixedProbe(t *testing.T) {
+func TestVerifySnapshotS3AccessUsesClusterBucketAndDeletesUniqueProbe(t *testing.T) {
 	h := newSnapshotAccessHarness(t)
 	if err := h.verify(t); err != nil {
 		t.Fatalf("verify: %v", err)
@@ -142,12 +148,12 @@ func TestVerifySnapshotS3AccessUsesClusterBucketAndDeletesFixedProbe(t *testing.
 	if cfg.Bucket != "bucket" || cfg.Endpoint != h.cluster.Spec.S3.Endpoint || !cfg.ForcePathStyle || cfg.AccessKeyID != "ak" || cfg.SecretAccessKey != "sk" {
 		t.Fatalf("snapshot check must use the cluster S3 target, got bucket=%q endpoint=%q pathStyle=%v", cfg.Bucket, cfg.Endpoint, cfg.ForcePathStyle)
 	}
-	wantKey := "_kafscale/etcd-snapshots/default/demo/health/access-probe.txt"
-	if len(h.s3.uploads) != 1 || h.s3.uploads[0] != wantKey {
-		t.Fatalf("probe uploads = %v, want [%s]", h.s3.uploads, wantKey)
+	wantKey := regexp.MustCompile(`^_kafscale/etcd-snapshots/default/demo/health/access-probe-[a-z2-7]{26}\.txt$`)
+	if len(h.s3.uploads) != 1 || !wantKey.MatchString(h.s3.uploads[0]) {
+		t.Fatalf("probe uploads = %v, want one key matching %s", h.s3.uploads, wantKey)
 	}
-	if len(h.s3.deletes) != 1 || h.s3.deletes[0] != wantKey {
-		t.Fatalf("probe deletes = %v, want [%s]", h.s3.deletes, wantKey)
+	if len(h.s3.deletes) != 1 || h.s3.deletes[0] != h.s3.uploads[0] {
+		t.Fatalf("probe deletes = %v, want [%s]", h.s3.deletes, h.s3.uploads[0])
 	}
 	if objects, _ := h.s3.ListSegments(context.Background(), "_kafscale/"); len(objects) != 0 {
 		t.Fatalf("probe objects left behind: %v", objects)
@@ -176,8 +182,8 @@ func TestVerifySnapshotS3AccessChecksAtMostOncePerInterval(t *testing.T) {
 	if err := h.verify(t); err != nil {
 		t.Fatalf("verify after interval: %v", err)
 	}
-	if len(h.s3.uploads) != 2 || h.s3.uploads[0] != h.s3.uploads[1] {
-		t.Fatalf("expected a second probe on the same key after the interval, got %v", h.s3.uploads)
+	if len(h.s3.uploads) != 2 || h.s3.uploads[0] == h.s3.uploads[1] {
+		t.Fatalf("expected a second probe on a new key after the interval, got %v", h.s3.uploads)
 	}
 }
 
@@ -414,5 +420,34 @@ func TestVerifySnapshotS3AccessUsesClusterKMSKey(t *testing.T) {
 	}
 	if len(h.configs) != 2 || h.configs[0].KMSKeyARN != "" || h.configs[1].KMSKeyARN != "arn:aws:kms:eu-west-1:111122223333:key/abc" {
 		t.Fatalf("probe must use the cluster KMS key and recheck when it changes, got %+v", h.configs)
+	}
+}
+
+func TestVerifySnapshotS3AccessIgnoresAKeptProbeAndCanSkipDelete(t *testing.T) {
+	h := newSnapshotAccessHarness(t)
+	t.Setenv(s3ProbeSkipDeleteEnv, "true")
+	kept := "_kafscale/etcd-snapshots/default/demo/health/access-probe.txt"
+	if err := h.s3.MemoryS3Client.UploadIndex(context.Background(), kept, []byte("locked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.verify(t); err != nil {
+		t.Fatalf("an object kept by a lock must not fail the check: %v", err)
+	}
+	if len(h.s3.deletes) != 0 {
+		t.Fatalf("probe deletes = %v with %s=true", h.s3.deletes, s3ProbeSkipDeleteEnv)
+	}
+	if len(h.s3.uploads) != 1 || h.s3.uploads[0] == kept {
+		t.Fatalf("probe uploads = %v, want one new key", h.s3.uploads)
+	}
+}
+
+func TestVerifySnapshotS3AccessWorksWhenConditionalWritesAreRejected(t *testing.T) {
+	h := newSnapshotAccessHarness(t)
+	if err := h.verify(t); err != nil {
+		t.Fatalf("a backend that rejects If-None-Match must still pass the snapshot access check: %v", err)
+	}
+	cond := meta.FindStatusCondition(h.cluster.Status.Conditions, "EtcdSnapshotAccess")
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("unexpected condition %+v", cond)
 	}
 }

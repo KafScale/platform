@@ -43,38 +43,69 @@ func TestSchemaRegistryS3CredentialsMatchRotationDocs(t *testing.T) {
 	if d.Kind != "Deployment" || d.Labels["app.kubernetes.io/component"] != "schema-registry" || d.Labels["app.kubernetes.io/instance"] != "rot" {
 		t.Fatalf("schema registry Deployment labels changed: kind=%q labels=%v", d.Kind, d.Labels)
 	}
-	want := map[string]string{"KAFSCALE_S3_ACCESS_KEY": "AWS_ACCESS_KEY_ID", "KAFSCALE_S3_SECRET_KEY": "AWS_SECRET_ACCESS_KEY"}
-	got := map[string]string{}
-	for _, c := range d.Spec.Template.Spec.Containers {
-		for _, e := range c.Env {
-			if e.Name == "KAFSCALE_S3_SESSION_TOKEN" || e.Name == "AWS_SESSION_TOKEN" {
-				t.Errorf("container %s maps %s; the rotation docs say the chart passes no session token", c.Name, e.Name)
-			}
-			if _, ok := want[e.Name]; !ok {
-				continue
-			}
-			if e.ValueFrom == nil || e.ValueFrom.SecretKeyRef == nil {
-				t.Errorf("container %s sets %s without a secretKeyRef", c.Name, e.Name)
-				continue
-			}
-			ref := e.ValueFrom.SecretKeyRef
-			if ref.Name != secret {
-				t.Errorf("%s reads Secret %q, want %q", e.Name, ref.Name, secret)
-			}
-			got[e.Name] = ref.Key
-		}
-		for _, src := range c.EnvFrom {
-			if src.SecretRef != nil {
-				t.Errorf("container %s loads Secret %q with envFrom; the rotation docs name only two keys", c.Name, src.SecretRef.Name)
-			}
+	spec := d.Spec.Template.Spec
+	if len(spec.Containers) != 1 {
+		t.Fatalf("containers = %d", len(spec.Containers))
+	}
+	c := spec.Containers[0]
+	for _, e := range c.Env {
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && e.ValueFrom.SecretKeyRef.Name == secret {
+			t.Errorf("%s picks one key from %s; the whole Secret must be loaded so AWS_SESSION_TOKEN reaches the registry", e.Name, secret)
 		}
 	}
-	for env, key := range want {
-		if got[env] != key {
-			t.Errorf("%s maps key %q, want %q from Secret %s", env, got[env], key, secret)
+	if len(c.EnvFrom) != 1 || c.EnvFrom[0].SecretRef == nil || c.EnvFrom[0].SecretRef.Name != secret {
+		t.Fatalf("envFrom = %+v, want the whole Secret %s", c.EnvFrom, secret)
+	}
+	dir := ""
+	for _, e := range c.Env {
+		if e.Name == "KAFSCALE_S3_CREDENTIALS_DIR" {
+			dir = e.Value
 		}
 	}
-	if v, ok := d.Spec.Template.Annotations["kafscale.io/s3-credentials-checksum"]; ok {
-		t.Errorf("pod template has kafscale.io/s3-credentials-checksum=%q; the rotation docs say a key change needs a manual restart", v)
+	mounted := false
+	for _, m := range c.VolumeMounts {
+		if m.Name == "s3-credentials" && m.MountPath == dir && m.ReadOnly && m.SubPath == "" {
+			mounted = true
+		}
+	}
+	if dir == "" || !mounted {
+		t.Fatalf("credentials dir %q must be a read-only mount without subPath so rotated keys are read without a restart, mounts %+v", dir, c.VolumeMounts)
+	}
+	found := false
+	for _, v := range spec.Volumes {
+		if v.Name == "s3-credentials" && v.Secret != nil && v.Secret.SecretName == secret {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("volumes = %+v", spec.Volumes)
+	}
+	if v := d.Spec.Template.Annotations["kafscale.io/s3-credentials-checksum"]; v != "unavailable" {
+		t.Errorf("kafscale.io/s3-credentials-checksum = %q, want \"unavailable\" under helm template so a Secret change rolls the pods on upgrade", v)
+	}
+
+}
+
+func TestSchemaRegistryWithoutCredentialsSecretHasNoMount(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	chart := filepath.Join("..", "..", "deploy", "helm", "kafscale")
+	data, err := exec.Command("helm", "template", "rot", chart, "--show-only", "templates/schema-registry-deployment.yaml",
+		"--set", "schemaRegistry.enabled=true", "--set", "schemaRegistry.etcdEndpoints[0]=http://etcd:2379",
+		"--set", "schemaRegistry.s3.bucket=b", "--set", "schemaRegistry.podAnnotations.team=data").CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template: %v %s", err, data)
+	}
+	var d appsv1.Deployment
+	if err := yaml.Unmarshal(data, &d); err != nil {
+		t.Fatal(err)
+	}
+	spec := d.Spec.Template.Spec
+	if len(spec.Volumes) != 0 || len(spec.Containers[0].EnvFrom) != 0 || len(spec.Containers[0].VolumeMounts) != 0 {
+		t.Fatalf("no credentialsSecret must add no Secret wiring: %+v", spec)
+	}
+	if d.Spec.Template.Annotations["team"] != "data" || d.Spec.Template.Annotations["kafscale.io/s3-credentials-checksum"] != "" {
+		t.Fatalf("annotations = %v", d.Spec.Template.Annotations)
 	}
 }

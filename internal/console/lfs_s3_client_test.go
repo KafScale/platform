@@ -17,7 +17,12 @@ package console
 
 import (
 	"context"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewLFSS3ClientNoBucket(t *testing.T) {
@@ -59,5 +64,42 @@ func TestNewLFSS3ClientDefaultRegion(t *testing.T) {
 	}
 	if client == nil {
 		t.Fatal("expected non-nil client")
+	}
+}
+
+func presignedQuery(t *testing.T, cfg LFSS3Config) url.Values {
+	t.Helper()
+	client, err := NewLFSS3Client(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := client.PresignGetObject(context.Background(), "obj", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed.Query()
+}
+
+func TestLFSS3ClientSendsSessionToken(t *testing.T) {
+	q := presignedQuery(t, LFSS3Config{Bucket: "b", Region: "us-east-1", Endpoint: "http://localhost:9000", ForcePathStyle: true, AccessKey: "test-ak", SecretKey: "test-sk", SessionToken: "test-token"})
+	if q.Get("X-Amz-Security-Token") != "test-token" {
+		t.Fatalf("session token missing from signed request: %v", q)
+	}
+}
+
+func TestLFSS3ClientReadsCredentialsDir(t *testing.T) {
+	dir := t.TempDir()
+	for name, value := range map[string]string{"AWS_ACCESS_KEY_ID": "dir-ak", "AWS_SECRET_ACCESS_KEY": "dir-sk", "AWS_SESSION_TOKEN": "dir-token"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := presignedQuery(t, LFSS3Config{Bucket: "b", Region: "us-east-1", Endpoint: "http://localhost:9000", ForcePathStyle: true, CredentialsDir: dir})
+	if !strings.HasPrefix(q.Get("X-Amz-Credential"), "dir-ak/") || q.Get("X-Amz-Security-Token") != "dir-token" {
+		t.Fatalf("credentials dir not used: %v", q)
 	}
 }

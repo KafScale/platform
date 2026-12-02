@@ -31,7 +31,7 @@ type ifMatchIgnoringS3 struct {
 }
 
 func (s *ifMatchIgnoringS3) UploadIndexIfMatch(ctx context.Context, key string, body []byte, etag string) error {
-	return s.UploadIndex(ctx, key, body)
+	return overwriteIndex(ctx, s.MemoryS3Client, key, body)
 }
 
 type racingS3 struct {
@@ -98,7 +98,7 @@ func TestImportReclaimLosesRace(t *testing.T) {
 	key := h.reg.idMarkerKey(7)
 	s3.race = func() {
 		s3.race = nil
-		if err := s3.UploadIndex(context.Background(), key, []byte("other-hash")); err != nil {
+		if err := overwriteIndex(context.Background(), s3.MemoryS3Client, key, []byte("other-hash")); err != nil {
 			t.Error(err)
 		}
 	}

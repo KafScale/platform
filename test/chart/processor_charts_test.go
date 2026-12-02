@@ -584,3 +584,284 @@ func TestIcebergProcessorCatalogTokenRequiresKey(t *testing.T) {
 		t.Fatalf("empty secretKey rendered: %v\n%s", err, out)
 	}
 }
+
+func TestSQLProcessorTLSSecretsMountForExecutorAndProxy(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	r := decodeProcessor(t, helmTemplateProcessor(t, c.dir,
+		"--set", "tls.existingSecret=exec-tls",
+		"--set", "proxy.enabled=true",
+		"--set", "proxy.tls.existingSecret=proxy-tls",
+		"--set", "env[0].name=FOO",
+		"--set", "env[0].value=bar"))
+	want := map[string]struct{ secret, prefix string }{
+		"demo-sql-processor":       {"exec-tls", "KAFSQL_SERVER_TLS_"},
+		"demo-sql-processor-proxy": {"proxy-tls", "KAFSQL_PROXY_TLS_"},
+	}
+	for _, d := range r.deployments {
+		w, ok := want[d.Name]
+		if !ok {
+			continue
+		}
+		delete(want, d.Name)
+		spec := d.Spec.Template.Spec
+		var secret string
+		for _, v := range spec.Volumes {
+			if v.Name == "tls" && v.Secret != nil {
+				secret = v.Secret.SecretName
+			}
+		}
+		if secret != w.secret {
+			t.Errorf("%s tls volume Secret = %q, want %q", d.Name, secret, w.secret)
+		}
+		ctr := spec.Containers[0]
+		mounted := false
+		for _, m := range ctr.VolumeMounts {
+			if m.Name == "tls" && m.MountPath == "/etc/kafsql/tls" && m.ReadOnly {
+				mounted = true
+			}
+		}
+		if !mounted {
+			t.Errorf("%s does not mount the tls volume read-only at /etc/kafsql/tls", d.Name)
+		}
+		env := map[string]string{}
+		for _, e := range ctr.Env {
+			env[e.Name] = e.Value
+		}
+		if env[w.prefix+"CERT_FILE"] != "/etc/kafsql/tls/tls.crt" || env[w.prefix+"KEY_FILE"] != "/etc/kafsql/tls/tls.key" {
+			t.Errorf("%s tls env = %v", d.Name, env)
+		}
+		if d.Name == "demo-sql-processor" && env["FOO"] != "bar" {
+			t.Errorf("executor lost extra env: %v", env)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("deployments not rendered: %v", want)
+	}
+}
+
+func TestSQLProcessorNoTLSByDefault(t *testing.T) {
+	requireHelm(t)
+	r := decodeProcessor(t, helmTemplateProcessor(t, processorCharts()[1].dir, "--set", "proxy.enabled=true"))
+	for _, d := range r.deployments {
+		for _, v := range d.Spec.Template.Spec.Volumes {
+			if v.Name == "tls" {
+				t.Errorf("%s mounts a tls volume without tls.existingSecret", d.Name)
+			}
+		}
+		for _, e := range d.Spec.Template.Spec.Containers[0].Env {
+			if strings.Contains(e.Name, "_TLS_") {
+				t.Errorf("%s sets %s without a TLS Secret", d.Name, e.Name)
+			}
+		}
+	}
+}
+
+func TestSQLProcessorUpstreamTLSMountsTheCASecretForTheProxyOnly(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	r := decodeProcessor(t, helmTemplateProcessor(t, c.dir,
+		"--set", "tls.existingSecret=exec-tls",
+		"--set", "proxy.enabled=true",
+		"--set", "proxy.upstreamTLS.enabled=true",
+		"--set", "proxy.upstreamTLS.caSecret.name=executor-ca",
+		"--set", "proxy.upstreamTLS.caSecret.key=root.pem"))
+	seen := map[string]bool{}
+	for _, d := range r.deployments {
+		spec := d.Spec.Template.Spec
+		ctr := spec.Containers[0]
+		env := map[string]string{}
+		for _, e := range ctr.Env {
+			env[e.Name] = e.Value
+		}
+		var volume *corev1.Volume
+		for i := range spec.Volumes {
+			if spec.Volumes[i].Name == "upstream-ca" {
+				volume = &spec.Volumes[i]
+			}
+		}
+		mounted := false
+		for _, m := range ctr.VolumeMounts {
+			if m.Name == "upstream-ca" && m.MountPath == "/etc/kafsql/upstream-ca" && m.ReadOnly {
+				mounted = true
+			}
+		}
+		if d.Name != "demo-sql-processor-proxy" {
+			if volume != nil || mounted || env["KAFSQL_PROXY_UPSTREAM_TLS"] != "" || env["KAFSQL_PROXY_UPSTREAM_CA_FILE"] != "" {
+				t.Errorf("%s must not get the upstream CA wiring", d.Name)
+			}
+			continue
+		}
+		seen[d.Name] = true
+		if env["KAFSQL_PROXY_UPSTREAM_TLS"] != "true" {
+			t.Errorf("proxy KAFSQL_PROXY_UPSTREAM_TLS = %q", env["KAFSQL_PROXY_UPSTREAM_TLS"])
+		}
+		if env["KAFSQL_PROXY_UPSTREAM_CA_FILE"] != "/etc/kafsql/upstream-ca/root.pem" {
+			t.Errorf("proxy KAFSQL_PROXY_UPSTREAM_CA_FILE = %q", env["KAFSQL_PROXY_UPSTREAM_CA_FILE"])
+		}
+		if !mounted {
+			t.Error("proxy does not mount the upstream CA read-only at /etc/kafsql/upstream-ca")
+		}
+		if volume == nil || volume.Secret == nil || volume.Secret.SecretName != "executor-ca" {
+			t.Fatalf("proxy upstream-ca volume = %+v", volume)
+		}
+		if len(volume.Secret.Items) != 1 || volume.Secret.Items[0].Key != "root.pem" || volume.Secret.Items[0].Path != "root.pem" {
+			t.Errorf("proxy upstream-ca items = %+v, want only the CA key", volume.Secret.Items)
+		}
+	}
+	if !seen["demo-sql-processor-proxy"] {
+		t.Fatal("proxy Deployment not rendered")
+	}
+}
+
+func TestSQLProcessorUpstreamTLSDefaultsToTheCrtKeyAndIsOffByDefault(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	off := decodeProcessor(t, helmTemplateProcessor(t, c.dir, "--set", "proxy.enabled=true"))
+	for _, d := range off.deployments {
+		for _, v := range d.Spec.Template.Spec.Volumes {
+			if v.Name == "upstream-ca" {
+				t.Errorf("%s mounts an upstream CA without proxy.upstreamTLS.enabled", d.Name)
+			}
+		}
+		for _, e := range d.Spec.Template.Spec.Containers[0].Env {
+			if strings.HasPrefix(e.Name, "KAFSQL_PROXY_UPSTREAM_") {
+				t.Errorf("%s sets %s without proxy.upstreamTLS.enabled", d.Name, e.Name)
+			}
+		}
+	}
+	on := decodeProcessor(t, helmTemplateProcessor(t, c.dir,
+		"--set", "tls.existingSecret=exec-tls",
+		"--set", "proxy.enabled=true",
+		"--set", "proxy.upstreamTLS.enabled=true",
+		"--set", "proxy.upstreamTLS.caSecret.name=executor-ca"))
+	for _, d := range on.deployments {
+		if d.Name != "demo-sql-processor-proxy" {
+			continue
+		}
+		for _, e := range d.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "KAFSQL_PROXY_UPSTREAM_CA_FILE" && e.Value != "/etc/kafsql/upstream-ca/ca.crt" {
+				t.Errorf("default CA file = %q, want /etc/kafsql/upstream-ca/ca.crt", e.Value)
+			}
+		}
+	}
+}
+
+func TestSQLProcessorUpstreamTLSNeedsItsInputs(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	cases := map[string]struct {
+		args []string
+		want string
+	}{
+		"no CA Secret name": {
+			args: []string{"--set", "tls.existingSecret=exec-tls"},
+			want: "proxy.upstreamTLS.caSecret.name is required",
+		},
+		"empty CA key": {
+			args: []string{"--set", "tls.existingSecret=exec-tls", "--set", "proxy.upstreamTLS.caSecret.name=executor-ca", "--set", "proxy.upstreamTLS.caSecret.key="},
+			want: "proxy.upstreamTLS.caSecret.key is required",
+		},
+		"executor without TLS": {
+			args: []string{"--set", "proxy.upstreamTLS.caSecret.name=executor-ca"},
+			want: "needs tls.existingSecret",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"template", "demo", c.dir, "--set", "proxy.enabled=true", "--set", "proxy.upstreamTLS.enabled=true"}, tc.args...)
+			out, err := exec.Command("helm", args...).CombinedOutput()
+			if err == nil {
+				t.Fatalf("helm template must fail:\n%s", out)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Fatalf("helm output = %s, want %q", out, tc.want)
+			}
+		})
+	}
+}
+
+func icebergRendered(t *testing.T, args ...string) (appsv1.Deployment, map[string]any) {
+	t.Helper()
+	requireHelm(t)
+	data := helmTemplateProcessor(t, processorCharts()[0].dir, args...)
+	var config map[string]any
+	for _, doc := range splitYAML(data) {
+		var cm corev1.ConfigMap
+		if err := yaml.Unmarshal(doc, &cm); err == nil && cm.Kind == "ConfigMap" {
+			if err := yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &config); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	out := decodeProcessor(t, data)
+	if len(out.deployments) != 1 {
+		t.Fatalf("deployments = %d", len(out.deployments))
+	}
+	return out.deployments[0], config
+}
+
+func TestIcebergProcessorSchemaRegistryURLIsEmptyByDefault(t *testing.T) {
+	_, config := icebergRendered(t)
+	registry, _ := config["schema"].(map[string]any)["registry"].(map[string]any)
+	if url, ok := registry["base_url"]; !ok || url != "" {
+		t.Fatalf("rendered schema.registry.base_url = %v, want an empty default so mappings without columns are not sent to an example registry", url)
+	}
+	raw, err := os.ReadFile(filepath.Join(processorCharts()[0].dir, "config", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file map[string]any
+	if err := yaml.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if url := file["schema"].(map[string]any)["registry"].(map[string]any)["base_url"]; url != "" {
+		t.Fatalf("config/config.yaml schema.registry.base_url = %v, want empty", url)
+	}
+}
+
+func TestIcebergProcessorRollsOnConfigChange(t *testing.T) {
+	d, _ := icebergRendered(t)
+	first := d.Spec.Template.Annotations["checksum/config"]
+	if first == "" {
+		t.Fatal("pod template has no checksum/config annotation")
+	}
+	changed, _ := icebergRendered(t, "--set", "config.processor.poll_interval_seconds=7")
+	if changed.Spec.Template.Annotations["checksum/config"] == first {
+		t.Fatal("checksum/config did not change with the rendered config")
+	}
+	same, _ := icebergRendered(t)
+	if same.Spec.Template.Annotations["checksum/config"] != first {
+		t.Fatal("checksum/config is not stable")
+	}
+	external, _ := icebergRendered(t, "--set", "config.existingConfigMap=mine")
+	if v, ok := external.Spec.Template.Annotations["checksum/config"]; ok {
+		t.Fatalf("checksum/config = %q with config.existingConfigMap, which the chart cannot see", v)
+	}
+}
+
+func TestIcebergProcessorRollsOnReferencedSecretChange(t *testing.T) {
+	plain, _ := icebergRendered(t)
+	if v, ok := plain.Spec.Template.Annotations["checksum/secrets"]; ok {
+		t.Fatalf("checksum/secrets = %q without referenced Secrets", v)
+	}
+	seen := map[string]string{}
+	for name, args := range map[string][]string{
+		"catalog token": {"--set", "catalogToken.secretName=catalog-token"},
+		"s3":            {"--set", "s3.credentialsSecretRef=iceberg-s3"},
+		"envFrom":       {"--set", "envFromSecret=extra"},
+		"rotated s3":    {"--set", "s3.credentialsSecretRef=iceberg-s3-v2"},
+	} {
+		d, _ := icebergRendered(t, args...)
+		sum := d.Spec.Template.Annotations["checksum/secrets"]
+		if sum == "" {
+			t.Fatalf("%s: no checksum/secrets annotation", name)
+		}
+		for other, prev := range seen {
+			if prev == sum {
+				t.Fatalf("%s and %s render the same checksum/secrets", name, other)
+			}
+		}
+		seen[name] = sum
+	}
+}

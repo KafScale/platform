@@ -396,6 +396,9 @@ func TestProduceFencingConflictDoesNotBlockOtherPartitions(t *testing.T) {
 				}
 			}
 			if tc.index == "corrupt" {
+				if err := s3.DeleteIndex(ctx, indexKey); err != nil {
+					t.Fatal(err)
+				}
 				if err := s3.UploadIndex(ctx, indexKey, []byte("corrupt")); err != nil {
 					t.Fatal(err)
 				}

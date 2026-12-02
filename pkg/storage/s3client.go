@@ -30,6 +30,12 @@ var ErrConditionalConflict = errors.New("conditional request conflict")
 
 var ErrConditionUnsupported = errors.New("conditional request not supported")
 
+var ErrObjectLocked = errors.New("object locked by bucket policy")
+
+type UnconditionalWriter interface {
+	UploadUnconditional(ctx context.Context, key string, body []byte) error
+}
+
 type conditionRejectedError struct{}
 
 func (conditionRejectedError) Error() string {
@@ -103,6 +109,7 @@ type S3Config struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	SessionToken    string
+	CredentialsDir  string
 	KMSKeyARN       string
 	MaxConnections  int
 }
