@@ -989,7 +989,7 @@ func (s *Server) explainQuery(ctx context.Context, parsed kafsql.Query) ([]strin
 	if err != nil {
 		return nil, err
 	}
-	segments, err := s.listCurrentSegments(ctx, lister, parsed.Topic, parsed.JoinTopic)
+	segments, err := s.listCurrentSegments(ctx, lister, false, parsed.Topic, parsed.JoinTopic)
 	if err != nil {
 		return nil, err
 	}
@@ -1449,7 +1449,7 @@ func (s *Server) handleSelect(ctx context.Context, backend *pgproto3.Backend, pa
 		return queryResult{}, err
 	}
 
-	segments, err := s.listCurrentSegments(ctx, lister, parsed.Topic)
+	segments, err := s.listCurrentSegments(ctx, lister, canVerifyFooter(dec), parsed.Topic)
 	if err != nil {
 		return queryResult{}, err
 	}
@@ -1502,7 +1502,7 @@ func (s *Server) handleSelect(ctx context.Context, backend *pgproto3.Backend, pa
 	limitReached := false
 	var rows []rowResult
 	var tailRows []rowResult
-	segmentsScanned, err := scanSegments(ctx, dec, candidates, s.readConcurrency(), s.readLimiter, func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
+	segmentsScanned, err := scanSegments(ctx, dec, candidates, s.readConcurrency(), s.readLimiter, s.footerReporter(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			if timeMin != nil && record.Timestamp < *timeMin {
 				continue
@@ -1870,7 +1870,7 @@ func (s *Server) handleAggregateSelect(ctx context.Context, backend *pgproto3.Ba
 
 	groups := make(map[string]*groupState)
 	bytesScanned := int64(0)
-	segmentsScanned, err := scanSegments(ctx, dec, segments, s.readConcurrency(), s.readLimiter, func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
+	segmentsScanned, err := scanSegments(ctx, dec, segments, s.readConcurrency(), s.readLimiter, s.footerReporter(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			if timeMin != nil && record.Timestamp < *timeMin {
 				continue
@@ -2435,7 +2435,7 @@ func (s *Server) handleJoinSelect(ctx context.Context, backend *pgproto3.Backend
 		return queryResult{}, err
 	}
 
-	segments, err := s.listCurrentSegments(ctx, lister, parsed.Topic, parsed.JoinTopic)
+	segments, err := s.listCurrentSegments(ctx, lister, canVerifyFooter(dec), parsed.Topic, parsed.JoinTopic)
 	if err != nil {
 		return queryResult{}, err
 	}
@@ -2566,7 +2566,7 @@ func (s *Server) loadRecords(ctx context.Context, dec decoder.Decoder, segments 
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	_, err := scanSegments(ctx, dec, matching, s.readConcurrency(), s.readLimiter, func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
+	_, err := scanSegments(ctx, dec, matching, s.readConcurrency(), s.readLimiter, s.footerReporter(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
 			bytesScanned += int64(len(record.Key) + len(record.Value))
 			out = append(out, joinRecord{Record: record, SegmentKey: segment.SegmentKey})

@@ -17,6 +17,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -90,12 +91,28 @@ func decodeSegmentRef(ctx context.Context, dec decoder.Decoder, segment discover
 				Modified: segment.LastModified,
 				ETag:     segment.ETag,
 			},
+			VerifyFooter: segment.Unverified,
 		})
 	}
 	return dec.Decode(ctx, segment.SegmentKey, segment.IndexKey, segment.Topic, segment.Partition)
 }
 
-func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery.SegmentRef, concurrency int, limiter *readLimiter, visit segmentVisitor) (int, error) {
+type footerReport func(segment discovery.SegmentRef, ok bool)
+
+func (s *Server) footerReporter() footerReport {
+	return func(segment discovery.SegmentRef, ok bool) {
+		if lister, err := s.getLister(); err == nil {
+			discovery.ReportFooter(lister, segment, ok)
+		}
+	}
+}
+
+func canVerifyFooter(dec decoder.Decoder) bool {
+	_, ok := dec.(decoder.SegmentDecoder)
+	return ok
+}
+
+func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery.SegmentRef, concurrency int, limiter *readLimiter, report footerReport, visit segmentVisitor) (int, error) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -153,12 +170,21 @@ func scanSegments(ctx context.Context, dec decoder.Decoder, segments []discovery
 			limiter.release()
 			held[i] = false
 		}
+		if errors.Is(result.err, decoder.ErrIncompleteSegment) {
+			if report != nil {
+				report(segment, false)
+			}
+			continue
+		}
 		scanned++
 		if window < concurrency {
 			window = min(window*2, concurrency)
 		}
 		if result.err != nil {
 			return scanned, result.err
+		}
+		if segment.Unverified && report != nil {
+			report(segment, true)
 		}
 		more, err := visit(segment, result.records)
 		if err != nil || !more {

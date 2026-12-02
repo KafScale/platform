@@ -25,6 +25,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -216,4 +217,49 @@ func (f *fakeGetObjectClient) GetObject(ctx context.Context, params *s3.GetObjec
 		return nil, errors.New("missing object")
 	}
 	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(data))}, nil
+}
+
+func TestDecodeVerifiesTheFooterOfADownloadedSegment(t *testing.T) {
+	good := buildSegment(buildBatch(5, 1000, buildRecord(0, 0, []byte("k"), []byte("v"))))
+	bad := append([]byte(nil), good...)
+	copy(bad[len(bad)-4:], "ABC!")
+	short := []byte("KA")
+	client := &fakeGetObjectClient{objects: map[string][]byte{"good.kfs": good, "bad.kfs": bad, "short.kfs": short}}
+	dec := &s3Decoder{client: client, bucket: "test-bucket", metrics: newS3Metrics()}
+	before := testutil.ToFloat64(metrics.DecodeErrors)
+
+	records, err := dec.DecodeSegment(context.Background(), Segment{Key: "good.kfs", Topic: "orders", VerifyFooter: true})
+	if err != nil || len(records) != 1 {
+		t.Fatalf("segment with footer: %d records, %v", len(records), err)
+	}
+	for _, key := range []string{"bad.kfs", "short.kfs"} {
+		_, err = dec.DecodeSegment(context.Background(), Segment{Key: key, Topic: "orders", VerifyFooter: true})
+		if !errors.Is(err, ErrIncompleteSegment) {
+			t.Fatalf("%s: got %v, want ErrIncompleteSegment", key, err)
+		}
+	}
+	if got := testutil.ToFloat64(metrics.DecodeErrors); got != before {
+		t.Fatalf("missing footer counted as decode error: %v -> %v", before, got)
+	}
+	if _, err = dec.DecodeSegment(context.Background(), Segment{Key: "bad.kfs", Topic: "orders"}); errors.Is(err, ErrIncompleteSegment) {
+		t.Fatalf("footer must only be checked when asked for")
+	}
+	if len(client.requests) != 4 {
+		t.Fatalf("requests %v, want one full download per call and no range read", client.requests)
+	}
+}
+
+func TestDecodeDoesNotCacheASegmentWithoutFooter(t *testing.T) {
+	good := buildSegment(buildBatch(5, 1000, buildRecord(0, 0, []byte("k"), []byte("v"))))
+	bad := append([]byte(nil), good...)
+	copy(bad[len(bad)-4:], "ABC!")
+	client := &fakeGetObjectClient{objects: map[string][]byte{"seg.kfs": bad}}
+	dec := &s3Decoder{client: client, bucket: "test-bucket", metrics: newS3Metrics(), cache: newSegmentCache(1<<20, 1<<20)}
+	version := SegmentVersion{Size: int64(len(bad)), Modified: time.Unix(1_800_000_000, 0)}
+	if _, err := dec.DecodeSegment(context.Background(), Segment{Key: "seg.kfs", Topic: "orders", Version: version, VerifyFooter: true}); !errors.Is(err, ErrIncompleteSegment) {
+		t.Fatalf("got %v", err)
+	}
+	if _, cached := dec.cache.get("seg.kfs", version); cached {
+		t.Fatalf("segment without footer was cached")
+	}
 }

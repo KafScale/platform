@@ -61,16 +61,16 @@ func TestSelectReadsCurrentGenerationFromEtcd(t *testing.T) {
 
 func TestListCurrentSegmentsErrors(t *testing.T) {
 	srv := withGenerations(generationTestServer(), staticGenerations{err: errors.New("etcd down")})
-	if _, err := srv.listCurrentSegments(context.Background(), srv.lister); err == nil {
+	if _, err := srv.listCurrentSegments(context.Background(), srv.lister, false); err == nil {
 		t.Fatal("expected generation error")
 	}
 	srv = New(config.Config{}, nil)
 	srv.generationsInit = true
 	srv.generationsErr = errors.New("dial failed")
-	if _, err := srv.listCurrentSegments(context.Background(), &mockLister{}); err != nil {
+	if _, err := srv.listCurrentSegments(context.Background(), &mockLister{}, false); err != nil {
 		t.Fatalf("cached initialization failure should be retried: %v", err)
 	}
-	if _, err := srv.listCurrentSegments(context.Background(), &errLister{}); err == nil {
+	if _, err := srv.listCurrentSegments(context.Background(), &errLister{}, false); err == nil {
 		t.Fatal("expected list error")
 	}
 	if got := storageGeneration(discovery.SegmentRef{Topic: "orders", StorageTopic: "orders@x"}); got != 0 {
@@ -138,14 +138,14 @@ func (l *topicRecordingLister) ListTopics(ctx context.Context, topics []string) 
 func TestListCurrentSegmentsAsksOnlyForTheQueriedTopics(t *testing.T) {
 	srv := withGenerations(New(config.Config{}, nil), nil)
 	lister := &topicRecordingLister{}
-	segments, err := srv.listCurrentSegments(context.Background(), lister, "orders", "payments")
+	segments, err := srv.listCurrentSegments(context.Background(), lister, false, "orders", "payments")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(segments) != 2 || len(lister.asked) != 1 || len(lister.asked[0]) != 2 || lister.asked[0][0] != "orders" || lister.asked[0][1] != "payments" {
 		t.Fatalf("segments %+v, asked %v", segments, lister.asked)
 	}
-	if _, err := srv.listCurrentSegments(context.Background(), lister, "orders", ""); err != nil || len(lister.asked[1]) != 1 {
+	if _, err := srv.listCurrentSegments(context.Background(), lister, false, "orders", ""); err != nil || len(lister.asked[1]) != 1 {
 		t.Fatalf("empty join topic was passed on: %v %v", lister.asked, err)
 	}
 }

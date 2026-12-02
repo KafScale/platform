@@ -38,7 +38,8 @@ type verifiedEntry struct {
 	id        verifiedID
 	timeIndex *timeIndexFooter
 
-	noTimeIndex bool
+	noTimeIndex   bool
+	footerChecked bool
 }
 
 type verifiedSegments struct {

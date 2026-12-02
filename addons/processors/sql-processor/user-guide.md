@@ -321,24 +321,33 @@ bucket, including topics whose name starts with the same text such as
 query only forgets remembered segments of the topics it lists.
 
 A segment is used once its `.kfs` and `.index` objects exist and the `.kfs`
-ends with the footer magic. KAFSQL reads the last 4 bytes of each new segment to
-check this, up to `discovery_cache.check_concurrency` reads at a time (default
-16, `KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY`). A complete segment never
-changes, so KAFSQL remembers the segments it has checked, keyed by object key,
-size and last modified time, and does not read them again. With the time index
-on, the time index footer of the segment is kept with it, and so is the fact
-that a segment has no readable time index (the `.kfst` object is missing or its
-footer is invalid); other read errors are retried on the next listing. A
-`.kfst` object added after a segment was checked is used once the segment drops
-out of the memory, its size or last modified time changes, or the executor
-restarts. Until then the segment is read without time pruning, which only
-costs speed. The memory holds up to
-`discovery_cache.verified_max_entries` segments (default 100000,
-`KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES`), dropping the least recently used
-ones first. A negative value turns it off. A segment that no longer shows up in
-a listing of its topic is dropped from the memory, and a segment whose size or
-last modified time changed is checked again. Segments without a footer are not
-remembered and are checked on every listing.
+ends with the footer magic. A query that reads segments does not make a separate
+footer read for them: it downloads each segment anyway, so it checks the footer
+in the downloaded bytes and remembers the result. A segment whose downloaded
+bytes lack the footer is skipped, without an error, as if it had not been
+listed. It is dropped from the cached listing, not remembered as checked, and
+checked again the next time its topic is listed after the cache expires.
+Segments a query does not read, for example because the time range or offsets
+rule them out, are not downloaded and so are not checked by that query.
+
+Listings that do not download segments, such as `EXPLAIN`, still read the last
+4 bytes of each segment they have not checked yet, up to
+`discovery_cache.check_concurrency` reads at a time (default 16,
+`KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY`). A complete segment never changes,
+so KAFSQL remembers the segments it has checked, keyed by object key, size and
+last modified time, and does not check them again. With the time index on, the
+time index footer of the segment is kept with it, and so is the fact that a
+segment has no readable time index (the `.kfst` object is missing or its footer
+is invalid); other read errors are retried on the next listing. A `.kfst`
+object added after a segment was checked is used once the segment drops out of
+the memory, its size or last modified time changes, or the executor restarts.
+Until then the segment is read without time pruning, which only costs speed. The
+memory holds up to `discovery_cache.verified_max_entries` segments (default
+100000, `KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES`), dropping the least
+recently used ones first. A negative value turns it off. A segment that no
+longer shows up in a listing of its topic is dropped from the memory, and a
+segment whose size or last modified time changed is checked again. Segments
+without a footer are not remembered as checked.
 
 The listing of each topic is then cached for `discovery_cache.ttl_seconds`
 (default 60, `KAFSQL_DISCOVERY_CACHE_TTL_SECONDS`), so new segments show up in
@@ -348,7 +357,7 @@ at most `discovery_cache.max_entries` segments (default 10000,
 remembered topics, including topics with no segments. Expired topic entries are
 dropped on the next listing, not only when the segment cap is exceeded. A topic
 with more segments than `max_entries` is not cached; its listing still skips
-the footer reads of segments it has seen.
+the footer checks of segments it has seen.
 
 ## Segment Reads
 
@@ -382,8 +391,14 @@ the defaults (20 and 32) need about 520 MiB for decoded segments in normal
 use, and up to 52 GiB if every segment decodes to the full 1 GiB budget. Lower
 `max_parallel_reads` or `max_decompressed_bytes` if segments are large and
 memory is tight. To read faster, raise `read_concurrency` for the topics you
-scan most: at 65 ms per segment read, a cold scan of 2000 segments takes about
-16 s at the default of 8, and about 8 s at 16.
+scan most. A cold scan reads each segment once, with one object GET and no
+separate footer read. In a test with a fake S3 that answers every call after
+65 ms, a cold `SELECT count(*)` over 2000 segments made 2000 object GETs and
+took 16.6 s at the default of 8 and 8.4 s at 16. That is the number of
+segments times the latency divided by the read concurrency, plus a short ramp
+up. Real storage adds its own latency and transfer time, so measure your own
+setup. Before this change the same scan made 4000 GETs (a footer read and a
+download per segment) and took 24.8 s at the default of 8.
 
 Downloaded segments are kept in memory for later queries. The segment cache
 holds at most `segment_cache.max_bytes` of segment data (default 256 MiB,
