@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -33,7 +34,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/jackc/pgproto3/v2"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/config"
+	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/metrics"
 )
 
 const (
@@ -89,6 +93,7 @@ func TestMinioE2ESQL(t *testing.T) {
 			MaxUnbounded:     10000,
 			RequireTimeBound: true,
 		},
+		SegmentCache: config.SegmentCacheConfig{MaxBytes: 64 << 20, MaxSegmentBytes: 32 << 20},
 	}
 	srv := New(cfg, nil)
 
@@ -100,19 +105,52 @@ func TestMinioE2ESQL(t *testing.T) {
 	sendStartupMessage(t, clientConn)
 	readUntilReady(t, frontend)
 
-	countRows := runQueryRows(t, frontend, "SELECT count(*) FROM orders LAST 1h;")
-	if len(countRows) != 1 || string(countRows[0][0]) != "200" {
-		t.Fatalf("unexpected count result: %+v", countRows)
+	type pass struct {
+		count [][][]byte
+		tail  [][][]byte
+		join  [][][]byte
+	}
+	run := func() pass {
+		return pass{
+			count: runQueryRows(t, frontend, "SELECT count(*) FROM orders LAST 1h;"),
+			tail:  runQueryRows(t, frontend, "SELECT _offset FROM orders TAIL 1;"),
+			join:  runQueryRows(t, frontend, "SELECT o._key, p._key FROM orders o JOIN payments p WITHIN 10m LAST 1h;"),
+		}
+	}
+	check := func(name string, got pass) {
+		if len(got.count) != 1 || string(got.count[0][0]) != "200" {
+			t.Fatalf("%s: unexpected count result: %+v", name, got.count)
+		}
+		if len(got.tail) != 1 || string(got.tail[0][0]) != "199" {
+			t.Fatalf("%s: unexpected offset result: %+v", name, got.tail)
+		}
+		if len(got.join) != 50 {
+			t.Fatalf("%s: expected 50 join rows, got %d", name, len(got.join))
+		}
 	}
 
-	offsetRows := runQueryRows(t, frontend, "SELECT _offset FROM orders TAIL 1;")
-	if len(offsetRows) != 1 || string(offsetRows[0][0]) != "199" {
-		t.Fatalf("unexpected offset result: %+v", offsetRows)
+	hits := testutil.ToFloat64(metrics.SegmentCacheHits)
+	misses := testutil.ToFloat64(metrics.SegmentCacheMisses)
+	first := run()
+	check("first pass", first)
+	firstHits := testutil.ToFloat64(metrics.SegmentCacheHits) - hits
+	firstMisses := testutil.ToFloat64(metrics.SegmentCacheMisses) - misses
+	if firstMisses < 2 {
+		t.Fatalf("first pass downloaded %v segments, want at least the 2 topics", firstMisses)
 	}
 
-	joinRows := runQueryRows(t, frontend, "SELECT o._key, p._key FROM orders o JOIN payments p WITHIN 10m LAST 1h;")
-	if len(joinRows) != 50 {
-		t.Fatalf("expected 50 join rows, got %d", len(joinRows))
+	hits = testutil.ToFloat64(metrics.SegmentCacheHits)
+	misses = testutil.ToFloat64(metrics.SegmentCacheMisses)
+	second := run()
+	check("second pass", second)
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("results changed on the second pass:\nfirst  %+v\nsecond %+v", first, second)
+	}
+	if got := testutil.ToFloat64(metrics.SegmentCacheHits) - hits; got < 4 {
+		t.Fatalf("second pass segment cache hits rose by %v (first pass %v), want at least 4", got, firstHits)
+	}
+	if got := testutil.ToFloat64(metrics.SegmentCacheMisses) - misses; got != 0 {
+		t.Fatalf("second pass downloaded %v segments, want none", got)
 	}
 }
 
