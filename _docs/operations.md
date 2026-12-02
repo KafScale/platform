@@ -178,7 +178,7 @@ helm upgrade --install kafscale deploy/helm/kafscale \
 
 Keep the other `--set` flags your install already uses, because an upgrade with only this flag resets them.
 
-- **TLS**: For Kafka clients, use the proxy mTLS listener (see [Kafka proxy authentication](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md)) or terminate TLS at a LoadBalancer (see [Proxy TLS via LoadBalancer](#proxy-tls-via-loadbalancer)). Brokers and the console have no TLS listener of their own; terminate TLS at your ingress or service mesh.
+- **TLS**: For Kafka clients, use the proxy mTLS listener (see [Kafka proxy authentication](/kafka-authentication/)) or terminate TLS at a LoadBalancer (see [Proxy TLS via LoadBalancer](#proxy-tls-via-loadbalancer)). Brokers and the console have no TLS listener of their own; terminate TLS at your ingress or service mesh.
 - **Admin APIs**: Create/Delete Topics are enabled by default. Set `KAFSCALE_ALLOW_ADMIN_APIS=false` on broker pods to disable them, and gate external access via mTLS, ingress auth, or network policies.
 - **Topic deletion**: DeleteTopics keeps the topic's data in S3.
   - Each broker drops its cached partition logs for the topic. A topic re-created with the same name starts empty at offset 0 under a new prefix.
@@ -200,7 +200,7 @@ Keep the other `--set` flags your install already uses, because an upgrade with 
   - Use `KAFSCALE_ACL_FAIL_OPEN=true` to allow traffic when the ACL config is missing/invalid (default is fail-closed).
   - **Authenticated proxy**: With `KAFSCALE_PROXY_IDENTITY_KEY_FILE` configured,
     the broker requires the proxy identity handshake and ignores legacy principal
-    sources. See [Kafka proxy authentication](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md).
+    sources. See [Kafka proxy authentication](/kafka-authentication/).
   - **Principal source**: Set `KAFSCALE_PRINCIPAL_SOURCE` to `client_id` (default), `remote_addr`, or `proxy_addr`. Use `proxy_addr` with `KAFSCALE_PROXY_PROTOCOL=true` to derive principals from a trusted TCP proxy (PROXY protocol v1/v2).
   - **Auth denials**: Broker logs emit a rate-limited `authorization denied` entry with principal/action/resource context.
   - **Trust boundary**: Only enable `proxy_addr`/PROXY protocol when brokers are reachable *only* through a trusted LB or sidecar that injects the header. Do not expose brokers directly, or clients can spoof identity.
@@ -229,7 +229,7 @@ The chart passes `configJson` and `configFile` to the operator as quoted strings
 ### Proxy TLS via LoadBalancer
 
 For per-client authentication and broker ACLs, use the native proxy mTLS listener
-with TLS passthrough. See [Kafka proxy authentication](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md).
+with TLS passthrough. See [Kafka proxy authentication](/kafka-authentication/).
 The external termination configuration below provides transport security but does
 not forward certificate identities.
 
@@ -461,7 +461,7 @@ the default chain because its provider may resolve credentials later.
 ## Ops API examples
 
 Kafscale exposes Kafka admin APIs for operator workflows (consumer group visibility,
-config inspection, cleanup). Command examples, API coverage, and config whitelists live in [Ops API](https://github.com/KafScale/platform/blob/main/docs/ops-api.md#ops-examples).
+config inspection, cleanup). Command examples, API coverage, and config whitelists live in [Ops API](/ops-api/#ops-examples).
 
 ## etcd availability & storage
 
@@ -531,7 +531,7 @@ When `spec.s3.kmsKeyArn` is set, the snapshot Job uploads with `--sse aws:kms` a
 
 Only set `spec.s3.kmsKeyArn` when the S3 provider supports SSE-KMS. Cloudflare R2, and other providers without it, reject writes that ask for SSE-KMS, so broker writes, LFS uploads and snapshots fail.
 
-When `protectBucket` is on, the Job needs `s3:PutBucketPublicAccessBlock`, and `s3:PutBucketVersioning` for a separate snapshot bucket. If the provider answers `NotImplemented` to bucket versioning, the Job logs `bucket versioning unsupported by endpoint; continuing` and still uploads the snapshot. Any other versioning error, for example `AccessDenied`, fails the Job. The public access block is best effort: any error logs `public access block unsupported by endpoint; continuing`. See [S3 provider support](https://github.com/KafScale/platform/blob/main/docs/supported.md#etcd-snapshot-bucket-protection) for which providers support each call.
+When `protectBucket` is on, the Job needs `s3:PutBucketPublicAccessBlock`, and `s3:PutBucketVersioning` for a separate snapshot bucket. If the provider answers `NotImplemented` to bucket versioning, the Job logs `bucket versioning unsupported by endpoint; continuing` and still uploads the snapshot. Any other versioning error, for example `AccessDenied`, fails the Job. The public access block is best effort: any error logs `public access block unsupported by endpoint; continuing`. See [S3 provider support](/supported/#etcd-snapshot-bucket-protection) for which providers support each call.
 
 The operator checks that it can write the snapshot location on reconcile. It writes `<prefix>/<namespace>/<cluster>/health/access-probe-<random>.txt` without a write condition, deletes it, and sets the `EtcdSnapshotAccess` condition. A successful check is reused for 10 minutes unless the bucket, prefix, endpoint, region, credentials Secret, bucket creation setting, cluster spec or cluster annotations change. A failed check runs again on the next reconcile. To check again right away, change any annotation on the `KafscaleCluster`. If the delete is denied, or `KAFSCALE_S3_PROBE_SKIP_DELETE=true`, the operator logs it and the probe object stays; see the lifecycle rule above.
 
@@ -662,7 +662,7 @@ The restore image must include `/bin/sh` and an `etcdutl` that supports `--bump-
 
 ### Installing kafscale-cli
 
-Install a [native CLI release archive](/cli-install/) for Linux or macOS, amd64
+Install a [native CLI release archive](https://github.com/KafScale/platform/blob/main/docs/cli-install.md) for Linux or macOS, amd64
 or arm64. The binary runs directly on your host, without Docker or Go. Archives
 start with releases built after #431; older tags have no binary attachments.
 
@@ -1104,7 +1104,7 @@ Cost-optimized (accepts a larger loss window after crash):
 - `KAFSCALE_PROXY_ETCD_ENDPOINTS`: Etcd endpoints for metadata snapshots.
 - `KAFSCALE_PROXY_ETCD_USERNAME`, `KAFSCALE_PROXY_ETCD_PASSWORD`: Etcd auth for proxy.
 - `KAFSCALE_PROXY_BACKENDS`: Optional comma-separated broker list (`host:port`) for backend routing.
-- `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC`: How long the proxy keeps serving from its last etcd read when etcd cannot be read (default `60` seconds). Past this time the proxy goes NotReady and stops routing. See [Proxy behavior when etcd is down](#proxy-behavior-when-etcd-is-down). The operator sets it from `spec.lfsProxy.backendCacheTTLSeconds`. The Helm chart proxy sets it from `proxy.backendCacheTTLSeconds` (default `60`). It also sets how often the proxy rechecks which CreateTopics versions the brokers support. See [CreateTopics](https://github.com/KafScale/platform/blob/main/docs/protocol.md#creating-topics-with-the-apache-kafka-cli).
+- `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC`: How long the proxy keeps serving from its last etcd read when etcd cannot be read (default `60` seconds). Past this time the proxy goes NotReady and stops routing. See [Proxy behavior when etcd is down](#proxy-behavior-when-etcd-is-down). The operator sets it from `spec.lfsProxy.backendCacheTTLSeconds`. The Helm chart proxy sets it from `proxy.backendCacheTTLSeconds` (default `60`). It also sets how often the proxy rechecks which CreateTopics versions the brokers support. See [CreateTopics](/protocol/#creating-topics-with-the-apache-kafka-cli).
 - `KAFSCALE_PROXY_BACKEND_BACKOFF_MS`: Backoff between backend connection retries (default `500`).
 - `KAFSCALE_PROXY_BACKEND_RETRIES`: Backend connection retry count (default `6`).
 - `KAFSCALE_PROXY_READYZ_FETCH_PROBE`: Gate `/readyz` on a real Fetch round-trip (default `true`). See [Proxy readiness](#proxy-readiness).
@@ -1140,7 +1140,7 @@ See [Schema Registry](/schema-registry/) for what the registry does.
 - `KAFSCALE_S3_NAMESPACE`: Same meaning as for the broker. Set it to the `KafscaleCluster` namespace, which the operator gives the brokers. The console writes it into the deleted topic record that `kafscale-cli prune` uses. When it is unset or blank, the console refuses topic deletes with `503`. The Helm chart sets it from `console.s3Namespace` and prints a warning in the install notes when `console.etcdEndpoints` is set and `console.s3Namespace` is empty.
 - `KAFSCALE_CONSOLE_BROKER_METRICS_URL`: Broker Prometheus endpoint.
 - `KAFSCALE_CONSOLE_OPERATOR_METRICS_URL`: Direct operator Prometheus endpoint. This takes precedence over discovery. A load-balanced Service URL can pin the console to a standby pod and leave snapshot metrics unavailable.
-- `KAFSCALE_CONSOLE_OPERATOR_METRICS_DISCOVERY_URL`: Headless operator metrics Service URL. The console resolves and scrapes every ready pod concurrently within one three-second budget. Helm sets this by default when operator metrics are enabled; use `console.metrics.operatorMetricsDiscoveryURL` to override it. See [operator metrics discovery](https://github.com/KafScale/platform/blob/main/docs/metrics.md#operator-metrics-discovery).
+- `KAFSCALE_CONSOLE_OPERATOR_METRICS_DISCOVERY_URL`: Headless operator metrics Service URL. The console resolves and scrapes every ready pod concurrently within one three-second budget. Helm sets this by default when operator metrics are enabled; use `console.metrics.operatorMetricsDiscoveryURL` to override it. See [operator metrics discovery](/metrics/#operator-metrics-discovery).
 - `KAFSCALE_UI_USERNAME`, `KAFSCALE_UI_PASSWORD`: Console login credentials. The Helm chart sets them from the Secret named by `console.auth.existingSecret` (keys `username` and `password`), or from `console.auth.username` and `console.auth.password`.
 - `KAFSCALE_CONSOLE_LFS_ENABLED`: Enable the LFS views and API (`true` to enable; any other value disables them).
 - `KAFSCALE_CONSOLE_KAFKA_BROKERS`: Comma-separated brokers used to consume the LFS tracker topic.
@@ -1489,7 +1489,7 @@ spec:
 
 TLS note: brokers speak plaintext today. If you need TLS for Kafka traffic,
 terminate TLS at your load balancer, ingress TCP proxy, or service mesh and
-advertise that endpoint in `advertisedHost`/`advertisedPort`. See `docs/security.md`
+advertise that endpoint in `advertisedHost`/`advertisedPort`. See [`docs/security.md`](/security/)
 for the current transport security posture.
 
 Example certificate (cert-manager) for a TCP proxy or load balancer that uses a
@@ -1526,7 +1526,7 @@ spec:
   Then run `helm upgrade --install` and reapply the cluster manifest with
   `kubectl apply --validate=strict -f cluster.yaml`. Fields submitted against an
   old schema may already have been pruned; upgrading the CRD does not restore
-  them. See [Kafka proxy authentication](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md) for the full
+  them. See [Kafka proxy authentication](/kafka-authentication/) for the full
   configuration and rotation procedure.
 - Upgrading to a version with the consumer group index needs no manual step. Brokers on the old and new versions can run side by side: a group created or deleted by an old broker is fixed up by the next full scan, at most an hour later, and until then it is only swept late. Rolling back leaves the `/kafscale/consumer-groups/` keys in place, and older brokers ignore them.
 - Rollbacks can be performed with `helm rollback kafscale <REVISION>` which restores the previous deployment and service versions.  Brokers are stateless so the recovery window is short.
@@ -1660,7 +1660,7 @@ the other manually maintained CRD fields.
 
 A failed conditional segment PUT or a failed index upload after a successful segment PUT fences the old log handle. The broker evicts only that handle; the next request restores the immutable winning segment and continues after its last offset under the current lease. Restore validates segment checksums, batch framing and offset bounds, then rebuilds both indexes in memory. New segments protect their verified timestamp flag with a header checksum, allowing the time index to be rebuilt from batch headers without decompression. Legacy segments compute timestamp maxima from records. Broker restore never downloads sidecar indexes. This requires full-segment reads during restore, with the existing bounded worker pool and S3 semaphore. Failed append cleanup never deletes an immutable segment or its sidecar, including after a delayed old-writer failure. Recovery does not overwrite either object. Malformed segments and overlapping ranges fail restore rather than silently selecting or skipping data.
 
-This recovery prevents reuse of the winning segment’s occupied offsets. For idempotent producers, recovery also rebuilds recent producer sequence state from the validated S3 batches: retrying the same batch returns its original offsets. Non-idempotent retries and application resends under a new producer ID can append duplicates. See [idempotent producer guarantees](https://github.com/KafScale/platform/blob/main/docs/protocol.md#idempotent-producers).
+This recovery prevents reuse of the winning segment’s occupied offsets. For idempotent producers, recovery also rebuilds recent producer sequence state from the validated S3 batches: retrying the same batch returns its original offsets. Non-idempotent retries and application resends under a new producer ID can append duplicates. See [idempotent producer guarantees](/protocol/#idempotent-producers).
 
 ## Produce deadlines and topic generations
 

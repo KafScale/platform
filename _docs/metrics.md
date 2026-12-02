@@ -39,6 +39,37 @@ In local development, the console can scrape broker metrics if you set
 `KAFSCALE_CONSOLE_BROKER_METRICS_URL`. Operator metrics can be wired into the
 console via `KAFSCALE_CONSOLE_OPERATOR_METRICS_URL`.
 
+### Operator metrics discovery
+
+Helm now sets `KAFSCALE_CONSOLE_OPERATOR_METRICS_DISCOVERY_URL` to the chart's
+headless operator metrics Service when `operator.metrics.enabled=true`. On each
+refresh, the console resolves all ready pod addresses and scrapes them concurrently
+within a shared three-second deadline. It selects a pod reporting snapshot gauges;
+standby-only responses do not become zero-valued snapshot data. During a handover,
+newer snapshot schedule and success timestamps take precedence over older samples.
+The existing three-minute cache still bridges standby-only responses, and its age
+continues to advance until it expires.
+
+The headless Service is added alongside the existing metrics Service, so Helm does
+not need to change an existing Service's immutable `clusterIP`. Both use the configured
+`operator.metrics.port` and the operator pod selector. Prometheus ServiceMonitor
+configuration selects the existing metrics Service, not the additional discovery Service.
+The existing Service's `app.kubernetes.io/name` label now matches the operator component
+selector used by ServiceMonitor. Update custom scrapers that selected its previous
+chart-only name label, or select by release and `app.kubernetes.io/component=operator`.
+
+Set `console.metrics.operatorMetricsDiscoveryURL` to use another headless Service.
+Without Helm, set `KAFSCALE_CONSOLE_OPERATOR_METRICS_DISCOVERY_URL` yourself. Discovery
+requires DNS resolution and HTTP access from the console to each operator pod's metrics
+port. HTTPS discovery preserves the Service hostname for the HTTP Host header and TLS
+certificate verification while connecting separately to each pod address.
+
+An explicit `console.metrics.operatorMetricsURL` or
+`KAFSCALE_CONSOLE_OPERATOR_METRICS_URL` keeps the previous direct-scrape behavior and
+takes precedence over discovery. A load-balanced Service override cannot guarantee a
+leader scrape: clear that override and use discovery for reliable HA snapshot metrics.
+When operator metrics are disabled, Helm supplies neither default endpoint.
+
 ## ISR Terminology
 
 The broker advertises ISR (in-sync replica) values as part of metadata responses
@@ -75,7 +106,7 @@ Broker metrics are emitted directly by the broker process.
 
 Admin API label values are human-readable for common ops APIs
 (`DescribeGroups`, `ListGroups`, `OffsetForLeaderEpoch`, `DescribeConfigs`,
-`AlterConfigs`). Less common keys show as `api_<id>` (for example,
+`AlterConfigs`, `IncrementalAlterConfigs`). Less common keys show as `api_<id>` (for example,
 `api_37` for CreatePartitions).
 
 ## Operator Metrics
@@ -86,7 +117,7 @@ Operator metrics are exported by the controller runtime metrics server.
 |--------|------|--------|-------------|
 | `kafscale_operator_clusters` | Gauge | - | Count of managed `KafscaleCluster` resources. |
 | `kafscale_operator_snapshot_publish_total` | Counter | `result` | Snapshot publish attempts (`success` or `error`). |
-| `kafscale_operator_etcd_snapshot_age_seconds` | Gauge | `cluster` | Seconds since last successful etcd snapshot upload. |
+| `kafscale_operator_etcd_snapshot_age_seconds` | Gauge | `cluster` | Seconds since last successful etcd snapshot upload. 0 when no snapshot has succeeded; the console shows that as never. |
 | `kafscale_operator_etcd_snapshot_last_success_timestamp` | Gauge | `cluster` | Unix timestamp of last successful snapshot upload. |
 | `kafscale_operator_etcd_snapshot_last_schedule_timestamp` | Gauge | `cluster` | Unix timestamp of last scheduled snapshot job. |
 | `kafscale_operator_etcd_snapshot_stale` | Gauge | `cluster` | 1 when the snapshot age exceeds the staleness threshold. |
@@ -108,6 +139,13 @@ Helm can emit `KafscaleEtcdBackendSizeHigh` and `KafscaleEtcdNOSPACE` Prometheus
 
 The Grafana template lives in [`docs/grafana/broker-dashboard.json`](https://github.com/KafScale/platform/blob/main/docs/grafana/broker-dashboard.json). It expects
 Prometheus to scrape both broker and operator metrics endpoints.
+
+Import it in Grafana with **Dashboards → Import** and point the Prometheus data source at the cluster scraping those `/metrics` endpoints. The dashboard includes:
+
+- S3 health and pressure tiles backed by `kafscale_s3_health_state`
+- Produce throughput (success rate per topic)
+- S3 latency and error time series
+- Admin API request and error rates
 
 ## Metric Coverage
 
