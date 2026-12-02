@@ -17,6 +17,7 @@ package server
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -82,7 +83,10 @@ func (s *Server) listCurrentSegments(ctx context.Context, lister discovery.Liste
 			return nil, err
 		}
 	} else {
-		current = latestGenerations(segments)
+		current, err = latestVerifiedGenerations(ctx, lister, segments)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out := segments[:0:0]
 	for _, segment := range segments {
@@ -101,6 +105,55 @@ func latestGenerations(segments []discovery.SegmentRef) map[string]int64 {
 		}
 	}
 	return out
+}
+
+func latestVerifiedGenerations(ctx context.Context, lister discovery.Lister, segments []discovery.SegmentRef) (map[string]int64, error) {
+	var verified []discovery.SegmentRef
+	for _, segment := range segments {
+		if !segment.Unverified {
+			verified = append(verified, segment)
+		}
+	}
+	current := latestGenerations(verified)
+	highest := latestGenerations(segments)
+	for topic, generation := range highest {
+		if generation <= current[topic] {
+			continue
+		}
+		if err := resolveUnverifiedGenerations(ctx, lister, segments, topic, generation, current); err != nil {
+			return nil, err
+		}
+	}
+	return current, nil
+}
+
+func resolveUnverifiedGenerations(ctx context.Context, lister discovery.Lister, segments []discovery.SegmentRef, topic string, highest int64, current map[string]int64) error {
+	byGeneration := map[int64][]discovery.SegmentRef{}
+	for _, segment := range segments {
+		if segment.Topic != topic || !segment.Unverified {
+			continue
+		}
+		generation := storageGeneration(segment)
+		if generation > current[topic] {
+			byGeneration[generation] = append(byGeneration[generation], segment)
+		}
+	}
+	for generation := highest; generation > current[topic]; generation-- {
+		group := byGeneration[generation]
+		if len(group) == 0 {
+			continue
+		}
+		sort.Slice(group, func(i, j int) bool { return group[i].BaseOffset > group[j].BaseOffset })
+		ok, err := discovery.VerifyFooter(ctx, lister, group[0])
+		if err != nil {
+			return err
+		}
+		if ok {
+			current[topic] = generation
+			return nil
+		}
+	}
+	return nil
 }
 
 func storageGeneration(segment discovery.SegmentRef) int64 {

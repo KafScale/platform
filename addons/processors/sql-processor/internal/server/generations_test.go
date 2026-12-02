@@ -18,7 +18,9 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/config"
 	"github.com/kafscale/platform/v2/addons/processors/sql-processor/internal/discovery"
@@ -148,4 +150,54 @@ func TestListCurrentSegmentsAsksOnlyForTheQueriedTopics(t *testing.T) {
 	if _, err := srv.listCurrentSegments(context.Background(), lister, false, "orders", ""); err != nil || len(lister.asked[1]) != 1 {
 		t.Fatalf("empty join topic was passed on: %v %v", lister.asked, err)
 	}
+}
+
+func TestListCurrentSegmentsIgnoresANewerGenerationWithNoFooter(t *testing.T) {
+	modified := time.Unix(1_800_000_000, 0).UTC()
+	timestamp := time.Now().UnixMilli() - 1000
+	seed := func(client *fakeS3, storage string, offset int64, complete bool) {
+		key := fmt.Sprintf("ns/%s/0/segment-%020d.kfs", storage, offset)
+		data := buildSegment(buildBatch(offset, timestamp, []recordSpec{{key: []byte(fmt.Sprint(offset)), value: []byte(`{"n":1}`)}}))
+		if !complete {
+			copy(data[len(data)-4:], "ABC!")
+		}
+		index := fmt.Sprintf("ns/%s/0/segment-%020d.index", storage, offset)
+		etag := fmt.Sprintf(`"etag-%d"`, offset)
+		client.objects[key] = fakeS3Object{data: data, modified: modified, etag: etag}
+		client.objects[index] = fakeS3Object{data: []byte("IDX"), modified: modified, etag: `"index"`}
+	}
+
+	t.Run("footerless newer generation", func(t *testing.T) {
+		client := newFakeS3()
+		seed(client, "orders@1", 0, true)
+		seed(client, "orders@2", 10, false)
+		srv := newListedReadTestServer(client, 0)
+		rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
+		if err != nil || len(rows) != 1 || string(rows[0][0]) != "1" {
+			t.Fatalf("expected the complete older generation, got %q %v", rows, err)
+		}
+		total, _, _, _ := client.stats()
+		newer := "ns/orders@2/0/segment-00000000000000000010.kfs"
+		older := "ns/orders@1/0/segment-00000000000000000000.kfs"
+		if total != 3 || client.rangedCalls() != 2 || client.calls[newer] != 1 || client.calls[older] != 2 {
+			t.Fatalf("got %d object GETs of which %d ranged, calls %v, want a footer check of each generation and one download of the older one", total, client.rangedCalls(), client.calls)
+		}
+	})
+
+	t.Run("complete newer generation", func(t *testing.T) {
+		client := newFakeS3()
+		seed(client, "orders@1", 0, true)
+		seed(client, "orders@2", 10, true)
+		srv := newListedReadTestServer(client, 0)
+		rows, err := runSelect(t, srv, "SELECT count(*) FROM orders LAST 24h;")
+		if err != nil || len(rows) != 1 || string(rows[0][0]) != "1" {
+			t.Fatalf("expected only the newer complete generation, got %q %v", rows, err)
+		}
+		total, _, _, _ := client.stats()
+		newer := "ns/orders@2/0/segment-00000000000000000010.kfs"
+		older := "ns/orders@1/0/segment-00000000000000000000.kfs"
+		if total != 2 || client.rangedCalls() != 1 || client.calls[newer] != 2 || client.calls[older] != 0 {
+			t.Fatalf("got %d object GETs of which %d ranged, calls %v, want one footer check and one download of the newer generation", total, client.rangedCalls(), client.calls)
+		}
+	})
 }
