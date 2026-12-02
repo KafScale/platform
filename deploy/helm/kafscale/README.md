@@ -211,22 +211,31 @@ For local development without Kubernetes, see
 
 ### Credentials Best Practices
 
-1. **Use Kubernetes secrets** for S3 credentials on the `KafscaleCluster`:
-   ```bash
-   printf 'AWS secret access key: '
-   read -rs AWS_SECRET_ACCESS_KEY
-   echo
-   printf '%s' "$AWS_SECRET_ACCESS_KEY" | kubectl create secret generic s3-creds \
-     --from-literal=AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY \
-     --from-file=AWS_SECRET_ACCESS_KEY=/dev/stdin
-   unset AWS_SECRET_ACCESS_KEY
-   ```
-   ```yaml
-   spec:
-     lfsProxy:
-       s3:
-         credentialsSecretRef: s3-creds
-   ```
+1. **Use Kubernetes secrets** for S3 credentials on the `KafscaleCluster`.
+
+```bash
+umask 077
+cat > s3.env <<'EOF'
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN=YOUR_SESSION_TOKEN
+EOF
+chmod 600 s3.env
+```
+
+Edit `s3.env` with your values. Remove the `AWS_SESSION_TOKEN` line if you do not use temporary credentials. Then:
+
+```bash
+kubectl create secret generic s3-creds --from-env-file=s3.env
+rm -f s3.env
+```
+
+```yaml
+spec:
+  lfsProxy:
+    s3:
+      credentialsSecretRef: s3-creds
+```
 
 2. **Enable HTTP API key** via `spec.lfsProxy.http.apiKeySecretRef`.
 

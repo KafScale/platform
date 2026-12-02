@@ -198,3 +198,37 @@ func TestOperatorEtcdSnapshotValuesEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestOperatorManagedImagesFollowAppVersion(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	chart := filepath.Join("..", "..", "deploy", "helm", "kafscale")
+	appVersion := chartAppVersion(t, chart)
+	if appVersion == "" || appVersion == "dev" || strings.HasSuffix(appVersion, ":dev") {
+		t.Fatalf("Chart.yaml appVersion = %q, want a release tag, not dev", appVersion)
+	}
+	deployment := renderOperatorDeployment(t, chart)
+	image := deployment.Spec.Template.Spec.Containers[0].Image
+	wantOperator := "ghcr.io/kafscale/kafscale-operator:" + appVersion
+	if image != wantOperator {
+		t.Errorf("operator image = %q, want %q", image, wantOperator)
+	}
+	if strings.HasSuffix(image, ":dev") {
+		t.Errorf("operator image uses :dev: %s", image)
+	}
+	got := envMap(deployment, "BROKER_IMAGE", "LFS_PROXY_IMAGE", "KAFSCALE_OPERATOR_ETCD_SNAPSHOT_ETCDCTL_IMAGE")
+	want := map[string]string{
+		"BROKER_IMAGE":    "ghcr.io/kafscale/kafscale-broker:" + appVersion,
+		"LFS_PROXY_IMAGE": "ghcr.io/kafscale/kafscale-proxy:" + appVersion,
+		"KAFSCALE_OPERATOR_ETCD_SNAPSHOT_ETCDCTL_IMAGE": "ghcr.io/kafscale/kafscale-etcd-tools:" + appVersion,
+	}
+	for name, value := range want {
+		if got[name] != value {
+			t.Errorf("%s = %q, want %q", name, got[name], value)
+		}
+		if strings.HasSuffix(got[name], ":dev") {
+			t.Errorf("%s uses :dev: %s", name, got[name])
+		}
+	}
+}

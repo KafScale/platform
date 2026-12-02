@@ -107,9 +107,20 @@ spec:
 ### Credentials Secret
 
 ```bash
-kubectl -n kafscale create secret generic kafscale-s3 \
-  --from-literal=AWS_ACCESS_KEY_ID=AKIA... \
-  --from-literal=AWS_SECRET_ACCESS_KEY=...
+umask 077
+cat > aws.env <<'EOF'
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN=YOUR_SESSION_TOKEN
+EOF
+chmod 600 aws.env
+```
+
+Edit `aws.env` with your values. Remove the `AWS_SESSION_TOKEN` line if you do not use temporary credentials. Then create the Secret and delete the file:
+
+```bash
+kubectl -n kafscale create secret generic kafscale-s3 --from-env-file=aws.env
+rm -f aws.env
 ```
 
 ### IAM Role (EKS with IRSA)
@@ -180,9 +191,20 @@ spec:
 Generate Spaces access keys in the DigitalOcean console under API → Spaces Keys.
 
 ```bash
-kubectl -n kafscale create secret generic kafscale-s3 \
-  --from-literal=AWS_ACCESS_KEY_ID=DO00... \
-  --from-literal=AWS_SECRET_ACCESS_KEY=...
+umask 077
+cat > spaces.env <<'EOF'
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN=YOUR_SESSION_TOKEN
+EOF
+chmod 600 spaces.env
+```
+
+Edit `spaces.env` with your values. Remove the `AWS_SESSION_TOKEN` line if you do not use temporary credentials. Then create the Secret and delete the file:
+
+```bash
+kubectl -n kafscale create secret generic kafscale-s3 --from-env-file=spaces.env
+rm -f spaces.env
 ```
 
 **Available regions:** `nyc3`, `sfo3`, `ams3`, `sgp1`, `fra1`
@@ -218,9 +240,20 @@ spec:
 Generate R2 API tokens in Cloudflare dashboard under R2 → Manage R2 API Tokens.
 
 ```bash
-kubectl -n kafscale create secret generic kafscale-s3 \
-  --from-literal=AWS_ACCESS_KEY_ID=... \
-  --from-literal=AWS_SECRET_ACCESS_KEY=...
+umask 077
+cat > r2.env <<'EOF'
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN=YOUR_SESSION_TOKEN
+EOF
+chmod 600 r2.env
+```
+
+Edit `r2.env` with your values. Remove the `AWS_SESSION_TOKEN` line if you do not use temporary credentials. Then create the Secret and delete the file:
+
+```bash
+kubectl -n kafscale create secret generic kafscale-s3 --from-env-file=r2.env
+rm -f r2.env
 ```
 
 **Note:** Replace `<ACCOUNT_ID>` with your Cloudflare account ID.
@@ -268,9 +301,20 @@ spec:
 Create application keys in B2 console with read/write access to your bucket.
 
 ```bash
-kubectl -n kafscale create secret generic kafscale-s3 \
-  --from-literal=AWS_ACCESS_KEY_ID=<keyID> \
-  --from-literal=AWS_SECRET_ACCESS_KEY=<applicationKey>
+umask 077
+cat > b2.env <<'EOF'
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN=YOUR_SESSION_TOKEN
+EOF
+chmod 600 b2.env
+```
+
+Edit `b2.env` with your values. Remove the `AWS_SESSION_TOKEN` line if you do not use temporary credentials. Then create the Secret and delete the file:
+
+```bash
+kubectl -n kafscale create secret generic kafscale-s3 --from-env-file=b2.env
+rm -f b2.env
 ```
 
 **Endpoint format:** `https://s3.<region>.backblazeb2.com`
@@ -304,9 +348,20 @@ spec:
 ### Credentials Secret
 
 ```bash
-kubectl -n kafscale create secret generic kafscale-s3 \
-  --from-literal=AWS_ACCESS_KEY_ID=... \
-  --from-literal=AWS_SECRET_ACCESS_KEY=...
+umask 077
+cat > wasabi.env <<'EOF'
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN=YOUR_SESSION_TOKEN
+EOF
+chmod 600 wasabi.env
+```
+
+Edit `wasabi.env` with your values. Remove the `AWS_SESSION_TOKEN` line if you do not use temporary credentials. Then create the Secret and delete the file:
+
+```bash
+kubectl -n kafscale create secret generic kafscale-s3 --from-env-file=wasabi.env
+rm -f wasabi.env
 ```
 
 **Available regions:** `us-east-1`, `us-east-2`, `us-west-1`, `eu-central-1`, `eu-west-1`, `ap-northeast-1`, `ap-northeast-2`
@@ -349,9 +404,20 @@ spec:
 Use HMAC keys (not JSON service account keys):
 
 ```bash
-kubectl -n kafscale create secret generic kafscale-s3 \
-  --from-literal=AWS_ACCESS_KEY_ID=GOOG... \
-  --from-literal=AWS_SECRET_ACCESS_KEY=...
+umask 077
+cat > gcs.env <<'EOF'
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_ACCESS_KEY
+AWS_SESSION_TOKEN=YOUR_SESSION_TOKEN
+EOF
+chmod 600 gcs.env
+```
+
+Edit `gcs.env` with your values. Remove the `AWS_SESSION_TOKEN` line if you do not use temporary credentials. Then create the Secret and delete the file:
+
+```bash
+kubectl -n kafscale create secret generic kafscale-s3 --from-env-file=gcs.env
+rm -f gcs.env
 ```
 
 ### Limitations
