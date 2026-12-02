@@ -987,7 +987,7 @@ func (s *Server) explainQuery(ctx context.Context, parsed kafsql.Query) ([]strin
 	if err != nil {
 		return nil, err
 	}
-	segments, err := s.listCurrentSegments(ctx, lister)
+	segments, err := s.listCurrentSegments(ctx, lister, parsed.Topic, parsed.JoinTopic)
 	if err != nil {
 		return nil, err
 	}
@@ -1447,7 +1447,7 @@ func (s *Server) handleSelect(ctx context.Context, backend *pgproto3.Backend, pa
 		return queryResult{}, err
 	}
 
-	segments, err := s.listCurrentSegments(ctx, lister)
+	segments, err := s.listCurrentSegments(ctx, lister, parsed.Topic)
 	if err != nil {
 		return queryResult{}, err
 	}
@@ -2437,7 +2437,7 @@ func (s *Server) handleJoinSelect(ctx context.Context, backend *pgproto3.Backend
 		return queryResult{}, err
 	}
 
-	segments, err := s.listCurrentSegments(ctx, lister)
+	segments, err := s.listCurrentSegments(ctx, lister, parsed.Topic, parsed.JoinTopic)
 	if err != nil {
 		return queryResult{}, err
 	}

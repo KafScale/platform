@@ -53,6 +53,14 @@ var (
 		},
 		[]string{"stage"},
 	)
+	PartitionStalled = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Name:      "partition_stalled",
+			Help:      "1 while a partition cannot move past a segment that fails to decode, 0 otherwise.",
+		},
+		[]string{"topic", "partition"},
+	)
 	LastOffset = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: namespace,
@@ -118,6 +126,7 @@ func init() {
 		BatchesTotal,
 		WriteLatency,
 		ErrorsTotal,
+		PartitionStalled,
 		LastOffset,
 		WatermarkOffset,
 		WatermarkTimestamp,

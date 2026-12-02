@@ -65,6 +65,9 @@ func TestLoadDefaultsOffsetsBackend(t *testing.T) {
 	if cfg.Processor.PollIntervalSeconds != 5 {
 		t.Fatalf("expected default poll interval 5, got %d", cfg.Processor.PollIntervalSeconds)
 	}
+	if cfg.Processor.MaxDecompressedBytes != 1<<30 {
+		t.Fatalf("expected default decompressed budget 1GiB, got %d", cfg.Processor.MaxDecompressedBytes)
+	}
 	if cfg.Mappings[0].Mode != "append" {
 		t.Fatalf("expected default mapping mode append, got %q", cfg.Mappings[0].Mode)
 	}
@@ -300,5 +303,21 @@ func TestChartConfigMappingWithoutColumnsDoesNotUseARegistry(t *testing.T) {
 				t.Fatalf("base_url=%q source=%q, want no registry for a mapping without columns", cfg.Schema.Registry.BaseURL, cfg.Mappings[0].Schema.Source)
 			}
 		})
+	}
+}
+
+func TestLoadProcessorDecompressedBudgetFromEnv(t *testing.T) {
+	t.Setenv("KAFSCALE_ICEBERG_PROCESSOR_MAX_DECOMPRESSED_BYTES", "8192")
+	data := []byte("s3:\n  bucket: test-bucket\niceberg:\n  catalog:\n    type: rest\n    uri: http://catalog\netcd:\n  endpoints:\n    - http://etcd:2379\nschema:\n  mode: \"off\"\nmappings:\n  - topic: orders\n    table: prod.orders\n")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Processor.MaxDecompressedBytes != 8192 {
+		t.Fatalf("got %d, want 8192", cfg.Processor.MaxDecompressedBytes)
 	}
 }

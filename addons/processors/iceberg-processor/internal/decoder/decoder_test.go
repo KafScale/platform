@@ -37,7 +37,7 @@ func TestDecodeSegment(t *testing.T) {
 	batch := buildRecordBatch(baseOffset, baseTimestamp, key, value)
 	segment := buildSegmentBytes(baseOffset, 1, baseTimestamp, batch)
 
-	records, err := decodeSegment(segment, "orders", 0)
+	records, err := decodeSegment(segment, "orders", 0, 0)
 	if err != nil {
 		t.Fatalf("decodeSegment: %v", err)
 	}

@@ -34,8 +34,8 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Query.DefaultLimit == 0 || cfg.Query.MaxUnbounded == 0 {
 		t.Fatalf("expected query defaults")
 	}
-	if cfg.Query.MaxScanBytes == 0 || cfg.Query.MaxScanSegments == 0 || cfg.Query.MaxRows == 0 || cfg.Query.TimeoutSeconds == 0 {
-		t.Fatalf("expected query guardrail defaults")
+	if cfg.Query.MaxScanBytes == 0 || cfg.Query.MaxDecompressedBytes != 1<<30 || cfg.Query.MaxScanSegments == 0 || cfg.Query.MaxRows == 0 || cfg.Query.TimeoutSeconds == 0 {
+		t.Fatalf("expected query guardrail defaults, got %+v", cfg.Query)
 	}
 	if cfg.Query.MaxConcurrent == 0 || cfg.Query.QueueSize == 0 || cfg.Query.QueueTimeoutSec == 0 {
 		t.Fatalf("expected query queue defaults")
@@ -43,7 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Metadata.Snapshot.Key == "" {
 		t.Fatalf("expected snapshot key default")
 	}
-	if cfg.DiscoveryCache.TTLSeconds == 0 || cfg.DiscoveryCache.MaxEntries == 0 {
+	if cfg.DiscoveryCache.TTLSeconds == 0 || cfg.DiscoveryCache.MaxEntries == 0 || cfg.DiscoveryCache.VerifiedMaxEntries != 100000 || cfg.DiscoveryCache.CheckConcurrency != 16 {
 		t.Fatalf("expected discovery cache defaults")
 	}
 	if cfg.Manifest.Key == "" || cfg.Manifest.TTLSeconds == 0 {
@@ -77,6 +77,8 @@ func TestLoadEnvOverrides(t *testing.T) {
 	t.Setenv("KAFSQL_METADATA_SNAPSHOT_KEY", "/custom/snapshot")
 	t.Setenv("KAFSQL_DISCOVERY_CACHE_TTL_SECONDS", "25")
 	t.Setenv("KAFSQL_DISCOVERY_CACHE_MAX_ENTRIES", "500")
+	t.Setenv("KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES", "-1")
+	t.Setenv("KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY", "4")
 	t.Setenv("KAFSQL_MANIFEST_ENABLED", "true")
 	t.Setenv("KAFSQL_MANIFEST_KEY", "manifests/segments.json")
 	t.Setenv("KAFSQL_MANIFEST_TTL_SECONDS", "45")
@@ -88,6 +90,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	t.Setenv("KAFSQL_TIME_INDEX_BUILD_MAX_SEGMENTS", "7")
 	t.Setenv("KAFSQL_TIME_INDEX_BUILD_MAX_BYTES", "1234")
 	t.Setenv("KAFSQL_TIME_INDEX_BUILD_LEASE_TTL_SECONDS", "180")
+	t.Setenv("KAFSQL_QUERY_MAX_DECOMPRESSED_BYTES", "4096")
 	t.Setenv("KAFSQL_QUERY_MAX_SCAN_BYTES", "2048")
 	t.Setenv("KAFSQL_QUERY_MAX_SCAN_SEGMENTS", "12")
 	t.Setenv("KAFSQL_QUERY_MAX_ROWS", "345")
@@ -119,7 +122,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	if cfg.Metadata.Snapshot.Key != "/custom/snapshot" {
 		t.Fatalf("expected snapshot key override, got %q", cfg.Metadata.Snapshot.Key)
 	}
-	if cfg.DiscoveryCache.TTLSeconds != 25 || cfg.DiscoveryCache.MaxEntries != 500 {
+	if cfg.DiscoveryCache.TTLSeconds != 25 || cfg.DiscoveryCache.MaxEntries != 500 || cfg.DiscoveryCache.VerifiedMaxEntries != -1 || cfg.DiscoveryCache.CheckConcurrency != 4 {
 		t.Fatalf("expected discovery cache overrides, got %+v", cfg.DiscoveryCache)
 	}
 	if !cfg.Manifest.Enabled || cfg.Manifest.Key != "manifests/segments.json" || cfg.Manifest.TTLSeconds != 45 {
@@ -140,7 +143,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	if cfg.TimeIndex.BuildLeaseTTLSeconds != 180 {
 		t.Fatalf("expected time index lease override, got %+v", cfg.TimeIndex)
 	}
-	if cfg.Query.MaxScanBytes != 2048 || cfg.Query.MaxScanSegments != 12 || cfg.Query.MaxRows != 345 || cfg.Query.TimeoutSeconds != 17 {
+	if cfg.Query.MaxScanBytes != 2048 || cfg.Query.MaxDecompressedBytes != 4096 || cfg.Query.MaxScanSegments != 12 || cfg.Query.MaxRows != 345 || cfg.Query.TimeoutSeconds != 17 {
 		t.Fatalf("expected query guardrail overrides, got %+v", cfg.Query)
 	}
 	if cfg.Query.MaxConcurrent != 7 || cfg.Query.QueueSize != 9 || cfg.Query.QueueTimeoutSec != 3 {

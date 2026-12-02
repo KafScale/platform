@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -90,16 +92,18 @@ func New(cfg config.Config) (Decoder, error) {
 	})
 
 	return &s3Decoder{
-		client:  client,
-		bucket:  cfg.S3.Bucket,
-		metrics: newS3Metrics(),
+		client:        client,
+		bucket:        cfg.S3.Bucket,
+		metrics:       newS3Metrics(),
+		segmentBudget: segmentBudgetOrDefault(cfg.Query.MaxDecompressedBytes),
 	}, nil
 }
 
 type s3Decoder struct {
-	client  getObjectAPI
-	bucket  string
-	metrics s3Metrics
+	client        getObjectAPI
+	bucket        string
+	metrics       s3Metrics
+	segmentBudget int64
 }
 
 type s3Metrics struct {
@@ -127,7 +131,37 @@ func (d *s3Decoder) Decode(ctx context.Context, segmentKey, _ string, topic stri
 		return nil, fmt.Errorf("download segment: %w", err)
 	}
 
-	return decodeSegment(segmentBytes, topic, partition)
+	records, err := decodeSegment(segmentBytes, topic, partition, d.segmentBudget)
+	if err != nil {
+		d.metrics.decodeErrors.Inc()
+		if decodeFailureLog.first(segmentKey, err.Error()) {
+			log.Printf("decode segment topic=%s partition=%d segment=%s failed: %v", topic, partition, segmentKey, err)
+		}
+		return nil, fmt.Errorf("decode segment %s: %w", segmentKey, err)
+	}
+	return records, nil
+}
+
+const decodeFailureLogLimit = 4096
+
+type failureLog struct {
+	mu   sync.Mutex
+	seen map[string]string
+}
+
+var decodeFailureLog = &failureLog{}
+
+func (l *failureLog) first(key, reason string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seen[key] == reason {
+		return false
+	}
+	if l.seen == nil || len(l.seen) >= decodeFailureLogLimit {
+		l.seen = make(map[string]string)
+	}
+	l.seen[key] = reason
+	return true
 }
 
 func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, error) {
@@ -154,7 +188,7 @@ func (d *s3Decoder) getObject(ctx context.Context, op, key string) ([]byte, erro
 	return data, nil
 }
 
-func decodeSegment(segment []byte, topic string, partition int32) ([]Record, error) {
+func decodeSegment(segment []byte, topic string, partition int32, budget int64) ([]Record, error) {
 	if len(segment) < segmentHeaderLen+segmentFooterLen {
 		return nil, fmt.Errorf("segment too small")
 	}
@@ -163,12 +197,13 @@ func decodeSegment(segment []byte, topic string, partition int32) ([]Record, err
 	}
 
 	body := segment[segmentHeaderLen : len(segment)-segmentFooterLen]
-	return decodeRecordBatches(body, topic, partition)
+	return decodeRecordBatches(body, topic, partition, segmentBudgetOrDefault(budget))
 }
 
-func decodeRecordBatches(data []byte, topic string, partition int32) ([]Record, error) {
+func decodeRecordBatches(data []byte, topic string, partition int32, budget int64) ([]Record, error) {
 	const frameHeaderLen = 12
 	var records []Record
+	remaining := budget
 	offset := 0
 	for offset+frameHeaderLen <= len(data) {
 		batchLen := int(binary.BigEndian.Uint32(data[offset+8 : offset+12]))
@@ -180,44 +215,44 @@ func decodeRecordBatches(data []byte, topic string, partition int32) ([]Record, 
 			break
 		}
 		batch := data[offset : offset+frameLen]
-		batchRecords, err := decodeBatchRecords(batch, topic, partition)
+		batchRecords, used, err := decodeBatchRecords(batch, topic, partition, remaining, budget)
 		if err != nil {
 			return nil, err
 		}
 		records = append(records, batchRecords...)
+		remaining -= used
 		offset += frameLen
 	}
 	return records, nil
 }
 
-func decodeBatchRecords(batch []byte, topic string, partition int32) ([]Record, error) {
+func decodeBatchRecords(batch []byte, topic string, partition int32, remaining, budget int64) ([]Record, int64, error) {
 	if len(batch) < recordBatchHeaderLen {
-		return nil, fmt.Errorf("record batch too small")
+		return nil, 0, fmt.Errorf("record batch too small")
 	}
 
 	attributes := int16(binary.BigEndian.Uint16(batch[21:23]))
-	if compressionType(attributes) != 0 {
-		return nil, fmt.Errorf("compressed batches are not supported")
-	}
-
 	baseOffset := int64(binary.BigEndian.Uint64(batch[0:8]))
 	firstTimestamp := int64(binary.BigEndian.Uint64(batch[27:35]))
 	recordCount := int32(binary.BigEndian.Uint32(batch[57:61]))
 	if recordCount <= 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 
-	recordsData := batch[recordBatchHeaderLen:]
+	recordsData, err := decompressRecords(batch[recordBatchHeaderLen:], attributes, baseOffset, remaining, budget)
+	if err != nil {
+		return nil, 0, err
+	}
 	reader := bytes.NewReader(recordsData)
-	records := make([]Record, 0, recordCount)
+	records := make([]Record, 0, min(int(recordCount), len(recordsData)/minRecordBytes))
 	for i := int32(0); i < recordCount; i++ {
 		record, err := decodeRecord(reader, baseOffset, firstTimestamp, topic, partition)
 		if err != nil {
-			return nil, err
+			return nil, 0, fmt.Errorf("decode record %d of the batch at offset %d: %w", i, baseOffset, err)
 		}
 		records = append(records, record)
 	}
-	return records, nil
+	return records, int64(len(recordsData)), nil
 }
 
 func decodeRecord(reader *bytes.Reader, baseOffset int64, baseTimestamp int64, topic string, partition int32) (Record, error) {
@@ -227,6 +262,10 @@ func decodeRecord(reader *bytes.Reader, baseOffset int64, baseTimestamp int64, t
 	}
 	if length < 0 {
 		return Record{}, fmt.Errorf("invalid record length")
+	}
+
+	if int(length) > reader.Len() {
+		return Record{}, fmt.Errorf("record length %d exceeds the %d bytes left in the batch", length, reader.Len())
 	}
 
 	recordData := make([]byte, length)
@@ -271,7 +310,10 @@ func decodeRecord(reader *bytes.Reader, baseOffset int64, baseTimestamp int64, t
 	if err != nil {
 		return Record{}, err
 	}
-	headers := make([]Header, 0, headerCount)
+	if headerCount < 0 {
+		return Record{}, fmt.Errorf("invalid header count %d", headerCount)
+	}
+	headers := make([]Header, 0, min(int(headerCount), buf.Len()/2))
 	for i := int32(0); i < headerCount; i++ {
 		headerKeyLen, err := readVarint(buf)
 		if err != nil {
@@ -360,6 +402,9 @@ func readNullableBytes(reader *bytes.Reader, length int32) ([]byte, error) {
 	if length < 0 {
 		return nil, nil
 	}
+	if int(length) > reader.Len() {
+		return nil, io.ErrUnexpectedEOF
+	}
 	data := make([]byte, length)
 	if _, err := io.ReadFull(reader, data); err != nil {
 		return nil, err
@@ -380,4 +425,27 @@ func readString(reader *bytes.Reader, length int32) (string, error) {
 
 func compressionType(attributes int16) int8 {
 	return int8(attributes & 0x07)
+}
+
+var batchDecompressor = newDecompressor(maxDecompressedBatchBytes)
+
+var codecNames = map[int16]string{1: "gzip", 2: "snappy", 3: "lz4", 4: "zstd"}
+
+func decompressRecords(data []byte, attributes int16, baseOffset int64, remaining, budget int64) ([]byte, error) {
+	codec := int16(compressionType(attributes))
+	if codec == 0 {
+		if int64(len(data)) > remaining {
+			return nil, fmt.Errorf("batch at offset %d exceeds the decompressed size budget of %d bytes: %w", baseOffset, budget, errSegmentDecompressedTooLarge)
+		}
+		return data, nil
+	}
+	name, ok := codecNames[codec]
+	if !ok {
+		return nil, fmt.Errorf("batch at offset %d uses unknown compression codec %d", baseOffset, codec)
+	}
+	out, err := batchDecompressor.decompress(data, codec, remaining)
+	if err != nil {
+		return nil, fmt.Errorf("decompress %s batch at offset %d: %w", name, baseOffset, err)
+	}
+	return out, nil
 }

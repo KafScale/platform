@@ -117,3 +117,35 @@ func TestGetGenerationsRetriesClientInitialization(t *testing.T) {
 		t.Fatal("healthy client was not cached")
 	}
 }
+
+type topicRecordingLister struct {
+	asked [][]string
+}
+
+func (l *topicRecordingLister) ListCompleted(ctx context.Context) ([]discovery.SegmentRef, error) {
+	return nil, errors.New("listed the whole bucket")
+}
+
+func (l *topicRecordingLister) ListTopics(ctx context.Context, topics []string) ([]discovery.SegmentRef, error) {
+	l.asked = append(l.asked, append([]string(nil), topics...))
+	var out []discovery.SegmentRef
+	for _, topic := range topics {
+		out = append(out, discovery.SegmentRef{Topic: topic, StorageTopic: topic, SegmentKey: topic + "/0/segment-00000000000000000000.kfs"})
+	}
+	return out, nil
+}
+
+func TestListCurrentSegmentsAsksOnlyForTheQueriedTopics(t *testing.T) {
+	srv := withGenerations(New(config.Config{}, nil), nil)
+	lister := &topicRecordingLister{}
+	segments, err := srv.listCurrentSegments(context.Background(), lister, "orders", "payments")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segments) != 2 || len(lister.asked) != 1 || len(lister.asked[0]) != 2 || lister.asked[0][0] != "orders" || lister.asked[0][1] != "payments" {
+		t.Fatalf("segments %+v, asked %v", segments, lister.asked)
+	}
+	if _, err := srv.listCurrentSegments(context.Background(), lister, "orders", ""); err != nil || len(lister.asked[1]) != 1 {
+		t.Fatalf("empty join topic was passed on: %v %v", lister.asked, err)
+	}
+}

@@ -16,8 +16,12 @@
 package processor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -605,5 +609,94 @@ func TestProcessPartitionCancelledWorkIsNotCountedAsError(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("decode")); got != decodeBefore {
 		t.Fatalf("cancelled decode counted as decode error: %v -> %v", decodeBefore, got)
+	}
+}
+
+type flakyDecoder struct {
+	testDecoder
+	failing map[string]error
+}
+
+func (d *flakyDecoder) Decode(ctx context.Context, segmentKey string, indexKey string, topic string, partition int32) ([]decoder.Record, error) {
+	records, _ := d.testDecoder.Decode(ctx, segmentKey, indexKey, topic, partition)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.failing[segmentKey]; err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
+func TestPollReportsAPartitionStalledOnAnUndecodableSegment(t *testing.T) {
+	dec := &flakyDecoder{
+		testDecoder: testDecoder{records: map[string][]decoder.Record{
+			"segment-0": {{Topic: "orders", Partition: 0, Offset: 0}},
+			"segment-1": {{Topic: "orders", Partition: 0, Offset: 1}},
+			"segment-2": {{Topic: "orders", Partition: 0, Offset: 2}},
+		}},
+		failing: map[string]error{"segment-1": fmt.Errorf("decompress snappy batch at offset 1: corrupt input")},
+	}
+	store := &testStore{}
+	writer := &testSink{writes: make(chan struct{}, 8)}
+	p := &Processor{
+		discover: &testLister{segments: []discovery.SegmentRef{
+			{Topic: "orders", Partition: 0, BaseOffset: 0, SegmentKey: "segment-0"},
+			{Topic: "orders", Partition: 0, BaseOffset: 1, SegmentKey: "segment-1"},
+			{Topic: "orders", Partition: 0, BaseOffset: 2, SegmentKey: "segment-2"},
+		}},
+		decode:         dec,
+		store:          store,
+		sink:           writer,
+		mappingByTopic: ordersMapping,
+	}
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	stalled := metrics.PartitionStalled.WithLabelValues("orders", "0")
+	before := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("decode"))
+	for i := 0; i < 2; i++ {
+		if err := p.poll(context.Background(), "worker"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := testutil.ToFloat64(stalled); got != 1 {
+		t.Fatalf("partition_stalled = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(metrics.ErrorsTotal.WithLabelValues("decode")); got != before+2 {
+		t.Fatalf("decode errors %v -> %v, want +2", before, got)
+	}
+	if n := strings.Count(logs.String(), "segment=segment-1 failed"); n != 1 {
+		t.Fatalf("logged %d times, want once:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "topic=orders partition=0") || !strings.Contains(logs.String(), "stalled after offset 0") || !strings.Contains(logs.String(), "corrupt input") {
+		t.Fatalf("log misses details: %s", logs.String())
+	}
+	if dec.decoded("segment-2") || len(writer.all) != 1 {
+		t.Fatalf("moved past the undecodable segment: %+v", writer.all)
+	}
+
+	dec.mu.Lock()
+	delete(dec.failing, "segment-1")
+	dec.mu.Unlock()
+	if err := p.poll(context.Background(), "worker"); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(stalled); got != 0 {
+		t.Fatalf("partition_stalled = %v after recovery, want 0", got)
+	}
+	if len(writer.all) != 3 || store.offsets[offsetKey("orders", 0)] != 2 {
+		t.Fatalf("writes %+v offsets %+v", writer.all, store.offsets)
+	}
+	if !strings.Contains(logs.String(), "segment=segment-1 succeeded after earlier failures") {
+		t.Fatalf("recovery not logged: %s", logs.String())
+	}
+}
+
+func TestPollClearsTheStalledGaugeWhenAnotherPodHoldsThePartition(t *testing.T) {
+	metrics.PartitionStalled.WithLabelValues("orders", "0").Set(1)
+	store := &testStore{claimErr: map[string]error{offsetKey("orders", 0): checkpoint.ErrLeaseHeld}}
+	runOnePoll(t, store)
+	if got := testutil.ToFloat64(metrics.PartitionStalled.WithLabelValues("orders", "0")); got != 0 {
+		t.Fatalf("partition_stalled = %v, want 0", got)
 	}
 }

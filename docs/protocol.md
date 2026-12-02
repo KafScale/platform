@@ -75,6 +75,29 @@ start offset, and `-1` for a partition that returned an error. Segments that S3
 lifecycle rules expire after the broker loaded the partition still count until
 the partition is loaded again.
 
+When the Kubernetes proxy cannot get an answer from the broker for a Produce,
+it builds the error response itself, in the layout of the request version. A
+broker the proxy cannot reach, before anything was sent, gives
+`NOT_LEADER_OR_FOLLOWER` (6), so clients refresh metadata and retry. Any other
+failure once a connection to the broker was open gives `REQUEST_TIMED_OUT` (7),
+because the records may already be stored. That covers a broker that drops the
+connection after the request was sent, a failed write to a pooled connection,
+and a response that cannot be parsed or has the wrong correlation ID. Clients
+retry, and idempotent producers have the retry deduplicated. A proxy that is not
+ready yet answers every Produce with `REQUEST_TIMED_OUT` as well. All of these
+carry base offset, log append time and log start offset `-1` and no leader hint.
+
+Fetch errors the proxy builds, when it is not ready or cannot get an answer from
+a broker, always use `NOT_LEADER_OR_FOLLOWER` and never `REQUEST_TIMED_OUT`: the
+Java consumer throws an `IllegalStateException` from `poll()` when a fetch
+partition carries code 7, while it, librdkafka and franz-go all refresh metadata
+and retry on code 6. The same holds for the broker when its metadata store is
+unavailable, the wait for new offsets is cancelled, or S3 is degraded. While
+S3 is unavailable the broker still uses `KAFKA_STORAGE_ERROR` (56) on Fetch,
+which those clients also retry. These partitions carry
+high watermark and offsets `-1` and no leader, diverging epoch, snapshot or
+preferred replica hint.
+
 ### Creating topics with the Apache Kafka CLI
 
 KafScale supports CreateTopics v0 through v7 on brokers and proxies. With v4+
@@ -209,7 +232,7 @@ key lists a topic override first, when there is one, then its default. With
 | Key | Value | Read-only | Notes |
 |-----|-------|-----------|-------|
 | `cleanup.policy` | `delete` | Yes | No log compaction. Brokers do not expire segments; S3 lifecycle rules do. |
-| `compression.type` | `producer` | Yes | Batches are stored as the producer compressed them. CreateTopics accepts only `producer`. |
+| `compression.type` | `producer` | Yes | Batches are stored as the producer compressed them. CreateTopics accepts only `producer`. The SQL and Iceberg processors decode gzip, snappy, lz4 and zstd batches. |
 | `message.timestamp.type` | `CreateTime` | Yes | Producer timestamps are kept. |
 | `min.insync.replicas` | `1` | Yes | One copy of each partition in S3. |
 | `retention.bytes` | stored value, default `-1` | No | Stored only. Brokers do not delete records by size. |

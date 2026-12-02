@@ -59,6 +59,18 @@ s3://{bucket}/{namespace}/{topic}/{partition}/segment-{base_offset}.index
 
 KFS segment formats are defined in `kafscale-spec.md`.
 
+Record batches are read the way a Kafka consumer reads them: uncompressed,
+gzip, snappy (including the xerial framing of the Java client), lz4 and zstd
+batches all decode, so producers can use any `compression.type`. A batch may
+not inflate to more than 256 MiB, and all batches of one segment together may
+not inflate to more than `query.max_decompressed_bytes` (default 1 GiB,
+`KAFSQL_QUERY_MAX_DECOMPRESSED_BYTES`). A batch or segment that goes over is
+treated as undecodable, so a small hostile segment cannot exhaust memory. A batch that cannot be decoded
+(corrupt data, an unknown codec or a batch over the size limit) fails the query
+with the segment key and batch offset in the error, adds one to
+`kafsql_decode_errors_total`, and logs the topic, partition, segment and reason
+once per segment.
+
 ## Configuration Overview
 
 KAFSQL reads a YAML config file mounted into the container, or only
@@ -106,12 +118,15 @@ server:
 discovery_cache:
   ttl_seconds: 60
   max_entries: 10000
+  verified_max_entries: 100000
+  check_concurrency: 16
 
 query:
   default_limit: 1000
   require_time_bound: true
   max_unbounded_scan: 1000
   max_scan_bytes: 10737418240
+  max_decompressed_bytes: 1073741824
   max_scan_segments: 10000
   max_rows: 100000
   timeout_seconds: 30
@@ -204,6 +219,8 @@ Queries without time bounds are rejected by default. Use:
 
 Guardrails:
 - `query.max_scan_bytes` and `query.max_scan_segments` cap scan size.
+- `query.max_decompressed_bytes` caps the decompressed size of one segment
+  (default 1 GiB). Each batch is also capped at 256 MiB.
 - `query.max_rows` caps returned rows.
 - `query.timeout_seconds` cancels slow queries.
 - `query.max_concurrent` + queue settings cap concurrent work.
@@ -284,6 +301,45 @@ pruned. Discovery shows each topic once, under its own name:
 
 With `metadata.etcd.endpoints` set, discovery needs etcd. While etcd is
 unreachable, `SHOW TOPICS` and queries fail with the etcd error.
+
+## Segment Listing
+
+To find the segments of a query, KAFSQL lists only the topics the query reads:
+the `<namespace>/<topic>/` folder in S3 and the generation folders
+`<namespace>/<topic>@<number>/`. A join lists both topics. Other topics in the
+bucket, including topics whose name starts with the same text such as
+`orders-eu` next to `orders`, are not listed and do not slow a query down. A
+query only forgets remembered segments of the topics it lists.
+
+A segment is used once its `.kfs` and `.index` objects exist and the `.kfs`
+ends with the footer magic. KAFSQL reads the last 4 bytes of each new segment to
+check this, up to `discovery_cache.check_concurrency` reads at a time (default
+16, `KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY`). A complete segment never
+changes, so KAFSQL remembers the segments it has checked, keyed by object key,
+size and last modified time, and does not read them again. With the time index
+on, the time index footer of the segment is kept with it, and so is the fact
+that a segment has no readable time index (the `.kfst` object is missing or its
+footer is invalid); other read errors are retried on the next listing. A
+`.kfst` object added after a segment was checked is used once the segment drops
+out of the memory, its size or last modified time changes, or the executor
+restarts. Until then the segment is read without time pruning, which only
+costs speed. The memory holds up to
+`discovery_cache.verified_max_entries` segments (default 100000,
+`KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES`), dropping the least recently used
+ones first. A negative value turns it off. A segment that no longer shows up in
+a listing of its topic is dropped from the memory, and a segment whose size or
+last modified time changed is checked again. Segments without a footer are not
+remembered and are checked on every listing.
+
+The listing of each topic is then cached for `discovery_cache.ttl_seconds`
+(default 60, `KAFSQL_DISCOVERY_CACHE_TTL_SECONDS`), so new segments show up in
+queries within that time. Topics are cached separately, and together they hold
+at most `discovery_cache.max_entries` segments (default 10000,
+`KAFSQL_DISCOVERY_CACHE_MAX_ENTRIES`). That limit also caps the number of
+remembered topics, including topics with no segments. Expired topic entries are
+dropped on the next listing, not only when the segment cap is exceeded. A topic
+with more segments than `max_entries` is not cached; its listing still skips
+the footer reads of segments it has seen.
 
 ## Connections, TLS and Passwords
 
@@ -408,6 +464,7 @@ Prometheus metrics are exposed on `server.metrics_listen` (default `:9090`):
 - Query totals/durations/rows/bytes.
 - S3 request counts and durations.
 - Queue depth and rejection counters.
+- `kafsql_decode_errors_total`: segments that could not be decoded.
 
 ## Logs and Audit
 

@@ -25,6 +25,7 @@ func TestProxyPlainAutoCreateE2E(t *testing.T) {
 	if os.Getenv("KAFSCALE_E2E_AUTH") != "1" {
 		t.Skip("set KAFSCALE_E2E_AUTH=1")
 	}
+	binaries := buildComponents(t, "broker", "proxy")
 	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -41,7 +42,7 @@ func TestProxyPlainAutoCreateE2E(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				cmd := exec.CommandContext(ctx, "go", "run", filepath.Join(repoRoot(t), "cmd", component))
+				cmd := exec.CommandContext(ctx, binaries[component])
 				configureProcessGroup(cmd)
 				cmd.Env = os.Environ()
 				for _, entry := range append([]string{"KAFSCALE_ACL_ENABLED=false", "KAFSCALE_PROXY_IDENTITY_KEY_FILE=", "KAFSCALE_PROXY_TLS_CERT_FILE=", "KAFSCALE_PROXY_TLS_KEY_FILE=", "KAFSCALE_PROXY_TLS_CLIENT_CA_FILE=", "KAFSCALE_PROXY_TLS_PRINCIPALS_FILE=", "KAFSCALE_PROXY_LFS_ENABLED=false"}, settings...) {

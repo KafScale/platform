@@ -932,8 +932,8 @@ func TestFetchBackpressureDegraded(t *testing.T) {
 	}
 	fetchResp := decodeKmsgResponse(t, 11, resp, kmsg.NewPtrFetchResponse)
 	code := fetchResp.Topics[0].Partitions[0].ErrorCode
-	if code != protocol.REQUEST_TIMED_OUT {
-		t.Fatalf("expected request timed out error, got %d", code)
+	if code != protocol.NOT_LEADER_OR_FOLLOWER {
+		t.Fatalf("expected not leader or follower, got %d", code)
 	}
 }
 

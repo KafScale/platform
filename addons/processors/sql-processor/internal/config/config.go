@@ -101,21 +101,24 @@ type SnapshotConfig struct {
 }
 
 type QueryConfig struct {
-	DefaultLimit     int   `yaml:"default_limit"`
-	RequireTimeBound bool  `yaml:"require_time_bound"`
-	MaxUnbounded     int   `yaml:"max_unbounded_scan"`
-	MaxScanBytes     int64 `yaml:"max_scan_bytes"`
-	MaxScanSegments  int   `yaml:"max_scan_segments"`
-	MaxRows          int   `yaml:"max_rows"`
-	TimeoutSeconds   int   `yaml:"timeout_seconds"`
-	MaxConcurrent    int   `yaml:"max_concurrent"`
-	QueueSize        int   `yaml:"queue_size"`
-	QueueTimeoutSec  int   `yaml:"queue_timeout_seconds"`
+	DefaultLimit         int   `yaml:"default_limit"`
+	RequireTimeBound     bool  `yaml:"require_time_bound"`
+	MaxUnbounded         int   `yaml:"max_unbounded_scan"`
+	MaxScanBytes         int64 `yaml:"max_scan_bytes"`
+	MaxDecompressedBytes int64 `yaml:"max_decompressed_bytes"`
+	MaxScanSegments      int   `yaml:"max_scan_segments"`
+	MaxRows              int   `yaml:"max_rows"`
+	TimeoutSeconds       int   `yaml:"timeout_seconds"`
+	MaxConcurrent        int   `yaml:"max_concurrent"`
+	QueueSize            int   `yaml:"queue_size"`
+	QueueTimeoutSec      int   `yaml:"queue_timeout_seconds"`
 }
 
 type DiscoveryCacheConfig struct {
-	TTLSeconds int `yaml:"ttl_seconds"`
-	MaxEntries int `yaml:"max_entries"`
+	TTLSeconds         int `yaml:"ttl_seconds"`
+	MaxEntries         int `yaml:"max_entries"`
+	VerifiedMaxEntries int `yaml:"verified_max_entries"`
+	CheckConcurrency   int `yaml:"check_concurrency"`
 }
 
 type ManifestConfig struct {
@@ -254,6 +257,9 @@ func applyDefaults(cfg *Config) {
 	if cfg.Query.MaxScanBytes == 0 {
 		cfg.Query.MaxScanBytes = 10 * 1024 * 1024 * 1024
 	}
+	if cfg.Query.MaxDecompressedBytes == 0 {
+		cfg.Query.MaxDecompressedBytes = 1 << 30
+	}
 	if cfg.Query.MaxScanSegments == 0 {
 		cfg.Query.MaxScanSegments = 10000
 	}
@@ -280,6 +286,12 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.DiscoveryCache.MaxEntries == 0 {
 		cfg.DiscoveryCache.MaxEntries = 10000
+	}
+	if cfg.DiscoveryCache.VerifiedMaxEntries == 0 {
+		cfg.DiscoveryCache.VerifiedMaxEntries = 100000
+	}
+	if cfg.DiscoveryCache.CheckConcurrency <= 0 {
+		cfg.DiscoveryCache.CheckConcurrency = 16
 	}
 	if cfg.Manifest.Key == "" {
 		cfg.Manifest.Key = "manifest.json"
@@ -347,6 +359,7 @@ func applyEnvOverrides(cfg *Config) {
 	setBool(&cfg.Query.RequireTimeBound, "KAFSQL_QUERY_REQUIRE_TIME_BOUND")
 	setInt(&cfg.Query.MaxUnbounded, "KAFSQL_QUERY_MAX_UNBOUNDED")
 	setInt64(&cfg.Query.MaxScanBytes, "KAFSQL_QUERY_MAX_SCAN_BYTES")
+	setInt64(&cfg.Query.MaxDecompressedBytes, "KAFSQL_QUERY_MAX_DECOMPRESSED_BYTES")
 	setInt(&cfg.Query.MaxScanSegments, "KAFSQL_QUERY_MAX_SCAN_SEGMENTS")
 	setInt(&cfg.Query.MaxRows, "KAFSQL_QUERY_MAX_ROWS")
 	setInt(&cfg.Query.TimeoutSeconds, "KAFSQL_QUERY_TIMEOUT_SECONDS")
@@ -356,6 +369,8 @@ func applyEnvOverrides(cfg *Config) {
 
 	setInt(&cfg.DiscoveryCache.TTLSeconds, "KAFSQL_DISCOVERY_CACHE_TTL_SECONDS")
 	setInt(&cfg.DiscoveryCache.MaxEntries, "KAFSQL_DISCOVERY_CACHE_MAX_ENTRIES")
+	setInt(&cfg.DiscoveryCache.VerifiedMaxEntries, "KAFSQL_DISCOVERY_CACHE_VERIFIED_MAX_ENTRIES")
+	setInt(&cfg.DiscoveryCache.CheckConcurrency, "KAFSQL_DISCOVERY_CACHE_CHECK_CONCURRENCY")
 	setBool(&cfg.Manifest.Enabled, "KAFSQL_MANIFEST_ENABLED")
 	setString(&cfg.Manifest.Key, "KAFSQL_MANIFEST_KEY")
 	setInt(&cfg.Manifest.TTLSeconds, "KAFSQL_MANIFEST_TTL_SECONDS")

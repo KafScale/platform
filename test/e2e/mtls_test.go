@@ -42,6 +42,7 @@ func TestProxyMTLSE2E(t *testing.T) {
 	if os.Getenv("KAFSCALE_E2E_AUTH") != "1" {
 		t.Skip("set KAFSCALE_E2E_AUTH=1")
 	}
+	binaries := buildComponents(t, "broker", "proxy")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	etcd, endpoints := startEmbeddedEtcd(t)
@@ -81,7 +82,7 @@ func TestProxyMTLSE2E(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		command := exec.CommandContext(ctx, "go", "run", filepath.Join(repoRoot(t), "cmd", component))
+		command := exec.CommandContext(ctx, binaries[component])
 		configureProcessGroup(command)
 		command.Env = os.Environ()
 		for _, entry := range env {

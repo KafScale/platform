@@ -51,7 +51,8 @@ type OffsetConfig struct {
 }
 
 type ProcessorConfig struct {
-	PollIntervalSeconds int `yaml:"poll_interval_seconds"`
+	PollIntervalSeconds  int   `yaml:"poll_interval_seconds"`
+	MaxDecompressedBytes int64 `yaml:"max_decompressed_bytes"`
 }
 
 type DiscoveryConfig struct {
@@ -160,6 +161,12 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.Processor.PollIntervalSeconds == 0 {
 		cfg.Processor.PollIntervalSeconds = 5
+	}
+	if cfg.Processor.MaxDecompressedBytes == 0 {
+		cfg.Processor.MaxDecompressedBytes = 1 << 30
+	}
+	if v := envInt64("KAFSCALE_ICEBERG_PROCESSOR_MAX_DECOMPRESSED_BYTES"); v != nil {
+		cfg.Processor.MaxDecompressedBytes = *v
 	}
 	if cfg.Schema.Mode != "off" && cfg.Schema.Registry.BaseURL == "" {
 		return Config{}, fmt.Errorf("schema.registry.base_url is required when schema.mode is enabled")

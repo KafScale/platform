@@ -865,3 +865,38 @@ func TestIcebergProcessorRollsOnReferencedSecretChange(t *testing.T) {
 		seen[name] = sum
 	}
 }
+
+func TestSQLProcessorChartConfigCarriesTheDiscoveryCacheKeys(t *testing.T) {
+	requireHelm(t)
+	c := processorCharts()[1]
+	data := helmTemplateProcessor(t, c.dir)
+	var rendered map[string]any
+	for _, doc := range splitYAML(data) {
+		var cm corev1.ConfigMap
+		if err := yaml.Unmarshal(doc, &cm); err == nil && cm.Kind == "ConfigMap" && cm.Data["config.yaml"] != "" {
+			if err := yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &rendered); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cache, _ := rendered["discovery_cache"].(map[string]any)
+	for key, want := range map[string]float64{"ttl_seconds": 60, "max_entries": 10000, "verified_max_entries": 100000, "check_concurrency": 16} {
+		got, ok := cache[key].(float64)
+		if !ok || got != want {
+			t.Errorf("rendered discovery_cache.%s = %v, want %v", key, cache[key], want)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(c.guide), "config", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reference map[string]any
+	if err := yaml.Unmarshal(raw, &reference); err != nil {
+		t.Fatal(err)
+	}
+	for key := range reference["discovery_cache"].(map[string]any) {
+		if _, ok := cache[key]; !ok {
+			t.Errorf("config/config.yaml discovery_cache.%s is missing from the chart config", key)
+		}
+	}
+}

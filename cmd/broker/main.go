@@ -696,9 +696,11 @@ func downConvertStorageError(code int16) int16 {
 	return code
 }
 
-func (h *handler) backpressureErrorCode() int16 {
-	code, _ := h.backpressureError()
-	return code
+func (h *handler) fetchBackpressureErrorCode() int16 {
+	if h.s3Health.State() == broker.S3StateDegraded {
+		return protocol.NOT_LEADER_OR_FOLLOWER
+	}
+	return protocol.KAFKA_STORAGE_ERROR
 }
 
 func (h *handler) backpressureError() (int16, string) {
@@ -2116,7 +2118,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			case broker.S3StateDegraded, broker.S3StateUnavailable:
 				p := kmsg.NewFetchResponseTopicPartition()
 				p.Partition = part.Partition
-				p.ErrorCode = h.backpressureErrorCode()
+				p.ErrorCode = h.fetchBackpressureErrorCode()
 				partitionResponses = append(partitionResponses, p)
 				continue
 			}
@@ -2127,11 +2129,11 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 				if errors.Is(err, metadata.ErrNotOwner) || errors.Is(err, metadata.ErrShuttingDown) {
 					errorCode = protocol.NOT_LEADER_OR_FOLLOWER
 				} else if !h.etcdAvailable() {
-					errorCode = protocol.REQUEST_TIMED_OUT
+					errorCode = protocol.NOT_LEADER_OR_FOLLOWER
 				} else if errors.Is(err, metadata.ErrInvalidTopic) {
 					errorCode = protocol.INVALID_TOPIC_EXCEPTION
 				} else if errors.Is(err, storage.ErrObjectStorage) {
-					errorCode = h.backpressureErrorCode()
+					errorCode = h.fetchBackpressureErrorCode()
 				}
 				p := kmsg.NewFetchResponseTopicPartition()
 				p.Partition = part.Partition
@@ -2161,7 +2163,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 				// consumer offset reset using a zero or invented watermark.
 				nextOffset = -1
 				if errors.Is(offsetErr, context.Canceled) || errors.Is(offsetErr, context.DeadlineExceeded) || !h.etcdAvailable() {
-					errorCode = protocol.REQUEST_TIMED_OUT
+					errorCode = protocol.NOT_LEADER_OR_FOLLOWER
 				} else {
 					h.logger.Error("fetch wait failed", "topic", topicName, "partition", part.Partition, "error", offsetErr, "etcd_available", h.etcdAvailable())
 					errorCode = protocol.UNKNOWN_SERVER_ERROR
@@ -2187,7 +2189,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 						} else if errors.Is(err, storage.ErrOffsetOutOfRange) {
 							errorCode = protocol.OFFSET_OUT_OF_RANGE
 						} else {
-							errorCode = h.backpressureErrorCode()
+							errorCode = h.fetchBackpressureErrorCode()
 							if h.traceKafka {
 								h.logger.Debug("fetch read error", "topic", topicName, "partition", part.Partition, "error", err)
 							}

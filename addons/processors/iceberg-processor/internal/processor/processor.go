@@ -19,9 +19,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/checkpoint"
@@ -32,6 +35,7 @@ import (
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/schema"
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/sink"
 	"github.com/KafScale/platform/v2/pkg/lfs"
+	"github.com/aws/smithy-go"
 )
 
 var leaseRenewInterval = 10 * time.Second
@@ -52,6 +56,7 @@ type Processor struct {
 	mappingByTopic map[string]config.Mapping
 	unmapped       map[string]bool
 	segmentEnd     map[string]int64
+	decodeFailures map[string]decodeFailure
 }
 
 func New(cfg config.Config) (*Processor, error) {
@@ -140,6 +145,13 @@ func (p *Processor) Run(ctx context.Context) error {
 	}
 }
 
+type decodeFailure struct {
+	topic        string
+	storageTopic string
+	partition    int32
+	class        string
+}
+
 type partitionWork struct {
 	topic     string
 	partition int32
@@ -159,6 +171,7 @@ func (p *Processor) poll(ctx context.Context, ownerID string) error {
 		}
 		lease, err := p.store.ClaimLease(ctx, work.topic, work.partition, ownerID)
 		if errors.Is(err, checkpoint.ErrLeaseHeld) {
+			p.dropFailures(work)
 			continue
 		}
 		if err != nil {
@@ -197,6 +210,73 @@ func (p *Processor) forgetSegments(segments []discovery.SegmentRef) {
 		if !listed[key] {
 			delete(p.segmentEnd, key)
 		}
+	}
+	gone := map[string]decodeFailure{}
+	for key, failure := range p.decodeFailures {
+		if !listed[key] {
+			delete(p.decodeFailures, key)
+			gone[failure.topic+"/"+strconv.Itoa(int(failure.partition))] = failure
+		}
+	}
+	for _, failure := range gone {
+		p.refreshStalled(failure.topic, failure.partition)
+	}
+}
+
+func (p *Processor) reportDecodeFailure(seg discovery.SegmentRef, committed int64, err error) {
+	metrics.ErrorsTotal.WithLabelValues("decode").Inc()
+	if p.decodeFailures == nil {
+		p.decodeFailures = map[string]decodeFailure{}
+	}
+	class := failureClass(err)
+	previous, seen := p.decodeFailures[seg.SegmentKey]
+	p.decodeFailures[seg.SegmentKey] = decodeFailure{topic: seg.Topic, storageTopic: seg.CheckpointTopic(), partition: seg.Partition, class: class}
+	p.refreshStalled(seg.Topic, seg.Partition)
+	if seen && previous.class == class {
+		return
+	}
+	log.Printf("decode segment topic=%s partition=%d segment=%s failed, partition stalled after offset %d, retrying next poll: %v", seg.Topic, seg.Partition, seg.SegmentKey, committed, err)
+}
+
+func failureClass(err error) string {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		return "s3 " + apiErr.ErrorCode()
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "transport"
+	}
+	return "decode"
+}
+
+func (p *Processor) forgetFailure(seg discovery.SegmentRef) {
+	if _, ok := p.decodeFailures[seg.SegmentKey]; !ok {
+		return
+	}
+	delete(p.decodeFailures, seg.SegmentKey)
+	p.refreshStalled(seg.Topic, seg.Partition)
+}
+
+func (p *Processor) refreshStalled(topic string, partition int32) {
+	value := 0.0
+	for _, failure := range p.decodeFailures {
+		if failure.topic == topic && failure.partition == partition {
+			value = 1
+			break
+		}
+	}
+	metrics.PartitionStalled.WithLabelValues(topic, strconv.Itoa(int(partition))).Set(value)
+}
+
+func (p *Processor) dropFailures(work partitionWork) {
+	for key, failure := range p.decodeFailures {
+		if failure.storageTopic == work.topic && failure.partition == work.partition {
+			delete(p.decodeFailures, key)
+		}
+	}
+	if len(work.segments) > 0 {
+		p.refreshStalled(work.segments[0].Topic, work.partition)
 	}
 }
 
@@ -280,19 +360,26 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 			return nil
 		}
 		if i+1 < len(work.segments) && work.segments[i+1].BaseOffset <= committed+1 {
+			p.forgetFailure(seg)
 			continue
 		}
 		if end, ok := p.segmentEnd[seg.SegmentKey]; ok && end <= committed {
+			p.forgetFailure(seg)
 			continue
 		}
 
 		decoded, err := p.decode.Decode(ctx, seg.SegmentKey, seg.IndexKey, seg.Topic, seg.Partition)
 		if err != nil {
 			if ctx.Err() == nil {
-				metrics.ErrorsTotal.WithLabelValues("decode").Inc()
+				p.reportDecodeFailure(seg, committed, err)
 			}
 			return nil
 		}
+		if _, failed := p.decodeFailures[seg.SegmentKey]; failed {
+			delete(p.decodeFailures, seg.SegmentKey)
+			log.Printf("decode segment topic=%s partition=%d segment=%s succeeded after earlier failures", seg.Topic, seg.Partition, seg.SegmentKey)
+		}
+		p.refreshStalled(seg.Topic, seg.Partition)
 
 		p.rememberSegmentEnd(seg, decoded)
 		records := filterRecords(mapRecords(decoded), committed)

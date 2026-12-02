@@ -94,12 +94,12 @@ func TestFetchOffsetReadFailuresDoNotResetOffsets(t *testing.T) {
 					returned    int64
 					want        int16
 				}{
-					{name: "deadline", err: context.DeadlineExceeded, want: protocol.REQUEST_TIMED_OUT},
-					{name: "canceled", err: context.Canceled, want: protocol.REQUEST_TIMED_OUT},
-					{name: "wrapped deadline", err: fmt.Errorf("read offset: %w", context.DeadlineExceeded), want: protocol.REQUEST_TIMED_OUT},
-					{name: "wrapped cancellation", err: fmt.Errorf("read offset: %w", context.Canceled), want: protocol.REQUEST_TIMED_OUT},
-					{name: "unavailable", err: errors.New("connection unavailable"), unavailable: true, want: protocol.REQUEST_TIMED_OUT},
-					{name: "offset with error is unusable", err: context.DeadlineExceeded, returned: 99, want: protocol.REQUEST_TIMED_OUT},
+					{name: "deadline", err: context.DeadlineExceeded, want: protocol.NOT_LEADER_OR_FOLLOWER},
+					{name: "canceled", err: context.Canceled, want: protocol.NOT_LEADER_OR_FOLLOWER},
+					{name: "wrapped deadline", err: fmt.Errorf("read offset: %w", context.DeadlineExceeded), want: protocol.NOT_LEADER_OR_FOLLOWER},
+					{name: "wrapped cancellation", err: fmt.Errorf("read offset: %w", context.Canceled), want: protocol.NOT_LEADER_OR_FOLLOWER},
+					{name: "unavailable", err: errors.New("connection unavailable"), unavailable: true, want: protocol.NOT_LEADER_OR_FOLLOWER},
+					{name: "offset with error is unusable", err: context.DeadlineExceeded, returned: 99, want: protocol.NOT_LEADER_OR_FOLLOWER},
 					{name: "unexpected store error", err: errors.New("invalid persisted offset"), want: protocol.UNKNOWN_SERVER_ERROR},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
@@ -109,8 +109,11 @@ func TestFetchOffsetReadFailuresDoNotResetOffsets(t *testing.T) {
 							if part.ErrorCode != tc.want || len(part.RecordBatches) != 0 || part.HighWatermark != -1 || part.LastStableOffset != -1 {
 								t.Fatalf("offset=%d: %+v, want error=%d and unknown watermark", offset, part, tc.want)
 							}
-							if tc.want == protocol.REQUEST_TIMED_OUT && !kerr.IsRetriable(kerr.ErrorForCode(part.ErrorCode)) {
-								t.Fatal("timeout is not retriable")
+							if part.ErrorCode == protocol.REQUEST_TIMED_OUT {
+								t.Fatal("the Java consumer throws on code 7 in a fetch partition")
+							}
+							if tc.want == protocol.NOT_LEADER_OR_FOLLOWER && !kerr.IsRetriable(kerr.ErrorForCode(part.ErrorCode)) {
+								t.Fatal("error is not retriable")
 							}
 						}
 					})
@@ -179,7 +182,30 @@ func TestFetchOffsetFailureStopsLongPoll(t *testing.T) {
 		t.Fatal("Fetch kept polling after the offset read failed")
 	}
 	part := decodeKmsgResponse(t, 11, raw, kmsg.NewPtrFetchResponse).Topics[0].Partitions[0]
-	if part.ErrorCode != protocol.REQUEST_TIMED_OUT || part.HighWatermark != -1 || len(part.RecordBatches) != 0 {
+	if part.ErrorCode != protocol.NOT_LEADER_OR_FOLLOWER || part.HighWatermark != -1 || len(part.RecordBatches) != 0 {
 		t.Fatal(part)
+	}
+}
+
+func TestFetchPartitionLogFailureWithMetadataStoreDownIsNotLeaderOrFollower(t *testing.T) {
+	store := &fetchOffsetStore{Store: metadata.NewInMemoryStore(defaultMetadata()), fault: errors.New("etcd is down")}
+	h := newTestHandler(store)
+	t.Cleanup(h.coordinator.Stop)
+	for version := int16(4); version <= 13; version++ {
+		req := kmsg.NewPtrFetchRequest()
+		req.Version = version
+		req.Topics = []kmsg.FetchRequestTopic{{Topic: "orders", Partitions: []kmsg.FetchRequestTopicPartition{{Partition: 0, PartitionMaxBytes: 1 << 20}}}}
+		data, err := h.Handle(context.Background(), &protocol.RequestHeader{APIKey: protocol.APIKeyFetch, APIVersion: version, CorrelationID: 343}, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := decodeKmsgResponse(t, version, data, kmsg.NewPtrFetchResponse)
+		if len(resp.Topics) != 1 || len(resp.Topics[0].Partitions) != 1 {
+			t.Fatalf("v%d: %+v", version, resp)
+		}
+		part := resp.Topics[0].Partitions[0]
+		if part.ErrorCode != protocol.NOT_LEADER_OR_FOLLOWER {
+			t.Fatalf("v%d: error code %d, want NOT_LEADER_OR_FOLLOWER (%d)", version, part.ErrorCode, protocol.NOT_LEADER_OR_FOLLOWER)
+		}
 	}
 }
