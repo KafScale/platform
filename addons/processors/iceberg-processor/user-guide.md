@@ -28,7 +28,8 @@ For implementation details and code changes, see `developer.md`.
 - Reads completed KafScale segments from S3.
 - Decodes records and writes them to Iceberg tables (append-only). Batches
   compressed with gzip, snappy (including the xerial framing of the Java
-  client), lz4 or zstd decode like uncompressed ones.
+  client), lz4 or zstd decode like uncompressed ones. A batch may not inflate to
+  more than 256 MiB; a larger batch counts as undecodable.
 - Tracks offsets with a lease-per-partition model (at-least-once).
 - Optional JSON schema validation and schema-driven columns.
 

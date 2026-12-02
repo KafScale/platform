@@ -27,7 +27,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 const (
@@ -179,7 +178,7 @@ func decodeBatchRecords(batch []byte, topic string, partition int32) ([]Record, 
 		return nil, err
 	}
 	reader := bytes.NewReader(recordsData)
-	records := make([]Record, 0, recordCount)
+	records := make([]Record, 0, min(int(recordCount), len(recordsData)/minRecordBytes))
 	for i := int32(0); i < recordCount; i++ {
 		record, err := decodeRecord(reader, baseOffset, firstTimestamp, topic, partition)
 		if err != nil {
@@ -197,6 +196,10 @@ func decodeRecord(reader *bytes.Reader, baseOffset int64, baseTimestamp int64, t
 	}
 	if length < 0 {
 		return Record{}, fmt.Errorf("invalid record length")
+	}
+
+	if length > int64(reader.Len()) {
+		return Record{}, fmt.Errorf("record length %d exceeds the %d bytes left in the batch", length, reader.Len())
 	}
 
 	recordData := make([]byte, length)
@@ -242,7 +245,10 @@ func decodeRecord(reader *bytes.Reader, baseOffset int64, baseTimestamp int64, t
 		return Record{}, err
 	}
 
-	headers := make([]Header, 0, headerCount)
+	if headerCount < 0 {
+		return Record{}, fmt.Errorf("invalid header count %d", headerCount)
+	}
+	headers := make([]Header, 0, min(headerCount, int64(buf.Len()/2)))
 	for i := int64(0); i < headerCount; i++ {
 		keyLen, err := readVarint(buf)
 		if err != nil {
@@ -280,6 +286,9 @@ func readNullableBytes(reader *bytes.Reader, length int64) ([]byte, error) {
 	}
 	if length == 0 {
 		return []byte{}, nil
+	}
+	if length > int64(reader.Len()) {
+		return nil, io.ErrUnexpectedEOF
 	}
 	out := make([]byte, length)
 	if _, err := io.ReadFull(reader, out); err != nil {
@@ -368,7 +377,7 @@ type IndexEntry struct {
 	Position int32
 }
 
-var batchDecompressor = kgo.DefaultDecompressor()
+var batchDecompressor = newDecompressor(maxDecompressedBatchBytes)
 
 var codecNames = map[int16]string{1: "gzip", 2: "snappy", 3: "lz4", 4: "zstd"}
 
@@ -381,7 +390,7 @@ func decompressRecords(data []byte, attributes int16, baseOffset int64) ([]byte,
 	if !ok {
 		return nil, fmt.Errorf("batch at offset %d uses unknown compression codec %d", baseOffset, codec)
 	}
-	out, err := batchDecompressor.Decompress(data, kgo.CompressionCodecType(codec))
+	out, err := batchDecompressor.decompress(data, codec)
 	if err != nil {
 		return nil, fmt.Errorf("decompress %s batch at offset %d: %w", name, baseOffset, err)
 	}
