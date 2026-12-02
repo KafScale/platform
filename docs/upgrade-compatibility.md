@@ -18,11 +18,12 @@ limitations under the License.
 # Upgrade and compatibility guide
 
 This is the canonical guide for upgrading from published v1.6.3
-(`092291b78b8abf1e5bde6cafd92550e9726b46e0`) to v2.1.0. It applies to v2.0.0
-and v2.0.1 as well, except for the Go module path described in [Go types](#go-types)
-and the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201-to-v210).
+(`092291b78b8abf1e5bde6cafd92550e9726b46e0`) to v2.2.0. It applies to v2.0.0,
+v2.0.1 and v2.1.0 as well, except for the Go module path described in [Go types](#go-types),
+the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201-to-v210),
+and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210-to-v220).
 
-## Upgrading from v2.1.0
+## Upgrading from v2.1.0 to v2.2.0
 
 - Managed etcd snapshots move to the cluster bucket (`spec.s3.bucket`) under
   `_kafscale/etcd-snapshots/<namespace>/<cluster>/`. Earlier releases used a
