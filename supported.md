@@ -26,13 +26,17 @@ limitations under the License.
 
 KafScale uses S3-compatible object storage as its source of truth. While designed for AWS S3, it works with any storage backend that implements the S3 API.
 
+The Kubernetes examples below use `apiVersion: kafscale.io/v1`. `kafscale.io/v1alpha1`
+is still accepted but deprecated; see
+[CRD API version v1](/upgrade-compatibility/#crd-api-version-v1).
+
 ## Compatibility Matrix
 
 | Provider | Compatibility | Notes |
 |----------|--------------|-------|
 | AWS S3 | ✅ Native | Full support, including IRSA |
 | DigitalOcean Spaces | ✅ Native | Drop-in replacement |
-| Cloudflare R2 | ✅ Native | Zero egress fees. Tested with v2.1.0, see [How to run KafScale on Cloudflare R2](/howto/cloudflare-r2/) |
+| Cloudflare R2 | ✅ Native | Zero egress fees. Tested with v2.2.0, see [How to run KafScale on Cloudflare R2](/howto/cloudflare-r2/) |
 | Backblaze B2 | ❌ Not supported | No conditional writes (`If-None-Match: *`), see below |
 | Wasabi | ✅ Native | Flat pricing model |
 | Linode Object Storage | ✅ Native | S3-compatible |
@@ -59,7 +63,7 @@ The backend must reject a create-only write to an existing key with `412
 Precondition Failed`.
 
 - AWS S3 and MinIO support it and are tested.
-- Cloudflare R2 supports it and was tested with v2.1.0: the second create-only
+- Cloudflare R2 supports it and was tested with v2.2.0: the second create-only
   write gets `412 Precondition Failed`. Ceph RGW is reported to support it but
   was not tested here.
 - Backblaze B2 does not support conditional writes. The Google Cloud Storage XML
@@ -73,6 +77,15 @@ the condition is not honored. The broker writes the same unique probe key twice
 and requires the second write to return `412 Precondition Failed`. Probe objects
 use the `__health/` prefix and are deleted after each attempt; allow
 `s3:DeleteObject` on this prefix to avoid leaving probe objects behind.
+With Object Lock or a bucket policy that denies deletes, set
+`operator.s3Probe.skipDelete` (`KAFSCALE_S3_PROBE_SKIP_DELETE=true`) to keep the
+probes, or `operator.s3Probe.prefix` (`KAFSCALE_S3_PROBE_PREFIX`) to move them to
+a prefix the policy allows. Errors caused by `ObjectLockedByBucketPolicy` are
+reported as `object locked by bucket policy`. With skipDelete or Object Lock
+the probe objects stay. Add a lifecycle rule that expires objects under
+`<operator.etcdSnapshot.prefix>/<namespace>/<cluster>/health/` in the snapshot
+bucket (default prefix `_kafscale/etcd-snapshots`) and under the broker probe
+prefix (default `__health/`) in the data bucket after one day.
 
 ---
 
@@ -80,11 +93,11 @@ use the `__health/` prefix and are deleted after each attempt; allow
 
 Native support. No `endpoint` configuration needed.
 
-### KafScaleCluster
+### KafscaleCluster
 
 ```yaml
-apiVersion: kafscale.io/v1alpha1
-kind: KafScaleCluster
+apiVersion: kafscale.io/v1
+kind: KafscaleCluster
 metadata:
   name: production
   namespace: kafscale
@@ -150,11 +163,11 @@ Required IAM permissions:
 
 Drop-in S3 replacement. Change endpoint and region.
 
-### KafScaleCluster
+### KafscaleCluster
 
 ```yaml
-apiVersion: kafscale.io/v1alpha1
-kind: KafScaleCluster
+apiVersion: kafscale.io/v1
+kind: KafscaleCluster
 metadata:
   name: production
   namespace: kafscale
@@ -190,7 +203,7 @@ S3-compatible with zero egress fees. Ideal for high-read workloads. The step by
 step guide, with etcd snapshots, free tier limits and test results, is
 [How to run KafScale on Cloudflare R2](/howto/cloudflare-r2/).
 
-### KafScaleCluster
+### KafscaleCluster
 
 ```yaml
 apiVersion: kafscale.io/v1
@@ -221,9 +234,17 @@ kubectl -n kafscale create secret generic kafscale-s3 --from-env-file=r2.env
 rm r2.env
 ```
 
-**Note:** Replace `<ACCOUNT_ID>` with your Cloudflare account ID. Operator-managed
-etcd writes snapshots to a separate bucket by default. To keep them in the R2
-bucket, see [Keep etcd snapshots in the same bucket](/howto/cloudflare-r2/#4-keep-etcd-snapshots-in-the-same-bucket).
+**Note:** Replace `<ACCOUNT_ID>` with your Cloudflare account ID.
+
+### Etcd snapshots on R2
+
+Operator-managed etcd snapshots go to the same R2 bucket, endpoint and token
+under `_kafscale/etcd-snapshots/<namespace>/<cluster>/`, so R2 needs no extra
+operator settings. R2 answers `NotImplemented` to bucket versioning and to the
+public access block, so `operator.etcdSnapshot.protectBucket` has no effect on
+R2. The snapshot Job logs that and still uploads. R2 does not support SSE-KMS,
+so leave `spec.s3.kmsKeyArn` empty. The brokers, the LFS proxy and the snapshot Job all use it. See
+[Etcd snapshot bucket protection](#etcd-snapshot-bucket-protection).
 
 ---
 
@@ -233,11 +254,11 @@ bucket, see [Keep etcd snapshots in the same bucket](/howto/cloudflare-r2/#4-kee
 
 Cost-effective S3-compatible storage.
 
-### KafScaleCluster
+### KafscaleCluster
 
 ```yaml
-apiVersion: kafscale.io/v1alpha1
-kind: KafScaleCluster
+apiVersion: kafscale.io/v1
+kind: KafscaleCluster
 metadata:
   name: production
   namespace: kafscale
@@ -271,11 +292,11 @@ kubectl -n kafscale create secret generic kafscale-s3 \
 
 Hot cloud storage with flat pricing and no egress fees.
 
-### KafScaleCluster
+### KafscaleCluster
 
 ```yaml
-apiVersion: kafscale.io/v1alpha1
-kind: KafScaleCluster
+apiVersion: kafscale.io/v1
+kind: KafscaleCluster
 metadata:
   name: production
   namespace: kafscale
@@ -314,11 +335,11 @@ GCS provides S3 interoperability via its XML API. Requires HMAC keys.
 1. Enable interoperability in GCS console: Storage → Settings → Interoperability
 2. Create HMAC keys for a service account
 
-### KafScaleCluster
+### KafscaleCluster
 
 ```yaml
-apiVersion: kafscale.io/v1alpha1
-kind: KafScaleCluster
+apiVersion: kafscale.io/v1
+kind: KafscaleCluster
 metadata:
   name: production
   namespace: kafscale
@@ -375,11 +396,11 @@ docker compose up -d --build
 
 MinIO runs on port 9000 with default credentials `minioadmin:minioadmin`.
 
-### KafScaleCluster (Kubernetes)
+### KafscaleCluster (Kubernetes)
 
 ```yaml
-apiVersion: kafscale.io/v1alpha1
-kind: KafScaleCluster
+apiVersion: kafscale.io/v1
+kind: KafscaleCluster
 metadata:
   name: demo
   namespace: kafscale
@@ -431,6 +452,33 @@ Place your storage in the same region as your Kubernetes cluster. KafScale's ~50
 
 KafScale manages segment files in `.kfs` format. Configure bucket lifecycle policies carefully. Avoid auto-deletion rules that could remove active segments.
 
+### Etcd Snapshots
+
+The operator stores managed etcd snapshots in the cluster bucket under
+`_kafscale/etcd-snapshots/<namespace>/<cluster>/` with the cluster endpoint and
+credentials. A separate bucket is optional. Lifecycle rules that cover the
+whole bucket also apply to snapshots. See
+[Snapshot storage](/operations/#snapshot-storage).
+
+### Etcd Snapshot Bucket Protection
+
+`operator.etcdSnapshot.protectBucket` (`KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PROTECT_BUCKET=1`)
+asks the provider to apply the public access block before each snapshot
+upload. It also enables bucket versioning, but only for a separate snapshot
+bucket. With the default shared bucket, versioning stays off so deleted
+segments do not pile up as billed noncurrent versions.
+
+| Provider | Bucket versioning | Public access block |
+|----------|-------------------|---------------------|
+| AWS S3 | Supported | Supported |
+| MinIO | Supported | Not checked |
+| Cloudflare R2 | `NotImplemented` | `NotImplemented` |
+| Other providers | Not checked | Not checked |
+
+A `NotImplemented` answer to bucket versioning is logged and the snapshot is
+still uploaded. Any other versioning error fails the snapshot Job. Errors from
+the public access block are always logged and skipped.
+
 ### Testing Your Backend
 
 Before deploying KafScale, verify S3 compatibility:
@@ -458,6 +506,6 @@ aws s3 ls s3://kafscale-test/ --endpoint-url https://your-endpoint.com
 | AWS S3 | - | ✅ Production |
 | MinIO | 2024-01-xx | ✅ Production |
 | DigitalOcean Spaces | - | ✅ Tested |
-| Cloudflare R2 | v2.1.0 (2026-11) | ✅ Tested, [guide](/howto/cloudflare-r2/) |
+| Cloudflare R2 | - | ✅ Tested |
 
 *Other backends listed should work but may not be continuously tested. Community reports welcome.*

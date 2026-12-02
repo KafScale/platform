@@ -50,6 +50,8 @@ Why it fits KafScale:
 - A Kubernetes cluster with Helm 3, and `kubectl` access.
 - KafScale v2.2.0 or later.
 
+Every step below is copy and paste. Replace `<ACCOUNT_ID>`, the bucket name and the keys with your own. Keys always go in files and Secrets, never on a command line.
+
 ## 1. Create an R2 bucket and an API token
 
 1. In the Cloudflare dashboard, open **R2 Object Storage** and select **Create bucket**. Pick a name, for example `kafscale-data`. Leave the storage class on **Standard**: the free tier does not apply to Infrequent Access.
@@ -79,12 +81,11 @@ Brokers, the LFS proxy and the etcd snapshot jobs load this Secret as environmen
 
 ## 3. Install KafScale with Helm and point the cluster at R2
 
-Install the operator and the proxy with a values file:
+Install the operator and the proxy. Save this as `values-r2.yaml`. An empty `etcdEndpoints` lets the operator run etcd for you:
 
 ```yaml
-# values-r2.yaml
 operator:
-  etcdEndpoints: [""]      # let the operator run etcd for you
+  etcdEndpoints: [""]
   etcdReplicas: 3
 proxy:
   enabled: true
@@ -101,10 +102,9 @@ helm upgrade --install kafscale kafscale/deploy/helm/kafscale \
   -n kafscale -f values-r2.yaml
 ```
 
-Then create the cluster. The R2 part is the `s3` block:
+Then create the cluster. Save this as `cluster-r2.yaml`. The R2 part is the `s3` block:
 
 ```yaml
-# cluster-r2.yaml
 apiVersion: kafscale.io/v1
 kind: KafscaleCluster
 metadata:
@@ -167,6 +167,8 @@ kubectl -n kafscale logs job/snap-check --all-containers | tail -3
 aws s3 ls s3://kafscale-data/_kafscale/etcd-snapshots/kafscale/kafscale/ \
   --endpoint-url https://<ACCOUNT_ID>.r2.cloudflarestorage.com
 ```
+
+The `aws` commands in this guide read your R2 keys from a profile or from the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables. Set `AWS_DEFAULT_REGION=auto` too. Load them from a file only you can read. Don't type them on the command line.
 
 ## 5. Produce, consume and check the bucket
 
@@ -235,9 +237,6 @@ The KafScale Iceberg processor reads segments from the bucket and writes Iceberg
      etcd:
        endpoints:
          - http://kafscale-etcd-client.kafscale.svc.cluster.local:2379
-     schema:
-       registry:
-         base_url: ""
      mappings:
        - topic: orders
          table: kafscale.orders
@@ -263,10 +262,10 @@ What the R2 settings do:
 - `iceberg.warehouse` is the warehouse name, not an S3 path.
 - `catalogToken.secretName` and `catalogToken.secretKey` load the token into `KAFSCALE_ICEBERG_CATALOG_TOKEN`, which wins over `iceberg.catalog.token`. Leave `iceberg.catalog.token` empty so the token stays out of the ConfigMap.
 - `s3.credentialsSecretRef` gives the processor the bucket keys from step 2 to read segments. For the table files, the catalog hands out S3 credentials with each table, so the processor needs no other keys.
-- Leave `schema.registry.base_url` empty unless you use a schema registry. Otherwise a mapping without `columns` fetches its schema from that URL.
+- `schema.registry.base_url` is empty by default. This guide lists the `columns`, so it needs no schema registry. A mapping without `columns` needs one.
 - Topics without a mapping are skipped with one log line.
 - Replicas share the partitions through leases. When two replicas commit to the same table at once, R2 answers with HTTP 409. The processor reloads the table and retries up to 5 times, then retries the batch from the committed offset on the next poll. Every row carries a `record_id` of `<topic>:<partition>:<offset>`.
-- The chart doesn't restart the pods when `config` changes or a Secret is rotated yet ([#477](https://github.com/KafScale/platform/issues/477)). Run `kubectl -n kafscale rollout restart deployment/iceberg-processor-iceberg-processor` afterwards.
+- The chart restarts the pods when you change `config` or rotate a Secret it uses.
 - Don't put a lifecycle or lock rule on `__r2_data_catalog/`. The catalog manages those files.
 
 Query the table with DuckDB and a read-only token (Admin Read only) in `R2_CATALOG_TOKEN`:
@@ -311,7 +310,7 @@ Before you rely on it:
 
 - These credentials can still overwrite objects. Use them together with bucket locks.
 - Brokers log a warning when they can't remove their startup probe object from `__health/`, and the LFS proxy can't clean up failed uploads. `kafscale-cli prune` needs other credentials.
-- The schema registry and the console from the Helm chart don't pass a session token yet, so they can't use temporary credentials.
+- The schema registry and the console from the Helm chart read `AWS_SESSION_TOKEN` from their Secret, so they can use temporary credentials. The schema registry reads the keys again every minute, so it needs no restart when you rotate them.
 - Brokers call `HeadBucket` at startup, and that isn't in Cloudflare's actions list. This setup wasn't part of the test run below, so restart a broker once to check it.
 
 ### Make topic data immutable with bucket locks
@@ -330,7 +329,7 @@ This fits how KafScale writes. Brokers never delete segments, retention runs thr
 
 2. Lock only the timestamped etcd snapshot files. They're named by UTC time, like `20261201140000.db`, so lock `_kafscale/etcd-snapshots/<namespace>/<cluster>/2`.
 
-3. Add an [object lifecycle rule](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) on each locked prefix that expires objects no earlier than the lock does. A lock beats a lifecycle rule, so nothing goes before the lock ends. Add a 1 day expiry on `__health/` for startup probe objects a broker couldn't remove.
+3. Add an [object lifecycle rule](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) on each locked prefix that expires objects no earlier than the lock does. A lock beats a lifecycle rule, so nothing goes before the lock ends. Add a 1 day expiry on `__health/` and on `_kafscale/etcd-snapshots/<namespace>/<cluster>/health/` for probe objects that couldn't be removed. If a bucket policy denies deletes, set `operator.s3Probe.skipDelete` to `true` and the operator skips the delete.
 
 While a lock holds, `kafscale-cli prune` fails on that prefix.
 

@@ -5,14 +5,14 @@ permalink: /kafka-tools/index.md
 ---
 # How to work with Kafka tools and KafScale
 
-> Use the Apache Kafka CLI, kcat, Kpow and other Kafka tools with KafScale. How tools see a proxied cluster, which admin APIs work, and a tested guide per tool.
+> Use the Apache Kafka CLI, kcat, Kpow and other Kafka tools with KafScale v2.2.0. Copy-paste steps, how tools see a proxied cluster, and which admin APIs work.
 
 Canonical page: https://kafscale.io/kafka-tools/
 # How to work with Kafka tools and KafScale
 
-KafScale speaks the Kafka wire protocol. The tools you already use to create topics, produce and consume records, and check consumer lag work against it without plugins. Point them at the KafScale proxy, the same address your applications use.
+KafScale speaks the Kafka wire protocol. The tools you already use to create topics, produce and consume records and check consumer lag work against it. You don't need a plugin. Point them at the KafScale proxy. That's the same address your applications use.
 
-This section has one tested guide per tool, and a note on what tools see when they talk to a proxied KafScale cluster.
+Each tool has its own guide with commands you can copy and paste. This page covers what every tool sees when it talks to a proxied KafScale cluster.
 
 <div class="grid">
   <div class="card">
@@ -49,24 +49,59 @@ This section has one tested guide per tool, and a note on what tools see when th
 
 ## Tool compatibility
 
-Tested against KafScale v2.1.0 through the proxy.
+Checked against KafScale v2.2.0 through the proxy.
 
 | Tool | Tested version | Produce and consume | Topics | Consumer groups | Configs | Guide |
 | --- | --- | --- | --- | --- | --- | --- |
-| Apache Kafka CLI | 4.3.1 | Yes | Create, delete, add partitions | List, describe, reset, delete | Read only | [Kafka CLI](/kafka-tools/kafka-cli/) |
+| Apache Kafka CLI | 4.3.1 | Yes | Create, delete, add partitions | List, describe, reset, delete | Read and change | [Kafka CLI](/kafka-tools/kafka-cli/) |
 | kcat | 1.7.1 | Yes, with keys and headers | Metadata | Consume as a group | No | [kcat](/kafka-tools/kcat/) |
-| Kpow Community Edition | 97.1 | Browse recent records, produce | List, partitions, config view | List, offsets, lag | Read only | [Kpow](/kafka-tools/kpow/) |
+| Kpow Community Edition | 97.1 | Browse recent records, produce | List, partitions, config view and edit | List, offsets, lag | Read and change | [Kpow](/kafka-tools/kpow/) |
 
 Bento and kaf-mirror have their own guides, linked in the cards above.
 
+## Try it yourself
+
+You need a KafScale v2.2.0 cluster with the proxy on, and the Apache Kafka CLI. Set the proxy address:
+
+```bash
+export BOOTSTRAP=kafka.example.com:9092
+```
+
+Create a topic. You don't have to pass counts:
+
+```bash
+kafka-topics.sh --bootstrap-server "$BOOTSTRAP" --create --topic orders
+```
+
+```text
+Created topic orders.
+```
+
+Produce three keyed records and read them back:
+
+```bash
+printf 'a:1\nb:2\nc:3\n' | kafka-console-producer.sh --bootstrap-server "$BOOTSTRAP" \
+  --topic orders --reader-property parse.key=true --reader-property key.separator=:
+kafka-console-consumer.sh --bootstrap-server "$BOOTSTRAP" --topic orders \
+  --from-beginning --max-messages 3 --formatter-property print.key=true
+```
+
+Check what the proxy shows:
+
+```bash
+kafka-topics.sh --bootstrap-server "$BOOTSTRAP" --describe --topic orders
+```
+
+You see one broker, node 0, and one replica. The next section explains why.
+
 ## How tools see a KafScale cluster
 
-KafScale brokers are stateless and keep data in S3. Clients connect to the KafScale proxy, which hides the brokers behind one address. That changes a few things tools display:
+KafScale brokers are stateless and keep data in S3. Clients connect to the KafScale proxy. It hides the brokers behind one address. That changes a few things tools show:
 
-- **One broker.** Metadata through the proxy lists a single broker, node 0, at the proxy address. Every partition shows leader 0. The real brokers sit behind the proxy and can scale up and down without clients noticing.
-- **Replication factor 1.** Every partition reports one replica and an in-sync replica set of `[0]`. S3 provides durability, so KafScale does not copy data between brokers. Tools that warn about a replication factor below 3 are reporting this design, not a fault.
-- **No local disks.** Disk usage and log directory views stay empty or show 0 B. Data lives in object storage.
-- **Topic creation defaults.** S3 provides durability, so the replication factor is 1. On v2.1.0, CreateTopics only goes up to v2, so you must pass `--partitions` and `--replication-factor 1`. In the next release, CreateTopics v0 to v7 is supported, and v4 and later clients can omit both counts. The defaults are `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive) and replication factor 1. Those defaults apply to explicit creates even when automatic topic creation is off.
+- **One broker.** Metadata through the proxy lists a single broker, node 0, at the proxy address. Every partition shows leader 0. The real brokers sit behind the proxy. They can scale up and down and clients never notice.
+- **Replication factor 1.** Every partition reports one replica and an in-sync replica set of `[0]`. S3 provides durability, so KafScale doesn't copy data between brokers. If a tool warns about a replication factor below 3, it is reporting the design. It is not a fault.
+- **No local disks.** Disk usage and log directory views stay empty or show 0 B. The data lives in object storage.
+- **Topic creation defaults.** Leave out the partition count and the replication factor and KafScale picks them. The partition count comes from `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive). The replication factor is 1. This works even when automatic topic creation is off.
 
 This is what `kafka-topics.sh --describe` shows for a 3 partition topic on a cluster with 2 brokers:
 
@@ -79,46 +114,36 @@ Topic: orders	TopicId: 8ohuRWVUS1StPHQr4njCpg	PartitionCount: 3	ReplicationFacto
 
 ## Supported admin APIs
 
-The proxy and the brokers advertise the same set. Run `kafka-broker-api-versions.sh --bootstrap-server <proxy>` to see it on your cluster.
+The proxy and the brokers advertise the same set. To see it on your cluster, run `kafka-broker-api-versions.sh --bootstrap-server <proxy>`.
 
 | API | Versions | What tools use it for |
 | --- | --- | --- |
 | Produce, Fetch | 0-9, 4-13 | Write and read records |
-| ListOffsets | 0-4 | Earliest and latest offsets. Timestamp lookups are correct on main and in the next release |
+| ListOffsets | 0-4 | Earliest and latest offsets, and the first offset at a timestamp |
 | Metadata | 0-12 | Brokers, topics, partitions |
 | OffsetCommit, OffsetFetch | 1-3, 1-5 | Consumer group offsets |
 | FindCoordinator, JoinGroup, SyncGroup, Heartbeat, LeaveGroup | 0-3, 0-4 | Consumer groups |
 | DescribeGroups, ListGroups, DeleteGroups | 0-5, 0-5, 0-2 | Group views and cleanup |
-| CreateTopics, DeleteTopics, CreatePartitions | 0-2, 0-2, 0-3 | Topic management. CreateTopics v0 to v7 is in the next release |
+| CreateTopics, DeleteTopics, CreatePartitions | 0-7, 0-2, 0-3 | Topic management |
 | InitProducerId | 0-4 | Idempotent producers (not transactions) |
 | DescribeConfigs | 4 | Read topic and broker configs |
-| AlterConfigs | 1 | Change a small set of configs (legacy API) |
+| AlterConfigs, IncrementalAlterConfigs | 1, 0-1 | Change topic configs |
+| DescribeAcls | 0-3 | Read-only view of the broker ACLs |
 | OffsetForLeaderEpoch | 3 | Consumer recovery |
+
+Topics have seven configs: `cleanup.policy`, `compression.type`, `message.timestamp.type`, `min.insync.replicas`, `retention.ms`, `retention.bytes` and `segment.bytes`. You can change `retention.ms`, `retention.bytes` and `segment.bytes`. The other four are fixed. Setting `retention.ms` stores the value. It doesn't delete anything. Use S3 lifecycle rules on the topic prefix to expire data.
 
 Not supported, so tools hide the feature or show an error:
 
-| API | Effect in tools | Status |
+| API or feature | Effect in tools | Status |
 | --- | --- | --- |
-| IncrementalAlterConfigs | Config edits from current Kafka CLIs and UIs fail | Planned: [#456](https://github.com/KafScale/platform/issues/456) |
-| DescribeAcls, CreateAcls, DeleteAcls | ACL views are empty. KafScale has [its own ACLs](/security/) | Read-only DescribeAcls planned: [#457](https://github.com/KafScale/platform/issues/457) |
-| DescribeConfigs, full topic config | Only `retention.ms`, `retention.bytes` and `segment.bytes` are returned | Planned: [#459](https://github.com/KafScale/platform/issues/459) |
+| CreateAcls, DeleteAcls | You can't edit ACLs from a tool | Change ACLs in `KAFSCALE_ACL_JSON` or `KAFSCALE_ACL_FILE`. See [Security](/security/#listing-acls-with-kafka-tools) |
 | DescribeLogDirs | Disk and log dir views are empty | Data is in S3 |
-| DeleteRecords, OffsetDelete | Truncate topic and delete group offsets fail | Not supported. S3 lifecycle handles retention |
+| DeleteRecords, OffsetDelete | Truncate topic and delete group offsets fail | S3 lifecycle handles retention |
+| Topics with `cleanup.policy=compact` | Kafka Streams changelog topics, Kafka Connect internal topics and the Schema Registry `_schemas` topic can't be created | KafScale has no log compaction |
 | Quotas, reassignments, leader election | Views are empty | Not applicable or not planned |
 | Transactions, DescribeProducers | Transaction views are empty | [Transactions are not supported](/protocol/) |
 | SASL | SASL logins fail | Use [mTLS at the proxy](/kafka-authentication/) |
-
-## Needs the next release
-
-These are not in v2.1.0. The first two are already on main. CreateTopics v0 to v7 is in the next release.
-
-| Change | What happens on v2.1.0 | Status |
-| --- | --- | --- |
-| ListOffsets by timestamp | Returns the latest offset. Tools that browse by time, or reset a group to a date, get wrong results | Fixed on main ([#454](https://github.com/KafScale/platform/issues/454)). Ships in the next release |
-| DescribeConfigs by broker ID | Through the proxy, can return the config of another broker | Fixed on main ([#455](https://github.com/KafScale/platform/issues/455)). Ships in the next release |
-| CreateTopics v0 to v7 | Creating a topic without `--partitions` or `--replication-factor` fails | In the next release ([#458](https://github.com/KafScale/platform/issues/458)). v4 and later clients can omit both counts. Defaults: `KAFSCALE_AUTO_CREATE_PARTITIONS` (1 if unset or not positive) and replication factor 1. v5 and later responses return the resolved counts and configs |
-
-Topic configs cannot be set at creation: `--config retention.ms=...` is rejected with `INVALID_CONFIG`. After the topic exists, set `retention.ms`, `retention.bytes` and `segment.bytes` with AlterConfigs. Current Kafka CLIs and UIs only call IncrementalAlterConfigs, which is not supported yet ([#456](https://github.com/KafScale/platform/issues/456)), so `kafka-configs.sh --alter` still fails.
 
 ## Connecting securely
 

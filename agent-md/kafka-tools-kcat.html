@@ -5,27 +5,29 @@ permalink: /kafka-tools/kcat/index.md
 ---
 # How to work with kcat and KafScale
 
-> Produce, consume and list metadata on KafScale with kcat (formerly kafkacat). Keys, headers, consumer groups, output formats and mTLS with a config file.
+> Produce, consume and list metadata on KafScale v2.2.0 with kcat (formerly kafkacat). Copy-paste commands for keys, headers, consumer groups, offset lookups by time and mTLS with a config file.
 
 Canonical page: https://kafscale.io/kafka-tools/kcat/
 # How to work with kcat and KafScale
 
 ## kcat
 
-[kcat](https://github.com/edenhill/kcat) (formerly kafkacat) is a small command line Kafka producer, consumer and metadata browser built on librdkafka. It starts fast, needs no JVM and reads from stdin or writes to stdout, so it fits shell scripts, CI checks and quick debugging. See the [kcat install notes](https://github.com/edenhill/kcat#install), or run the `edenhill/kcat` container image.
+[kcat](https://github.com/edenhill/kcat) (formerly kafkacat) is a small command line Kafka producer, consumer and metadata browser built on librdkafka. It starts fast and needs no JVM. It reads from stdin and writes to stdout, so it fits shell scripts, CI checks and quick debugging. See the [kcat install notes](https://github.com/edenhill/kcat#install), or run the `edenhill/kcat` container image.
 
 ## Before you start
 
-- A KafScale cluster with the proxy enabled. Clients connect to the proxy at `proxy.advertisedHost` and `proxy.advertisedPort` from your Helm values.
-- kcat 1.7 or later. This guide was tested with kcat 1.7.1 (librdkafka 2.8.0) against KafScale v2.1.0 with 2 brokers and 2 proxy replicas.
+- A KafScale v2.2.0 cluster with the proxy enabled. Clients connect to the proxy at `proxy.advertisedHost` and `proxy.advertisedPort` from your Helm values.
+- kcat 1.7 or later. This guide was tested with kcat 1.7.1 (librdkafka 2.8.0) against KafScale v2.2.0 with 2 brokers and 2 proxy replicas.
 
 ```bash
 export BOOTSTRAP=kafka.example.com:9092
 ```
 
-kcat does not create topics. Create them first, for example with the [Kafka CLI](/kafka-tools/kafka-cli/#topics).
+kcat does not create topics. Create one first, for example with the [Kafka CLI](/kafka-tools/kafka-cli/#1-create-a-topic).
 
-## Metadata
+## Try it yourself
+
+### 1. Read the metadata
 
 ```bash
 kcat -b "$BOOTSTRAP" -L -t orders
@@ -45,7 +47,7 @@ Metadata for orders (from broker 0: kafka.example.com:9092/0):
 
 The cluster shows as one broker, node 0, at the proxy address, with one replica per partition. That is expected. See [how tools see a KafScale cluster](/kafka-tools/#how-tools-see-a-kafscale-cluster). Add `-J` for JSON output.
 
-## Produce
+### 2. Produce
 
 Keyed records, one `key:value` per line, to partition 0:
 
@@ -59,9 +61,9 @@ One record with a key and a header:
 echo 'v-with-header' | kcat -P -b "$BOOTSTRAP" -t orders -p 0 -k k3 -H source=kcat
 ```
 
-Leave out `-p` to let the partitioner pick by key. Idempotent producing works since v2.1.0: add `-X enable.idempotence=true`.
+Leave out `-p` to let the partitioner pick by key. Idempotent producing works. Add `-X enable.idempotence=true`.
 
-## Consume
+### 3. Consume
 
 Read everything and exit at the end, with partition, offset, key, value and headers:
 
@@ -87,9 +89,17 @@ Consume as a consumer group, with offsets committed to KafScale:
 kcat -b "$BOOTSTRAP" -G orders-kcat orders -o beginning -e -q -f '%k=%s\n'
 ```
 
-Check the group afterwards with [`kafka-consumer-groups.sh --describe`](/kafka-tools/kafka-cli/#consumer-groups).
+Check the group afterwards with [`kafka-consumer-groups.sh --describe`](/kafka-tools/kafka-cli/#3-check-the-consumer-group).
 
-On v2.1.0, offset lookups by timestamp return the latest offset instead of the first offset at that time. `-Q -t topic:partition:timestamp` prints the end offset, and `-o s@<timestamp>` starts at the end and reads nothing. That is fixed on main and ships in the next release ([#454](https://github.com/KafScale/platform/issues/454)): the lookup returns the earliest matching offset, or none if nothing matches.
+### 4. Look up an offset by time
+
+Print the first offset at or after a time. The time is in milliseconds since the epoch:
+
+```bash
+kcat -Q -b "$BOOTSTRAP" -t orders:0:"$(( $(date +%s) - 3600 ))000"
+```
+
+To start reading at a time, use `-o s@<timestamp>` with the same value. If no record is at or after that time, the lookup returns no offset.
 
 ## Connect with mTLS
 
