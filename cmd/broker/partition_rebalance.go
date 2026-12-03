@@ -24,6 +24,13 @@ import (
 
 const defaultPartitionRebalanceInterval = 10 * time.Second
 
+func (h *handler) shutdownContext() context.Context {
+	if h.shutdown == nil {
+		return context.Background()
+	}
+	return h.shutdown
+}
+
 func (h *handler) releasePartitionWhenIdle(topic string, partition int32, release func()) {
 	token := h.leaseManager.OwnershipToken(topic, partition)
 	log := h.cachedPartitionLog(topic, partition, token)
@@ -31,7 +38,7 @@ func (h *handler) releasePartitionWhenIdle(topic string, partition int32, releas
 		release()
 		return
 	}
-	log.DrainAndRelease(release)
+	log.DrainAndRelease(h.shutdownContext(), release)
 }
 
 func (h *handler) startPartitionRebalance(ctx context.Context) {
@@ -82,6 +89,9 @@ func (h *handler) rebalancePartitions(ctx context.Context, listening func(contex
 			continue
 		}
 		for _, part := range topic.Partitions {
+			if ctx.Err() != nil {
+				return released
+			}
 			if part.ErrorCode != 0 || part.Leader == h.brokerInfo.NodeID || !h.leaseManager.Owns(*topic.Topic, part.Partition) {
 				continue
 			}

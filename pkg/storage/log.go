@@ -72,7 +72,7 @@ type PartitionLog struct {
 	indexEntries map[int64][]*IndexEntry
 	timeIndexes  map[int64][]TimeIndexEntry
 	prefetchMu   sync.Mutex
-	appendMu     sync.Mutex
+	appendMu     ctxMutex
 	producers    producerStates
 	mu           sync.Mutex
 	s3sem        *semaphore.Weighted
@@ -82,6 +82,23 @@ type PartitionLog struct {
 	closed       atomic.Bool
 
 	uploadConflict atomic.Pointer[partitionLogFailure]
+}
+
+type ctxMutex chan struct{}
+
+func newCtxMutex() ctxMutex { return make(ctxMutex, 1) }
+
+func (m ctxMutex) Lock() { m <- struct{}{} }
+
+func (m ctxMutex) Unlock() { <-m }
+
+func (m ctxMutex) LockContext(ctx context.Context) error {
+	select {
+	case m <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Immutable terminal failure shared with readers that retained this handle.
@@ -130,6 +147,7 @@ func NewPartitionLogWithOptions(namespace string, topic string, partition int32,
 		indexEntries: make(map[int64][]*IndexEntry),
 		timeIndexes:  make(map[int64][]TimeIndexEntry),
 		s3sem:        sem,
+		appendMu:     newCtxMutex(),
 	}
 	return pl
 }
@@ -339,11 +357,14 @@ func (l *PartitionLog) AppendBatches(ctx context.Context, batches []RecordBatch,
 
 // DrainAndRelease waits for the active append, then releases ownership before
 // another append can start. The caller must block new lease acquisitions first.
-func (l *PartitionLog) DrainAndRelease(release func()) {
-	l.appendMu.Lock()
+func (l *PartitionLog) DrainAndRelease(ctx context.Context, release func()) {
+	if err := l.appendMu.LockContext(ctx); err != nil {
+		release()
+		return
+	}
 	defer l.appendMu.Unlock()
 	if l.bufferedSize() > 0 {
-		l.flushBeforeRelease()
+		l.flushBeforeRelease(ctx)
 	}
 	l.mu.Lock()
 	l.stopFlushTimerLocked()
@@ -354,24 +375,39 @@ func (l *PartitionLog) DrainAndRelease(release func()) {
 var (
 	releaseFlushAttempts = 3
 	releaseFlushBackoff  = 2 * time.Second
+	releaseFlushDeadline = 10 * time.Second
 )
 
-func (l *PartitionLog) flushBeforeRelease() {
+func waitContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (l *PartitionLog) flushBeforeRelease(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, releaseFlushDeadline)
+	defer cancel()
 	delay := releaseFlushBackoff
 	var err error
 	for attempt := 1; attempt <= releaseFlushAttempts; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), flushTimerTimeout)
 		_, _, err = l.appendLocked(ctx, nil, true, false)
-		cancel()
 		if err == nil {
 			return
 		}
 		l.logger().Warn("flush before release failed", "topic", l.topic, "partition", l.partition, "attempt", attempt, "error", err)
-		if attempt == releaseFlushAttempts || l.CheckOwnership() != nil {
+		if attempt == releaseFlushAttempts || l.CheckOwnership() != nil || !waitContext(ctx, delay) {
 			break
 		}
-		time.Sleep(delay)
 		delay *= 2
+	}
+	if parent.Err() != nil {
+		l.logger().Warn("flush before release was cancelled", "topic", l.topic, "partition", l.partition)
+		return
 	}
 	l.logger().Error("buffered records were not flushed before releasing the partition", "topic", l.topic, "partition", l.partition, "error", err)
 	if l.cfg.OnReleaseFlushFailed != nil {
@@ -396,7 +432,9 @@ func (l *PartitionLog) Close() {
 
 // appendBatches also accepts an empty set for an explicit Flush.
 func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch, forceFlush, idempotent bool) (*AppendResult, bool, error) {
-	l.appendMu.Lock()
+	if err := l.appendMu.LockContext(ctx); err != nil {
+		return nil, false, err
+	}
 	defer l.appendMu.Unlock()
 	return l.appendLocked(ctx, batches, forceFlush, idempotent)
 }
@@ -407,6 +445,9 @@ func (l *PartitionLog) appendLocked(ctx context.Context, batches []RecordBatch, 
 	}
 	if err := l.CheckOwnership(); err != nil {
 		return nil, false, err
+	}
+	if l.closed.Load() {
+		return nil, false, ErrLogFenced
 	}
 	l.mu.Lock()
 	baseOffset := l.nextOffset

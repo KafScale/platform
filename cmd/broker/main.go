@@ -98,6 +98,8 @@ type handler struct {
 	segmentBytes          int
 	flushInterval         time.Duration
 	handoverFlushFailures atomic.Int64
+	shutdown              context.Context
+	shuttingDown          atomic.Bool
 	flushOnAck            bool
 	adminMetrics          *adminMetrics
 	authorizer            *acl.Authorizer
@@ -1180,6 +1182,13 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 			continue
 		}
 		for _, part := range topic.Partitions {
+			if h.shuttingDown.Load() {
+				p := kmsg.NewProduceResponseTopicPartition()
+				p.Partition = part.Partition
+				p.ErrorCode = protocol.NOT_LEADER_OR_FOLLOWER
+				partitionResponses = append(partitionResponses, p)
+				continue
+			}
 			if !h.etcdAvailable() {
 				p := kmsg.NewProduceResponseTopicPartition()
 				p.Partition = part.Partition
@@ -2635,6 +2644,7 @@ func main() {
 	store := buildStore(ctx, brokerInfo, logger)
 	s3Client := buildS3Client(ctx, logger)
 	handler := newHandler(store, s3Client, brokerInfo, logger)
+	handler.shutdown = ctx
 	if err := handler.runStartupChecks(ctx); err != nil {
 		logger.Error("startup checks failed", "error", err)
 		os.Exit(1)
@@ -2666,6 +2676,7 @@ func main() {
 	// this broker drains. Clearing ownership tokens fences in-flight appends,
 	// even on cached logs. Fenced produces return NOT_LEADER_OR_FOLLOWER so
 	// clients retry on the new owner.
+	handler.shuttingDown.Store(true)
 	handler.shutdownFlush(srv.Wait, shutdownDrainTimeout, shutdownFlushTimeoutFromEnv(logger))
 	if handler.leaseManager != nil {
 		handler.leaseManager.ReleaseAll()

@@ -88,24 +88,39 @@ func (h *handler) flushAllLogs(ctx context.Context) int {
 		}
 	}
 	h.logMu.Unlock()
-	var failed atomic.Int32
-	var wg sync.WaitGroup
+	var failed, finished atomic.Int32
+	done := make(chan struct{})
 	slots := make(chan struct{}, max(shutdownFlushParallelism, 1))
-	for _, plog := range logs {
-		slots <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-slots }()
-			if err := plog.Flush(ctx); err != nil {
-				failed.Add(1)
-				h.logger.Warn("flush on shutdown failed", "error", err)
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		for _, plog := range logs {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
 			}
-		}()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				if err := plog.Flush(ctx); err != nil {
+					failed.Add(1)
+					h.logger.Warn("flush on shutdown failed", "error", err)
+				}
+				finished.Add(1)
+			}()
+		}
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
-	wg.Wait()
-	if n := int(failed.Load()); n > 0 {
+	unfinished := len(logs) - int(finished.Load())
+	n := int(failed.Load()) + unfinished
+	if n > 0 {
 		h.logger.Error("buffered records were not flushed on shutdown", "failed", n, "total", len(logs))
 	}
-	return int(failed.Load())
+	return n
 }
