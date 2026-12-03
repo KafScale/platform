@@ -23,6 +23,8 @@ rbac:
   create: true
 
 operator:
+  proxyTLSFloorGuard:
+    enabled: true  # needs Kubernetes 1.30 or later; blocks lowering or deleting the operator's proxy TLS floor ConfigMaps
   replicaCount: 1
   image:
     repository: ghcr.io/kafscale/kafscale-operator

@@ -13,7 +13,6 @@ import (
 
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -222,25 +221,60 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if strings.Contains(out, "kafscale.io/pq-allow-downgrade:") {
 		t.Fatal("allow-downgrade annotation rendered by default")
 	}
-	var floor corev1.ConfigMap
+	var floor struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
+		Spec struct {
+			Profile   string `json:"profile"`
+			RequirePQ bool   `json:"requirePQ"`
+		} `json:"spec"`
+	}
 	seenFloor := false
+	var deploymentVAP, floorVAP string
 	for _, doc := range strings.Split(out, "\n---\n") {
-		if !strings.Contains(doc, "kind: ConfigMap") || !strings.Contains(doc, "proxy-tls-floor") {
-			continue
+		switch {
+		case strings.Contains(doc, "kind: ValidatingAdmissionPolicy\n") && strings.Contains(doc, "-dep"):
+			deploymentVAP = doc
+		case strings.Contains(doc, "kind: ValidatingAdmissionPolicy\n") && strings.Contains(doc, "-floor"):
+			floorVAP = doc
+		case strings.Contains(doc, "kind: ProxyTLSFloor"):
+			if err := yaml.Unmarshal([]byte(doc), &floor); err != nil {
+				t.Fatal(err)
+			}
+			seenFloor = true
 		}
-		if err := yaml.Unmarshal([]byte(doc), &floor); err != nil {
-			t.Fatal(err)
+	}
+	if !seenFloor || floor.Spec.Profile != authn.TLSProfileStrict || floor.Spec.RequirePQ || floor.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
+		t.Fatal("ProxyTLSFloor not rendered", floor)
+	}
+	if strings.Contains(out, "kind: ConfigMap\nmetadata:\n  name: pq-kafscale-proxy-tls-floor") {
+		t.Fatal("the floor must be a ProxyTLSFloor, not a ConfigMap")
+	}
+	if !strings.Contains(deploymentVAP, "kind: ProxyTLSFloor") || !strings.Contains(out, "parameterNotFoundAction: Deny") || !strings.Contains(out, "paramRef:") {
+		t.Fatal("the Deployment policy must take the floor as a CRD parameter and deny when it is missing")
+	}
+	if !strings.Contains(deploymentVAP, `resourceNames: ["pq-kafscale-proxy"]`) || strings.Contains(deploymentVAP, "objectSelector") || strings.Contains(floorVAP, "objectSelector") {
+		t.Fatal("the Deployment policy must match by name, not by labels")
+	}
+	for _, want := range []string{"size(variables.profiles) <= 1", "size(variables.requires) <= 1", "oldObject", "kafscale.io/proxy-image"} {
+		if !strings.Contains(deploymentVAP, want) {
+			t.Fatal("Deployment policy misses", want)
 		}
-		seenFloor = true
 	}
-	if !seenFloor || floor.Data["profile"] != authn.TLSProfileStrict || floor.Data["requirePQ"] != "false" {
-		t.Fatal("floor ConfigMap not rendered", floor.Data)
+	if !strings.Contains(floorVAP, `operations: ["UPDATE", "DELETE"]`) || !strings.Contains(floorVAP, `resourceNames: ["pq-kafscale-proxy-tls-floor"]`) {
+		t.Fatal("floor policy must guard UPDATE and DELETE of the named floor", floorVAP)
 	}
-	if strings.Contains(out, "paramKind") || strings.Contains(out, "paramRef") {
-		t.Fatal("VAP should not use ConfigMap parameters")
+	var deployment appsv1.Deployment
+	for _, doc := range strings.Split(out, "\n---\n") {
+		if strings.Contains(doc, "kind: Deployment") && strings.Contains(doc, "pq-kafscale-proxy\n") {
+			if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-	if !strings.Contains(out, `"pq-strict"`) || !strings.Contains(out, "oldObject") {
-		t.Fatal("VAP missing rendered floor comparison or oldObject check")
+	if len(deployment.Spec.Template.Spec.Containers) == 0 || deployment.Annotations["kafscale.io/proxy-image"] != deployment.Spec.Template.Spec.Containers[0].Image {
+		t.Fatal("the proxy image annotation must equal the rendered container image", deployment.Annotations)
 	}
 	allowed, err := helmTemplate(t, "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "proxy.tls.pq.allowDowngrade=true", "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
 	if err != nil {
@@ -249,9 +283,9 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if !strings.Contains(allowed, "kafscale.io/pq-allow-downgrade:") {
 		t.Fatal("allow-downgrade annotation not rendered", allowed)
 	}
-	var deployment appsv1.Deployment
+	deployment = appsv1.Deployment{}
 	for _, doc := range strings.Split(allowed, "\n---\n") {
-		if strings.Contains(doc, "kind: Deployment") {
+		if strings.Contains(doc, "kind: Deployment") && strings.Contains(doc, "pq-kafscale-proxy\n") {
 			if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
 				t.Fatal(err)
 			}
@@ -259,6 +293,39 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	}
 	if deployment.Annotations["kafscale.io/pq-allow-downgrade"] != "true" {
 		t.Fatal("Deployment missing allow-downgrade annotation", deployment.Annotations)
+	}
+	disabled, err := helmTemplate(t, "--set", "proxy.tls.pq.allowDowngrade=true", "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
+	if err != nil {
+		t.Fatal(err, disabled)
+	}
+	if !strings.Contains(disabled, "kind: ProxyTLSFloor") || !strings.Contains(disabled, `profile: ""`) || !strings.Contains(disabled, "requirePQ: false") || !strings.Contains(disabled, "kafscale.io/pq-allow-downgrade:") {
+		t.Fatal("a full disable with allowDowngrade must lower the floor to empty", disabled)
+	}
+	off, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
+	if err != nil || strings.Contains(off, "kind: ProxyTLSFloor") || strings.Contains(off, "kind: ValidatingAdmissionPolicy") {
+		t.Fatal("nothing should be rendered without a policy or allowDowngrade", err)
+	}
+}
+
+func TestProxyTLSFloorCRD(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "helm", "kafscale", "crds", "proxytlsfloors.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd struct {
+		Spec struct {
+			Group string `json:"group"`
+			Scope string `json:"scope"`
+			Names struct {
+				Kind string `json:"kind"`
+			} `json:"names"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal(data, &crd); err != nil {
+		t.Fatal(err)
+	}
+	if crd.Spec.Group != "kafscale.io" || crd.Spec.Scope != "Namespaced" || crd.Spec.Names.Kind != "ProxyTLSFloor" {
+		t.Fatal("unexpected ProxyTLSFloor CRD", crd)
 	}
 }
 
@@ -276,5 +343,29 @@ func TestProxyPQVAPFailsWithoutAPI(t *testing.T) {
 	}
 	if strings.Contains(out, "kind: ValidatingAdmissionPolicy") {
 		t.Fatal("VAP rendered without a pq policy")
+	}
+}
+
+func TestOperatorTLSFloorGuardRenders(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	api := []string{"--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy"}
+	out, err := helmTemplate(t, api...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	for _, want := range []string{"app: kafscale-proxy-tls-floor", `operations: ["UPDATE", "DELETE"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep"} {
+		if !strings.Contains(out, want) {
+			t.Fatal("operator floor guard misses", want)
+		}
+	}
+	out, err = helmTemplate(t, append(api, "--set", "operator.proxyTLSFloorGuard.enabled=false")...)
+	if err != nil || strings.Contains(out, "app: kafscale-proxy-tls-floor") {
+		t.Fatal("the guard must be switchable", err)
+	}
+	out, err = helmTemplate(t, "--kube-version", "1.29.0")
+	if err != nil || strings.Contains(out, "app: kafscale-proxy-tls-floor") {
+		t.Fatal("the guard must be skipped before Kubernetes 1.30", err)
 	}
 }

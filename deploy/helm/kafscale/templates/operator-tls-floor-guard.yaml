@@ -1,0 +1,71 @@
+# Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+# This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- $guard := dig "proxyTLSFloorGuard" "enabled" true .Values.operator }}
+{{- $hasVAP := .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" }}
+{{- $kubeMinor := regexReplaceAll "[^0-9].*" (toString .Capabilities.KubeVersion.Minor) "" }}
+{{- $kubeAtLeast130 := and (ge (.Capabilities.KubeVersion.Major | int) 1) (ge ($kubeMinor | int) 30) }}
+{{- if and $guard (or $hasVAP $kubeAtLeast130) }}
+{{- $vapName := printf "%s-%s-operator-tls-floor" .Release.Namespace .Release.Name | trunc 220 | trimSuffix "-" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vapName }}
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE", "DELETE"]
+        resources: ["configmaps"]
+    objectSelector:
+      matchLabels:
+        app: kafscale-proxy-tls-floor
+  variables:
+    - name: allow
+      expression: 'request.operation == "DELETE" ? (has(oldObject.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in oldObject.metadata.annotations) && oldObject.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true") : (has(object.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true")'
+    - name: oldProfile
+      expression: 'has(oldObject.data) && ("profile" in oldObject.data) ? oldObject.data["profile"] : ""'
+    - name: oldRequire
+      expression: 'has(oldObject.data) && ("requirePQ" in oldObject.data) && oldObject.data["requirePQ"] == "true"'
+    - name: newProfile
+      expression: 'request.operation == "UPDATE" && has(object.data) && ("profile" in object.data) ? object.data["profile"] : ""'
+    - name: newRequire
+      expression: 'request.operation == "UPDATE" && has(object.data) && ("requirePQ" in object.data) && object.data["requirePQ"] == "true"'
+    - name: oldRank
+      expression: 'variables.oldProfile == "pq-strict" ? 2 : (variables.oldProfile == "hybrid-cnsa" ? 1 : 0)'
+    - name: newRank
+      expression: 'variables.newProfile == "pq-strict" ? 2 : (variables.newProfile == "hybrid-cnsa" ? 1 : 0)'
+  validations:
+    - expression: 'variables.allow || (request.operation == "UPDATE" && variables.newRank >= variables.oldRank && (variables.newRequire || !variables.oldRequire) && has(object.metadata.labels) && ("app" in object.metadata.labels) && object.metadata.labels["app"] == "kafscale-proxy-tls-floor")'
+      message: 'a proxy TLS floor ConfigMap cannot be deleted, lowered or unlabelled unless it carries the annotation kafscale.io/pq-allow-downgrade "true"'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vapName }}
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $vapName }}
+  validationActions: ["Deny"]
+{{- end }}

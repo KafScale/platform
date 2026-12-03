@@ -40,20 +40,26 @@
 {{- if and (or $pqRequire $pqProfile) (not $hasVAP) (not $kubeAtLeast130) }}
 {{- fail "proxy.tls.pq requires Kubernetes 1.30 or later (ValidatingAdmissionPolicy)" }}
 {{- end }}
+{{- $proxyImage := printf "%s:%s" .Values.proxy.image.repository (ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest) }}
 {{- if not $pqAllowDowngrade }}
+{{- $heldProfile := "" }}
+{{- $heldRequire := false }}
 {{- $current := lookup "apps/v1" "Deployment" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "proxy")) }}
 {{- if $current }}
-{{- $currentProfile := "" }}
-{{- $currentRequire := false }}
 {{- range $current.spec.template.spec.containers }}
 {{- range (default list .env) }}
-{{- if eq .name "KAFSCALE_PROXY_TLS_PROFILE" }}{{ $currentProfile = toString .value }}{{ end }}
-{{- if eq .name "KAFSCALE_PROXY_TLS_REQUIRE_PQ" }}{{ $currentRequire = eq (toString .value) "true" }}{{ end }}
+{{- if eq .name "KAFSCALE_PROXY_TLS_PROFILE" }}{{ if gt (int (default 0 (get $pqRank (toString .value)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString .value }}{{ end }}{{ end }}
+{{- if and (eq .name "KAFSCALE_PROXY_TLS_REQUIRE_PQ") (eq (toString .value) "true") }}{{ $heldRequire = true }}{{ end }}
 {{- end }}
 {{- end }}
-{{- if or (lt (int (get $pqRank $pqProfile)) (int (default 0 (get $pqRank $currentProfile)))) (and $currentRequire (not $pqRequire)) }}
-{{- fail "proxy.tls.pq would downgrade the running proxy; set proxy.tls.pq.allowDowngrade=true for this upgrade, then set it back to false" }}
 {{- end }}
+{{- $floor := lookup "kafscale.io/v1alpha1" "ProxyTLSFloor" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "proxy-tls-floor")) }}
+{{- if $floor }}
+{{- if gt (int (default 0 (get $pqRank (toString $floor.spec.profile)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString $floor.spec.profile }}{{ end }}
+{{- if $floor.spec.requirePQ }}{{ $heldRequire = true }}{{ end }}
+{{- end }}
+{{- if or (lt (int (get $pqRank $pqProfile)) (int (get $pqRank $heldProfile))) (and $heldRequire (not $pqRequire)) }}
+{{- fail (printf "proxy.tls.pq would lower the policy held by the running proxy or its ProxyTLSFloor (profile %q, requirePQ %t); set proxy.tls.pq.allowDowngrade=true for this upgrade, then set it back to false" $heldProfile $heldRequire) }}
 {{- end }}
 {{- end }}
 apiVersion: apps/v1
@@ -63,9 +69,12 @@ metadata:
   labels:
 {{ include "kafscale.labels" . | indent 4 }}
     app.kubernetes.io/component: proxy
-{{- if $pqAllowDowngrade }}
+{{- if or $pqRequire $pqProfile $pqAllowDowngrade }}
   annotations:
+    kafscale.io/proxy-image: {{ $proxyImage | quote }}
+{{- if $pqAllowDowngrade }}
     kafscale.io/pq-allow-downgrade: "true"
+{{- end }}
 {{- end }}
 spec:
   replicas: {{ .Values.proxy.replicaCount }}
@@ -99,7 +108,7 @@ spec:
 {{- end }}
       containers:
         - name: proxy
-          image: "{{ .Values.proxy.image.repository }}:{{ ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest }}"
+          image: {{ $proxyImage | quote }}
           imagePullPolicy: {{ ternary "Always" .Values.proxy.image.pullPolicy .Values.proxy.image.useLatest }}
 {{- with .Values.proxy.containerSecurityContext }}
           securityContext:
