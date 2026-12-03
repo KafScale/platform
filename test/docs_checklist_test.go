@@ -38,20 +38,8 @@ func TestConsoleLinksUseUIPath(t *testing.T) {
 
 func TestTopicCreateDocsShowSupportedCounts(t *testing.T) {
 	create := regexp.MustCompile(`kafka-topics(\.sh)?\s[^\n]*--create(?:[^\n]*\\\n)*[^\n]*`)
-	for _, rel := range []string{"examples/E50_JS-kafscale-demo/KAFSCALE-COMPATIBILITY.md", "docs/protocol.md"} {
-		commands := create.FindAllString(readRepoDoc(t, rel), -1)
-		if len(commands) == 0 {
-			t.Errorf("%s has no kafka-topics --create example", rel)
-		}
-		for _, command := range commands {
-			if rel != "docs/protocol.md" && !strings.Contains(command, "--replication-factor") {
-				t.Errorf("%s: kafka-topics --create without --replication-factor: %s", rel, command)
-			}
-		}
-	}
-	compatibility := readRepoDoc(t, "examples/E50_JS-kafscale-demo/KAFSCALE-COMPATIBILITY.md")
-	if !strings.Contains(compatibility, "CreateTopics v0 to v7") || strings.Contains(compatibility, "CreateTopics v0 to v2") {
-		t.Error("compatibility guide must describe CreateTopics v0 to v7")
+	if len(create.FindAllString(readRepoDoc(t, "docs/protocol.md"), -1)) == 0 {
+		t.Error("docs/protocol.md has no kafka-topics --create example")
 	}
 	doc := readRepoDoc(t, "docs/protocol.md")
 	var defaults, explicit bool

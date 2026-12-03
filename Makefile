@@ -513,7 +513,7 @@ demo-platform-bootstrap: docker-build $(MINIO_BUILD) ## Bootstrap a full platfor
 	@command -v kubectl >/dev/null 2>&1 || { echo "kubectl is required"; exit 1; }
 	@command -v helm >/dev/null 2>&1 || { echo "helm is required"; exit 1; }
 	@TMP_ROOT=$${TMPDIR:-/tmp}; rm -f "$$TMP_ROOT"/kafscale-kind-kubeconfig.* /tmp/kafscale-kind-kubeconfig.* 2>/dev/null || true
-	@$(MAKE) clean-kind-all
+	@$(MAKE) clean-kind-e2e
 	@kind delete cluster --name $(KAFSCALE_KIND_CLUSTER) >/dev/null 2>&1 || true
 	@if ! kind get clusters | grep -q '^$(KAFSCALE_KIND_CLUSTER)$$'; then \
 	  case "$(KAFSCALE_KIND_KUBE_PROXY_MODE)" in \

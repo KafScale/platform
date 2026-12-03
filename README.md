@@ -236,10 +236,12 @@ More on the backup pattern: [KafShield, Kafka backup and disaster recovery on S3
 
 Go code imports `github.com/KafScale/platform/v2`; fetch it with `go get github.com/KafScale/platform/v2@v2.2.0`.
 
-- Quickstart guide: `examples/101_kafscale-dev-guide/README.md`
-- Spring Boot app demo (E20): `examples/E20_spring-boot-kafscale-demo/README.md`
-- Flink demo (E30): `examples/E30_flink-kafscale-demo/README.md`
-- Spark demo (E40): `examples/E40_spark-kafscale-demo/README.md`
+The examples and the written developer guide live in [KafScale/onboarding-tutorials](https://github.com/KafScale/onboarding-tutorials).
+
+- [Developer guide](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/101_kafscale-dev-guide)
+- [Spring Boot app demo (E20)](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E20_spring-boot-kafscale-demo)
+- [Flink demo (E30)](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E30_flink-kafscale-demo)
+- [Spark demo (E40)](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E40_spark-kafscale-demo)
 
 ## Storage-native processors
 
