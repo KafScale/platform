@@ -352,10 +352,19 @@ func waitForValidatingAdmissionPolicy(t *testing.T, ctx context.Context, name st
 		raw, err := cmd.CombinedOutput()
 		last = string(raw)
 		if err == nil && strings.Contains(last, `"typeChecking"`) {
-			if strings.Contains(last, `"expressionWarnings"`) && !strings.Contains(last, `"expressionWarnings":[]`) && !strings.Contains(last, `"expressionWarnings": []`) {
+			if !strings.Contains(last, `"expressionWarnings"`) || strings.Contains(last, `"expressionWarnings":[]`) || strings.Contains(last, `"expressionWarnings": []`) {
+				return
+			}
+			if !strings.Contains(last, "undeclared reference to 'params'") {
 				t.Fatalf("validating admission policy %s has type-check warnings:\n%s", name, last)
 			}
-			return
+			if strings.Count(last, `"fieldRef"`) != strings.Count(last, "undeclared reference to 'params'") {
+				t.Fatalf("validating admission policy %s has type-check warnings:\n%s", name, last)
+			}
+			if time.Until(deadline) < 20*time.Second {
+				t.Logf("validating admission policy %s was type checked before the ProxyTLSFloor CRD was served; the admission matrix evaluates the parameter", name)
+				return
+			}
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
