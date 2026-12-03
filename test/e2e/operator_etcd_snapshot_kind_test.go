@@ -69,6 +69,9 @@ func TestOperatorEtcdSnapshotKindE2E(t *testing.T) {
 	ensureKindKubeconfig(t, ctx, clusterName)
 	waitForKubeAPI(t, ctx, 5*time.Minute)
 	waitForNodesReady(t, ctx, 2*time.Minute)
+	t.Run("proxy-tls-admission", func(t *testing.T) {
+		testProxyTLSHelmAdmission(t, ctx)
+	})
 	t.Cleanup(func() {
 		if created {
 			_ = execCommand(ctx, "kind", "delete", "cluster", "--name", clusterName)

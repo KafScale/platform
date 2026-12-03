@@ -1,0 +1,178 @@
+# Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+# This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- include "kafscale.requireCurrentValues" . }}
+{{- if .Values.proxy.enabled }}
+{{- $pqProfile := toString (dig "tls" "pq" "profile" "" .Values.proxy) }}
+{{- $pqRequire := eq (toString (dig "tls" "pq" "requirePQ" false .Values.proxy)) "true" }}
+{{- $pqAllowDowngrade := eq (toString (dig "tls" "pq" "allowDowngrade" false .Values.proxy)) "true" }}
+{{- if or $pqRequire $pqProfile }}
+{{- $hasVAP := .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" }}
+{{- $kubeMinor := regexReplaceAll "[^0-9].*" (toString .Capabilities.KubeVersion.Minor) "" }}
+{{- $kubeAtLeast130 := and (ge (.Capabilities.KubeVersion.Major | int) 1) (ge ($kubeMinor | int) 30) }}
+{{- if and (not $hasVAP) (not $kubeAtLeast130) }}
+{{- fail "proxy.tls.pq requires Kubernetes 1.30 or later (ValidatingAdmissionPolicy)" }}
+{{- end }}
+{{- $floorName := include "kafscale.componentName" (dict "root" . "component" "proxy-tls-floor") }}
+{{- $vapName := printf "%s-%s-proxy-tls" .Release.Namespace .Release.Name | trunc 220 | trimSuffix "-" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $floorName }}
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+    app.kubernetes.io/component: proxy-tls-floor
+  annotations:
+    helm.sh/resource-policy: keep
+{{- if $pqAllowDowngrade }}
+    kafscale.io/pq-allow-downgrade: "true"
+{{- end }}
+data:
+  profile: {{ $pqProfile | quote }}
+  requirePQ: {{ ternary "true" "false" $pqRequire | quote }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vapName }}-dep
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/component: proxy
+        app.kubernetes.io/instance: {{ .Release.Name }}
+  variables:
+    - name: allow
+      expression: 'object.metadata.?annotations["kafscale.io/pq-allow-downgrade"].orValue("") == "true"'
+    - name: containers
+      expression: 'object.spec.template.spec.containers.filter(c, c.name == "proxy")'
+    - name: env
+      expression: 'size(variables.containers) == 0 ? [] : variables.containers[0].?env.orValue([])'
+    - name: profile
+      expression: 'variables.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? variables.env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : ""'
+    - name: requirePQ
+      expression: 'variables.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ") ? variables.env.filter(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ")[0].value == "true" : false'
+    - name: rank
+      expression: 'variables.profile == "pq-strict" ? 2 : (variables.profile == "hybrid-cnsa" ? 1 : 0)'
+    - name: floorProfile
+      expression: 'params.data[?"profile"].orValue("")'
+    - name: floorRequire
+      expression: 'params.data[?"requirePQ"].orValue("false") == "true"'
+    - name: floorRank
+      expression: 'variables.floorProfile == "pq-strict" ? 2 : (variables.floorProfile == "hybrid-cnsa" ? 1 : 0)'
+  validations:
+    - expression: 'variables.allow || (variables.rank >= variables.floorRank && (variables.requirePQ || !variables.floorRequire))'
+      message: 'proxy TLS policy cannot be weaker than the floor ConfigMap unless the Deployment annotation kafscale.io/pq-allow-downgrade is "true"'
+    - expression: 'request.operation != "UPDATE" || variables.allow || ((object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : "") == "pq-strict" ? 2 : ((object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : "") == "hybrid-cnsa" ? 1 : 0)) >= ((oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : "") == "pq-strict" ? 2 : ((oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : "") == "hybrid-cnsa" ? 1 : 0)) && ((object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ") ? object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ")[0].value == "true" : false) || !(oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ") ? oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ")[0].value == "true" : false))'
+      message: 'proxy TLS policy cannot be weaker than the previous Deployment unless the Deployment annotation kafscale.io/pq-allow-downgrade is "true"'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vapName }}-dep
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $vapName }}-dep
+  validationActions: ["Deny"]
+  paramRef:
+    name: {{ $floorName }}
+    namespace: {{ .Release.Namespace }}
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/component: proxy
+        app.kubernetes.io/instance: {{ .Release.Name }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vapName }}-floor
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["configmaps"]
+        resourceNames: [{{ $floorName | quote }}]
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/component: proxy-tls-floor
+        app.kubernetes.io/instance: {{ .Release.Name }}
+  variables:
+    - name: allow
+      expression: 'object.metadata.?annotations["kafscale.io/pq-allow-downgrade"].orValue("") == "true"'
+    - name: profile
+      expression: 'object.data[?"profile"].orValue("")'
+    - name: requirePQ
+      expression: 'object.data[?"requirePQ"].orValue("false") == "true"'
+    - name: rank
+      expression: 'variables.profile == "pq-strict" ? 2 : (variables.profile == "hybrid-cnsa" ? 1 : 0)'
+    - name: oldProfile
+      expression: 'oldObject.data[?"profile"].orValue("")'
+    - name: oldRequire
+      expression: 'oldObject.data[?"requirePQ"].orValue("false") == "true"'
+    - name: oldRank
+      expression: 'variables.oldProfile == "pq-strict" ? 2 : (variables.oldProfile == "hybrid-cnsa" ? 1 : 0)'
+  validations:
+    - expression: 'variables.allow || (variables.rank >= variables.oldRank && (variables.requirePQ || !variables.oldRequire))'
+      message: 'the proxy TLS floor ConfigMap cannot be weakened unless the annotation kafscale.io/pq-allow-downgrade is "true"'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vapName }}-floor
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $vapName }}-floor
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+    objectSelector:
+      matchLabels:
+        app.kubernetes.io/component: proxy-tls-floor
+        app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+{{- end }}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -40,22 +41,31 @@ func TestProxyPQValuesAreRead(t *testing.T) {
 	if !slices.Equal(keys, []string{"allowDowngrade", "profile", "requirePQ"}) {
 		t.Fatal("unexpected proxy.tls.pq keys", keys)
 	}
-	template, err := os.ReadFile(filepath.Join(chart, "templates", "proxy-deployment.yaml"))
-	if err != nil {
-		t.Fatal(err)
+	var templates strings.Builder
+	for _, name := range []string{"proxy-deployment.yaml", "proxy-tls-admission.yaml"} {
+		data, err := os.ReadFile(filepath.Join(chart, "templates", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		templates.Write(data)
 	}
+	rendered := templates.String()
 	for _, key := range keys {
-		if !strings.Contains(string(template), `dig "tls" "pq" "`+key+`"`) {
+		if !strings.Contains(rendered, `dig "tls" "pq" "`+key+`"`) {
 			t.Errorf("proxy.tls.pq.%s is documented in values.yaml but no template reads it", key)
 		}
 	}
 	for _, profile := range []string{authn.TLSProfileHybridCNSA, authn.TLSProfileStrict} {
-		if !strings.Contains(string(template), `"`+profile+`"`) || !strings.Contains(string(raw), profile) {
-			t.Errorf("profile %s is missing from the chart", profile)
+		if !strings.Contains(rendered, `"`+profile+`"`) {
+			t.Errorf("profile %s is missing from the chart templates", profile)
 		}
 	}
-	if !strings.Contains(strings.Join(strings.Fields(strings.ReplaceAll(string(raw), "#", " ")), " "), "AES-256 is not enforced because Go fixes the TLS 1.3 cipher suites") {
-		t.Error("values.yaml does not say that AES-256 is not enforced")
+	docs, err := os.ReadFile(filepath.Join("..", "..", "docs", "kafka-authentication.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(docs), "AES-256 is not enforced") || !strings.Contains(string(docs), "also counts this reason") {
+		t.Error("docs missing AES-256 or hybrid-cnsa weak_suite wording")
 	}
 }
 
@@ -162,6 +172,16 @@ func TestProxyPQCRDMatchesProxyProfiles(t *testing.T) {
 		if !found {
 			t.Errorf("%s has no downgrade rule for the proxy TLS profiles", version.Name)
 		}
+		secretRule := false
+		for _, rule := range rules {
+			text, _ := rule.(map[string]any)["rule"].(string)
+			if strings.Contains(text, "tlsSecretRef") && strings.Contains(text, "requirePQ") {
+				secretRule = true
+			}
+		}
+		if !secretRule {
+			t.Errorf("%s has no tlsSecretRef rule for a pq policy", version.Name)
+		}
 	}
 }
 
@@ -175,4 +195,83 @@ func dig(t *testing.T, value map[string]any, path ...string) map[string]any {
 		value = next
 	}
 	return value
+}
+
+func helmTemplate(t *testing.T, extra ...string) (string, error) {
+	t.Helper()
+	chart := filepath.Join("..", "..", "deploy", "helm", "kafscale")
+	args := append([]string{"template", "pq", chart, "--set", "proxy.enabled=true", "--set", "proxy.security.tlsSecretRef=tls", "--set", "proxy.security.identitySecretRef=identity"}, extra...)
+	out, err := exec.Command("helm", args...).CombinedOutput()
+	return string(out), err
+}
+
+func TestProxyPQVAPRenders(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	out, err := helmTemplate(t, "--set", "proxy.tls.pq.profile="+authn.TLSProfileStrict, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if !strings.Contains(out, "kind: ValidatingAdmissionPolicy") || !strings.Contains(out, "kind: ValidatingAdmissionPolicyBinding") {
+		t.Fatal("VAP not rendered", out)
+	}
+	if !strings.Contains(out, "helm.sh/resource-policy: keep") {
+		t.Fatal("floor ConfigMap missing keep policy")
+	}
+	if strings.Contains(out, "kafscale.io/pq-allow-downgrade:") {
+		t.Fatal("allow-downgrade annotation rendered by default")
+	}
+	var floor corev1.ConfigMap
+	seenFloor := false
+	for _, doc := range strings.Split(out, "\n---\n") {
+		if !strings.Contains(doc, "kind: ConfigMap") || !strings.Contains(doc, "proxy-tls-floor") {
+			continue
+		}
+		if err := yaml.Unmarshal([]byte(doc), &floor); err != nil {
+			t.Fatal(err)
+		}
+		seenFloor = true
+	}
+	if !seenFloor || floor.Data["profile"] != authn.TLSProfileStrict || floor.Data["requirePQ"] != "false" {
+		t.Fatal("floor ConfigMap not rendered", floor.Data)
+	}
+	if !strings.Contains(out, "paramKind") || !strings.Contains(out, "oldObject") {
+		t.Fatal("VAP missing paramRef floor comparison or oldObject check")
+	}
+	allowed, err := helmTemplate(t, "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "proxy.tls.pq.allowDowngrade=true", "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
+	if err != nil {
+		t.Fatal(err, allowed)
+	}
+	if !strings.Contains(allowed, "kafscale.io/pq-allow-downgrade:") {
+		t.Fatal("allow-downgrade annotation not rendered", allowed)
+	}
+	var deployment appsv1.Deployment
+	for _, doc := range strings.Split(allowed, "\n---\n") {
+		if strings.Contains(doc, "kind: Deployment") {
+			if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if deployment.Annotations["kafscale.io/pq-allow-downgrade"] != "true" {
+		t.Fatal("Deployment missing allow-downgrade annotation", deployment.Annotations)
+	}
+}
+
+func TestProxyPQVAPFailsWithoutAPI(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	out, err := helmTemplate(t, "--kube-version", "1.29.0", "--set", "proxy.tls.pq.profile="+authn.TLSProfileStrict)
+	if err == nil || !strings.Contains(out, "Kubernetes 1.30 or later") {
+		t.Fatal("expected a 1.30 failure without the VAP API", err, out)
+	}
+	out, err = helmTemplate(t, "--kube-version", "1.29.0")
+	if err != nil {
+		t.Fatal("chart failed on 1.29 without a pq policy", err, out)
+	}
+	if strings.Contains(out, "kind: ValidatingAdmissionPolicy") {
+		t.Fatal("VAP rendered without a pq policy")
+	}
 }

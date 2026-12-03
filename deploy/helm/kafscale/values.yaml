@@ -200,22 +200,10 @@ proxy:
     tlsSecretRef: ""       # tls.crt, tls.key, ca.crt, principals.json
     identitySecretRef: ""  # key: at least 32 random bytes, shared with brokers
     aclSecretRef: ""       # acl.json: also required if the LFS module is enabled
-  # Post-quantum TLS key exchange for the proxy Kafka listener. Needs security.tlsSecretRef.
-  # Leave everything unset to keep the Go default, which already prefers hybrid X25519MLKEM768.
-  # Certificates stay classical, so server identity is not quantum resistant.
-  # See docs/kafka-authentication.md for the full description.
   tls:
     pq:
-      # Reject clients that do not negotiate an ML-KEM group.
       requirePQ: false
-      # "" (Go default), hybrid-cnsa (SecP384r1MLKEM1024 only, TLS 1.3) or
-      # pq-strict (pure ML-KEM-1024 only, TLS 1.3). With pq-strict, AES-256 is not
-      # enforced because Go fixes the TLS 1.3 cipher suites, so AES-128 may be
-      # negotiated. The proxy logs and counts that as weak_suite.
       profile: ""
-      # Helm refuses an upgrade that weakens the running proxy (pq-strict to
-      # hybrid-cnsa to "", or requirePQ true to false) unless this is true.
-      # Set it back to false after the upgrade.
       allowDowngrade: false
   enabled: false
   replicaCount: 2

@@ -207,12 +207,14 @@ How the settings combine:
 Since Go 1.24, the proxy's TLS listeners use the hybrid post-quantum key exchange X25519MLKEM768 by default with every client that offers it.
 Clients that do not offer it fall back to a classical group such as X25519.
 This covers the Kafka listener and the LFS HTTPS listener.
+`requirePQ` and the profiles apply only to those two listeners.
 
 What this does not cover:
 
 - Only the key exchange is post-quantum. Certificates and signatures stay classical (RSA, ECDSA or Ed25519) unless you install an ML-DSA certificate, so the server identity is not quantum resistant.
 - Do not describe a KafScale deployment as quantum resistant on the strength of these settings.
 - Proxy-to-broker traffic stays plaintext inside the cluster, as described in [Trust boundary](#trust-boundary-and-what-is-not-covered).
+- The settings do not apply to SQL processor pgwire or kafsql-proxy TLS, the LFS backend TLS client, the console, the broker, etcd, the S3 clients or the iceberg processor. Those endpoints keep the Go default, which already prefers hybrid X25519MLKEM768, but `requirePQ` and the profiles do not apply to them.
 
 ### Settings
 
@@ -253,23 +255,23 @@ The proxy health port serves these counters on `/metrics` when the Kafka listene
 `kafscale_proxy_tls_weak_total` reasons. Each one also logs a WARN:
 
 - `classical_kex`: the group is not an ML-KEM hybrid or ML-KEM. With `requirePQ` or a profile this is rejected instead.
-- `classical_cert`: the leaf certificate signature is not ML-DSA. Logged and counted once per certificate, for server and client certificates, not per connection.
-- `old_tls`: the session uses TLS 1.2. Only the LFS HTTPS listener allows TLS 1.2, and only without a profile.
-- `weak_suite`: a profile is set and the cipher suite is not AES-256.
+- `classical_cert`: the leaf certificate key is not ML-DSA. Server certificates are logged and counted once per certificate. Client certificates are counted on every handshake and the log is rate limited.
+- `old_tls`: the session uses TLS 1.2. Only the LFS HTTPS listener allows TLS 1.2, and only when neither `requirePQ` nor a profile is set.
+- `weak_suite`: a profile is set (`hybrid-cnsa` or `pq-strict`) and the cipher suite is not AES-256. Go clients often negotiate TLS_AES_128_GCM_SHA256, so `hybrid-cnsa` also counts this reason.
 
-`kafscale_proxy_tls_rejected_total` reasons are `classical_fallback` (the client offered no ML-KEM group) and `profile_mismatch` (the client offered ML-KEM groups, but not the one the profile requires).
+`kafscale_proxy_tls_rejected_total` reasons are `classical_fallback` (no ML-KEM group was offered or negotiated) and `profile_mismatch` (the client offered ML-KEM groups, but not the one the profile requires).
 
 Each handshake also logs `negotiated_group` and `pq=true` or `pq=false` at info level.
-All of these logs are rate limited to one line per minute for each listener and reason or group, with a `suppressed` count.
-At startup, a profile with an RSA, ECDSA or Ed25519 server certificate logs a WARN that the certificate is classical.
+Handshake, rejection, `classical_kex`, `old_tls`, `weak_suite` and client `classical_cert` logs are rate limited to one line per minute for each listener and reason or group, with a `suppressed` count. Server `classical_cert` logs are deduplicated per certificate, not rate limited.
+At startup, a profile with a server certificate whose leaf key is not ML-DSA logs a WARN that the certificate is classical.
 
 ### Fail closed
 
 The proxy refuses to start when:
 
 - `KAFSCALE_PROXY_TLS_PROFILE` or `KAFSCALE_PROXY_TLS_REQUIRE_PQ` has an unknown value.
-- Either one is set but the proxy has no TLS listener.
-- A startup self test cannot complete a handshake that meets the policy, for example a build that lacks ML-KEM-1024.
+- Either one is set, but not every enabled listener uses TLS. The Kafka listener must have a TLS certificate. If the LFS HTTP listener is enabled, it must have TLS as well.
+- A startup self test cannot complete a handshake that meets the policy, for example `GODEBUG=tlsmlkem=0` with `requirePQ` set.
 
 ### Operator-managed proxy
 
@@ -285,9 +287,11 @@ spec:
 ```
 
 - The operator renders the proxy environment from `spec.proxy.tls.pq` on every reconcile. A `kubectl edit` of the Deployment environment is put back on the next reconcile, and recreated pods use the operator-owned template.
-- Whenever the Deployment environment does not match the spec, after a manual edit or a stricter spec, the operator logs it and emits a `ProxyTLSPolicyRestored` Event.
-- The API server rejects a downgrade, from `pq-strict` to `hybrid-cnsa` to empty, or `requirePQ` from true to false, unless `allowDowngrade` is true in the same update. Removing `spec.proxy.tls.pq` counts as a downgrade.
-- When a downgrade goes through, the operator logs it and emits a Warning Event with reason `ProxyTLSDowngrade` on the cluster.
+- The last applied policy is stored on the Deployment as the `kafscale.io/proxy-tls-policy` annotation, and in a ConfigMap named `kafscale-<cluster>-proxy-tls-floor` that the cluster resource does not own. Deleting and recreating the KafscaleCluster does not drop that floor.
+- If the Deployment environment does not match the annotation (a hand edit), the operator restores it and then emits a `ProxyTLSPolicyRestored` Event, after the update succeeds. That Event is a Warning when the edit was weaker than the applied policy, and Normal otherwise.
+- The API server rejects a downgrade of an existing object, from `pq-strict` to `hybrid-cnsa` to empty, or `requirePQ` from true to false, unless `allowDowngrade` is true in the same update. Removing `spec.proxy.tls.pq` counts as a downgrade. A pq policy also requires `spec.security.tlsSecretRef`.
+- The operator itself also refuses a weaker spec, including on create after a delete, unless `allowDowngrade` is true. It keeps the current environment and the floor, sets the `ProxyTLSPolicyDowngradeBlocked` status condition, and emits a Warning Event with that reason.
+- When a weaker spec is applied with `allowDowngrade` set, the operator updates the environment, the annotation and the floor, then emits a Warning Event with reason `ProxyTLSDowngrade` after the update succeeds.
 - Set `allowDowngrade` back to false right after the change, so the next downgrade needs a deliberate step again.
 - Apply the updated CRD before you set these fields. Helm does not upgrade schemas from `crds/`. The operator also needs `create` on `events.k8s.io` events, which the chart's ClusterRole grants.
 
@@ -299,10 +303,13 @@ kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"proxy":{"tls":{
 ### Standalone Helm proxy
 
 Set `proxy.tls.pq.requirePQ` and `proxy.tls.pq.profile`. They need `proxy.security.tlsSecretRef`.
+This path covers the Kafka listener and the LFS HTTPS listener, the same as the operator-managed proxy.
 
-- This proxy is not managed by the operator, so `helm upgrade` is what restores a hand-edited environment.
-- `helm upgrade` and `helm install` refuse a change that weakens the running proxy unless `proxy.tls.pq.allowDowngrade=true`. The check reads the live Deployment, so it does not run under `helm template`.
-- Set `allowDowngrade` back to false in your values after the upgrade.
+- A policy requires Kubernetes 1.30 or later, because the chart installs a ValidatingAdmissionPolicy. On a cluster that does not serve that API, `helm install` and `helm upgrade` fail when a pq policy is set. For `helm template`, pass a Kubernetes version of 1.30 or later, or `--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`.
+- The chart writes a floor ConfigMap (`helm.sh/resource-policy: keep`) holding the profile and `requirePQ`. The admission policy compares the proxy Deployment environment with that floor, and on UPDATE also with the previous object. A weaker policy is allowed only when the Deployment carries the annotation `kafscale.io/pq-allow-downgrade: "true"`, which the chart renders only from `proxy.tls.pq.allowDowngrade`. The same annotation on the floor ConfigMap is required to lower the floor.
+- That admission check covers `kubectl edit`, `kubectl set env`, delete plus recreate, `helm rollback`, `helm template` and GitOps applies. `helm upgrade` still has a lookup guard as an earlier error when it can see the live Deployment.
+- Uninstall leaves the admission policy, its binding and the floor ConfigMap in place, so a later install cannot silently lower the floor.
+- Set `allowDowngrade` back to false in your values after a downgrade.
 
 ## Rotation and reload
 

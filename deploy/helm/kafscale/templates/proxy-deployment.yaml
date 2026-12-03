@@ -34,6 +34,12 @@
 {{- if and (or $pqRequire $pqProfile) (not .Values.proxy.security.tlsSecretRef) }}
 {{- fail "proxy.tls.pq requires proxy.security.tlsSecretRef, because the proxy needs a TLS listener to apply it to" }}
 {{- end }}
+{{- $hasVAP := .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" }}
+{{- $kubeMinor := regexReplaceAll "[^0-9].*" (toString .Capabilities.KubeVersion.Minor) "" }}
+{{- $kubeAtLeast130 := and (ge (.Capabilities.KubeVersion.Major | int) 1) (ge ($kubeMinor | int) 30) }}
+{{- if and (or $pqRequire $pqProfile) (not $hasVAP) (not $kubeAtLeast130) }}
+{{- fail "proxy.tls.pq requires Kubernetes 1.30 or later (ValidatingAdmissionPolicy)" }}
+{{- end }}
 {{- if not $pqAllowDowngrade }}
 {{- $current := lookup "apps/v1" "Deployment" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "proxy")) }}
 {{- if $current }}
@@ -57,6 +63,10 @@ metadata:
   labels:
 {{ include "kafscale.labels" . | indent 4 }}
     app.kubernetes.io/component: proxy
+{{- if $pqAllowDowngrade }}
+  annotations:
+    kafscale.io/pq-allow-downgrade: "true"
+{{- end }}
 spec:
   replicas: {{ .Values.proxy.replicaCount }}
   selector:
