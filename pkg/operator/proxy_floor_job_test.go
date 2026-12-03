@@ -18,31 +18,51 @@ package operator
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
 )
 
 const floorCRDDoc = `apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: clusterproxytlsfloors.kafscale.io
+  annotations:
+    kafscale.io/crd-schema: "2"
 spec:
   group: kafscale.io
 `
 
+func markEstablished(u *unstructured.Unstructured) error {
+	unstructured.RemoveNestedField(u.Object, "status")
+	return unstructured.SetNestedSlice(u.Object, []any{map[string]any{"type": "Established", "status": "True"}}, "status", "conditions")
+}
+
 func floorJobClient(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) client.Client {
 	t.Helper()
+	if funcs.Get == nil {
+		funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == floorCRDGVK {
+				return markEstablished(u)
+			}
+			return nil
+		}
+	}
 	return fake.NewClientBuilder().WithScheme(guardScheme(t)).WithObjects(objs...).WithInterceptorFuncs(funcs).Build()
 }
 
@@ -54,8 +74,7 @@ func establishing(probes *int) interceptor.Funcs {
 				if err := c.Get(ctx, key, obj, opts...); err != nil {
 					return err
 				}
-				unstructured.RemoveNestedField(u.Object, "status")
-				return unstructured.SetNestedSlice(u.Object, []any{map[string]any{"type": "Established", "status": "True"}}, "status", "conditions")
+				return markEstablished(u)
 			}
 			if ok && u.GroupVersionKind() == proxyTLSFloorGVK && key.Name == "kafscale-crd-probe" {
 				*probes++
@@ -81,33 +100,35 @@ func jobFloor(t *testing.T, c client.Client, name string) *unstructured.Unstruct
 
 func baseJob() FloorJobOptions {
 	return FloorJobOptions{
-		FloorName:   "proxy.rel",
-		Instance:    "rel",
-		Namespace:   "proxy",
-		Profile:     "hybrid-cnsa",
-		RequirePQ:   true,
-		Image:       "registry/proxy:1",
-		ServiceType: "ClusterIP",
-		Ports:       []string{"kafka"},
-		Services:    []string{"rel-proxy"},
+		FloorName:          "proxy.rel",
+		Instance:           "rel",
+		Namespace:          "proxy",
+		Profile:            "hybrid-cnsa",
+		RequirePQ:          true,
+		Image:              "registry/proxy:1",
+		ChartImage:         "registry/proxy:1",
+		ServiceType:        "ClusterIP",
+		Ports:              []string{"kafka"},
+		Services:           []string{"rel-proxy"},
+		Secrets:            []string{"tls"},
+		ServiceAnnotations: map[string]string{"a": "b"},
 	}
 }
 
-func TestInstallFloorCRDWaitsUntilServed(t *testing.T) {
+func crdWithSchema(name, version string) *unstructured.Unstructured {
+	crd := &unstructured.Unstructured{}
+	crd.SetGroupVersionKind(floorCRDGVK)
+	crd.SetName(name)
+	if version != "" {
+		crd.SetAnnotations(map[string]string{crdSchemaAnnotation: version})
+	}
+	return crd
+}
+
+func TestInstallCRDWaitsUntilServed(t *testing.T) {
 	probes := 0
 	c := floorJobClient(t, establishing(&probes))
-	file := filepath.Join(t.TempDir(), "crd.yaml")
-	if err := os.WriteFile(file, []byte(floorCRDDoc), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	opts := FloorJobOptions{CRDFile: file, Timeout: 10 * time.Second}
-	broken := filepath.Join(t.TempDir(), "broken.yaml")
-	if err := os.WriteFile(broken, []byte("kind: ConfigMap\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := RunProxyTLSFloorJob(context.Background(), c, FloorJobOptions{CRDFile: broken}); err == nil {
-		t.Fatal("a file that holds no CRD must fail the job")
-	}
+	opts := FloorJobOptions{Timeout: 10 * time.Second}
 	if err := RunProxyTLSFloorJob(context.Background(), c, opts); err != nil {
 		t.Fatal(err)
 	}
@@ -115,22 +136,62 @@ func TestInstallFloorCRDWaitsUntilServed(t *testing.T) {
 		t.Fatal("the job must wait until the new kind is served", probes)
 	}
 	if err := RunProxyTLSFloorJob(context.Background(), c, opts); err != nil {
-		t.Fatal("a repeated run must update the CRD without failing", err)
+		t.Fatal("a repeated run must not fail", err)
 	}
 }
 
-func TestInstallFloorCRDFailures(t *testing.T) {
+func TestInstallCRDNeverReplacesANewerSchema(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	boom := errors.New("boom")
+	noUpdate := interceptor.Funcs{Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error { return boom }}
+	if err := installCRD(ctx, floorJobClient(t, noUpdate, crdWithSchema("clusterproxytlsfloors.kafscale.io", "2")), []byte(floorCRDDoc), time.Second, false); err != nil {
+		t.Fatal("an equal schema must be left alone", err)
+	}
+	if err := installCRD(ctx, floorJobClient(t, noUpdate, crdWithSchema("clusterproxytlsfloors.kafscale.io", "9")), []byte(floorCRDDoc), time.Second, false); err != nil {
+		t.Fatal("a newer live schema must never be replaced by an older one", err)
+	}
+	for _, version := range []string{"", "1", "garbage"} {
+		if err := installCRD(ctx, floorJobClient(t, noUpdate, crdWithSchema("clusterproxytlsfloors.kafscale.io", version)), []byte(floorCRDDoc), time.Second, false); !errors.Is(err, boom) {
+			t.Fatal("an older or unmarked live schema must be updated", version, err)
+		}
+	}
+	c := floorJobClient(t, interceptor.Funcs{}, crdWithSchema("clusterproxytlsfloors.kafscale.io", "1"))
+	if err := installCRD(ctx, c, []byte(floorCRDDoc), 5*time.Second, false); err != nil {
+		t.Fatal(err)
+	}
+	live := crdWithSchema("", "")
+	if err := c.Get(ctx, client.ObjectKey{Name: "clusterproxytlsfloors.kafscale.io"}, live); err != nil || live.GetAnnotations()[crdSchemaAnnotation] != "2" {
+		t.Fatal("the update must carry the embedded schema version", err, live.GetAnnotations())
+	}
+}
+
+func TestEmbeddedCRDsCarryTheSchemaVersionAndTheGuardFields(t *testing.T) {
+	for name, data := range map[string][]byte{"floor": clusterProxyTLSFloorCRD, "cluster": kafscaleClusterCRD} {
+		crd := &unstructured.Unstructured{}
+		if err := yaml.Unmarshal(data, &crd.Object); err != nil {
+			t.Fatal(name, err)
+		}
+		if crdSchemaVersion(crd) < 2 {
+			t.Fatal(name, "the embedded CRD needs the kafscale.io/crd-schema annotation")
+		}
+	}
+	cluster := &unstructured.Unstructured{}
+	if err := yaml.Unmarshal(kafscaleClusterCRD, &cluster.Object); err != nil {
+		t.Fatal(err)
+	}
+	if !crdServesProxyNamespace(cluster) {
+		t.Fatal("the embedded KafscaleCluster CRD must serve spec.lfsProxy.namespace")
+	}
+	if crdServesProxyNamespace(&unstructured.Unstructured{Object: map[string]any{}}) {
+		t.Fatal("a CRD without versions does not serve the field")
+	}
+}
+
+func TestInstallCRDFailures(t *testing.T) {
+	ctx := context.Background()
 	c := floorJobClient(t, interceptor.Funcs{})
-	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{CRDFile: filepath.Join(dir, "missing.yaml")}); err == nil {
-		t.Fatal("a missing CRD file must fail")
-	}
-	if err := installFloorCRD(ctx, c, []byte("{not: [yaml"), time.Second); err == nil || !strings.Contains(err.Error(), "decode") {
+	if err := installCRD(ctx, c, []byte("{not: [yaml"), time.Second, false); err == nil || !strings.Contains(err.Error(), "decode") {
 		t.Fatal("an undecodable CRD must fail", err)
-	}
-	if err := installFloorCRD(ctx, c, []byte("kind: ConfigMap\nmetadata:\n  name: x\n"), time.Second); err == nil || !strings.Contains(err.Error(), "CustomResourceDefinition") {
-		t.Fatal("a non CRD document must fail", err)
 	}
 	boom := errors.New("boom")
 	for name, funcs := range map[string]interceptor.Funcs{
@@ -139,51 +200,54 @@ func TestInstallFloorCRDFailures(t *testing.T) {
 		}},
 		"create": {Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { return boom }},
 	} {
-		if err := installFloorCRD(ctx, floorJobClient(t, funcs), []byte(floorCRDDoc), time.Second); !errors.Is(err, boom) {
+		if err := installCRD(ctx, floorJobClient(t, funcs), []byte(floorCRDDoc), time.Second, true); !errors.Is(err, boom) {
 			t.Fatal(name, err)
 		}
-	}
-	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(floorCRDGVK)
-	existing.SetName("clusterproxytlsfloors.kafscale.io")
-	update := interceptor.Funcs{Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error { return boom }}
-	if err := installFloorCRD(ctx, floorJobClient(t, update, existing), []byte(floorCRDDoc), time.Second); !errors.Is(err, boom) {
-		t.Fatal("an update failure must surface", err)
 	}
 	flaky := 0
 	retry := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == floorCRDGVK {
 			flaky++
-			if flaky == 2 {
+			if flaky == 3 {
 				return boom
 			}
 			if err := c.Get(ctx, key, obj, opts...); err != nil {
 				return err
 			}
-			unstructured.RemoveNestedField(u.Object, "status")
-			return unstructured.SetNestedSlice(u.Object, []any{map[string]any{"type": "Established", "status": "True"}}, "status", "conditions")
+			return markEstablished(u)
 		}
 		return c.Get(ctx, key, obj, opts...)
 	}}
-	if err := installFloorCRD(ctx, floorJobClient(t, retry), []byte(floorCRDDoc), 5*time.Second); err != nil {
+	if err := installCRD(ctx, floorJobClient(t, retry), []byte(floorCRDDoc), 5*time.Second, false); err != nil {
 		t.Fatal("a transient read error must be retried", err)
 	}
-	never := floorJobClient(t, interceptor.Funcs{})
-	if err := installFloorCRD(ctx, never, []byte(floorCRDDoc), 600*time.Millisecond); err == nil {
+	never := fake.NewClientBuilder().WithScheme(guardScheme(t)).Build()
+	if err := installCRD(ctx, never, []byte(floorCRDDoc), 600*time.Millisecond, false); err == nil {
 		t.Fatal("a CRD that never becomes established must time out")
 	}
-	missingProbe := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == floorCRDGVK {
-			if err := c.Get(ctx, key, obj, opts...); err != nil {
-				return err
-			}
-			unstructured.RemoveNestedField(u.Object, "status")
-			return unstructured.SetNestedSlice(u.Object, []any{map[string]any{"type": "Established", "status": "True"}}, "status", "conditions")
-		}
-		return c.Get(ctx, key, obj, opts...)
-	}}
-	if err := installFloorCRD(ctx, floorJobClient(t, missingProbe), []byte(floorCRDDoc), 5*time.Second); err != nil {
+}
+
+func TestRunJobAppliesTheKafscaleClusterCRDOnRequest(t *testing.T) {
+	ctx := context.Background()
+	c := floorJobClient(t, interceptor.Funcs{})
+	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{ApplyClusterCRD: true, Timeout: 10 * time.Second}); err != nil {
 		t.Fatal(err)
+	}
+	live := crdWithSchema("", "")
+	if err := c.Get(ctx, client.ObjectKey{Name: kafscaleClusterCRDName}, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{Timeout: 10 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	failing := floorJobClient(t, interceptor.Funcs{Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+		if obj.GetName() == kafscaleClusterCRDName {
+			return errors.New("boom")
+		}
+		return nil
+	}})
+	if err := RunProxyTLSFloorJob(ctx, failing, FloorJobOptions{ApplyClusterCRD: true, Timeout: 10 * time.Second}); err == nil {
+		t.Fatal("a failure to apply the KafscaleCluster CRD must fail the job")
 	}
 }
 
@@ -197,6 +261,11 @@ func TestApplyHelmFloorLifecycle(t *testing.T) {
 	created := jobFloor(t, c, opts.FloorName)
 	if profile, _, _ := unstructured.NestedString(created.Object, "spec", "profile"); profile != "hybrid-cnsa" {
 		t.Fatal(profile)
+	}
+	secrets, _, _ := unstructured.NestedStringSlice(created.Object, "spec", "secrets")
+	annotations, _, _ := unstructured.NestedStringMap(created.Object, "spec", "serviceAnnotations")
+	if strings.Join(secrets, ",") != "tls" || annotations["a"] != "b" {
+		t.Fatal("the floor must carry the secrets and the service annotations", secrets, annotations)
 	}
 	if err := RunProxyTLSFloorJob(ctx, c, opts); err != nil {
 		t.Fatal("a repeated run must be a no-op", err)
@@ -216,8 +285,8 @@ func TestApplyHelmFloorLifecycle(t *testing.T) {
 
 	lowered := opts
 	err := RunProxyTLSFloorJob(ctx, c, lowered)
-	if err == nil || !strings.Contains(err.Error(), "kubectl annotate clusterproxytlsfloor proxy.rel") {
-		t.Fatal("lowering without the annotation must fail with the exact command", err)
+	if err == nil || !strings.Contains(err.Error(), "allowDowngrade") {
+		t.Fatal("lowering without consent must fail and name the value", err)
 	}
 	if profile, _, _ := unstructured.NestedString(jobFloor(t, c, opts.FloorName).Object, "spec", "profile"); profile != "pq-strict" {
 		t.Fatal("a refused run must not lower", profile)
@@ -242,25 +311,20 @@ func TestApplyHelmFloorLifecycle(t *testing.T) {
 	}
 
 	for name, mutate := range map[string]func(*FloorJobOptions){
-		"image":        func(o *FloorJobOptions) { o.Image = "registry/proxy:2" },
 		"ports":        func(o *FloorJobOptions) { o.Ports = []string{"kafka", "http"} },
 		"services":     func(o *FloorJobOptions) { o.Services = nil },
 		"service type": func(o *FloorJobOptions) { o.ServiceType = "LoadBalancer" },
+		"secrets":      func(o *FloorJobOptions) { o.Secrets = []string{"tls", "acl"} },
+		"annotations":  func(o *FloorJobOptions) { o.ServiceAnnotations = nil },
 		"instance":     func(o *FloorJobOptions) { o.Instance = "other" },
 	} {
 		changed := opts
 		mutate(&changed)
-		if err := RunProxyTLSFloorJob(ctx, c, changed); err == nil {
-			t.Fatal("a protected change without the annotation must fail", name)
-		}
-		changed.AllowDowngrade = true
 		if err := RunProxyTLSFloorJob(ctx, c, changed); err != nil {
-			t.Fatal(name, err)
+			t.Fatal("the job writes a protected change itself, in one annotate and update", name, err)
 		}
-		reset := opts
-		reset.AllowDowngrade = true
-		if err := RunProxyTLSFloorJob(ctx, c, reset); err != nil {
-			t.Fatal(name, err)
+		if _, ok := jobFloor(t, c, opts.FloorName).GetAnnotations()[proxyTLSAllowDowngradeAnnotation]; ok {
+			t.Fatal("the job must clear the annotation in the same write as the change", name)
 		}
 		if err := RunProxyTLSFloorJob(ctx, c, opts); err != nil {
 			t.Fatal(name, err)
@@ -270,7 +334,42 @@ func TestApplyHelmFloorLifecycle(t *testing.T) {
 	weakerRequire := opts
 	weakerRequire.RequirePQ = false
 	if err := RunProxyTLSFloorJob(ctx, c, weakerRequire); err == nil {
-		t.Fatal("dropping requirePQ without the annotation must fail")
+		t.Fatal("dropping requirePQ without consent must fail")
+	}
+}
+
+func TestApplyHelmFloorImageConsent(t *testing.T) {
+	ctx := context.Background()
+	c := floorJobClient(t, interceptor.Funcs{})
+	opts := baseJob()
+	if err := RunProxyTLSFloorJob(ctx, c, opts); err != nil {
+		t.Fatal(err)
+	}
+	bump := opts
+	bump.Image = "registry/proxy:2"
+	bump.ChartImage = "registry/proxy:2"
+	if err := RunProxyTLSFloorJob(ctx, c, bump); err != nil {
+		t.Fatal("moving to the chart image is a version bump and needs no consent", err)
+	}
+	listed := bump
+	listed.Image = "mirror/proxy:2"
+	listed.AllowedImages = []string{"mirror/proxy:2"}
+	if err := RunProxyTLSFloorJob(ctx, c, listed); err != nil {
+		t.Fatal("an image on proxy.guard.allowedImages needs no consent", err)
+	}
+	foreign := listed
+	foreign.Image = "attacker/proxy:1"
+	foreign.AllowedImages = nil
+	err := RunProxyTLSFloorJob(ctx, c, foreign)
+	if err == nil || !strings.Contains(err.Error(), "allowedImages") {
+		t.Fatal("another image needs consent", err)
+	}
+	if image, _, _ := unstructured.NestedString(jobFloor(t, c, opts.FloorName).Object, "spec", "image"); image != "mirror/proxy:2" {
+		t.Fatal("a refused image must not be written", image)
+	}
+	foreign.AllowDowngrade = true
+	if err := RunProxyTLSFloorJob(ctx, c, foreign); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -288,16 +387,30 @@ func TestApplyHelmFloorRejects(t *testing.T) {
 		t.Fatal("an empty proxy namespace must fail")
 	}
 	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{}); err != nil {
-		t.Fatal("no floor and no CRD is a no-op", err)
+		t.Fatal("no floor is a no-op beyond the CRD", err)
 	}
 	boom := errors.New("boom")
-	failGet := floorJobClient(t, interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
-		return boom
+	failProbe := floorJobClient(t, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == proxyTLSFloorGVK && key.Name == "proxy.rel" {
+			return boom
+		}
+		if err := c.Get(ctx, key, obj, opts...); err != nil {
+			return err
+		}
+		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == floorCRDGVK {
+			return markEstablished(u)
+		}
+		return nil
 	}})
-	if err := RunProxyTLSFloorJob(ctx, failGet, baseJob()); !errors.Is(err, boom) {
+	if err := RunProxyTLSFloorJob(ctx, failProbe, baseJob()); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
-	failCreate := floorJobClient(t, interceptor.Funcs{Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { return boom }})
+	failCreate := floorJobClient(t, interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if obj.GetName() == "proxy.rel" {
+			return boom
+		}
+		return c.Create(ctx, obj, opts...)
+	}})
 	if err := RunProxyTLSFloorJob(ctx, failCreate, baseJob()); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
@@ -306,7 +419,8 @@ func TestApplyHelmFloorRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 	seeded := jobFloor(t, seed, "proxy.rel")
-	failUpdate := floorJobClient(t, interceptor.Funcs{Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error { return boom }}, seeded.DeepCopy())
+	crd := crdWithSchema("clusterproxytlsfloors.kafscale.io", "2")
+	failUpdate := floorJobClient(t, interceptor.Funcs{Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error { return boom }}, seeded.DeepCopy(), crd)
 	raise := baseJob()
 	raise.Profile = "pq-strict"
 	if err := RunProxyTLSFloorJob(ctx, failUpdate, raise); !errors.Is(err, boom) {
@@ -320,69 +434,156 @@ func TestApplyHelmFloorRejects(t *testing.T) {
 	}
 }
 
-func TestApplyHelmFloorMigratesTheNamespacedFloor(t *testing.T) {
+func rbacObjects(ns string, subject rbacv1.Subject, verbs, resources []string) []client.Object {
+	return []client.Object{
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "edit-like"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: resources, Verbs: verbs}}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "edit", Namespace: ns}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "edit-like"}, Subjects: []rbacv1.Subject{subject}},
+	}
+}
+
+func TestJobChecksTheProxyAndOperatorNamespaces(t *testing.T) {
+	ctx := context.Background()
+	everyone := rbacv1.Subject{Kind: rbacv1.GroupKind, Name: "system:authenticated"}
+	opts := baseJob()
+	c := floorJobClient(t, interceptor.Funcs{}, rbacObjects("proxy", everyone, []string{"create"}, []string{"pods"})...)
+	err := RunProxyTLSFloorJob(ctx, c, opts)
+	if err == nil || !strings.Contains(err.Error(), "system:authenticated") || !strings.Contains(err.Error(), "allowSharedNamespace") {
+		t.Fatal("the job must fail with the risks listed", err)
+	}
+	if _, getErr := jobFloorMaybe(c, opts.FloorName); getErr == nil {
+		t.Fatal("no floor may be written into a namespace that is not isolated")
+	}
+	shared := opts
+	shared.AllowSharedNamespace = true
+	if err := RunProxyTLSFloorJob(ctx, c, shared); err != nil {
+		t.Fatal("allowSharedNamespace is the logged opt-out", err)
+	}
+	none := opts
+	none.Profile, none.RequirePQ = "", false
+	other := floorJobClient(t, interceptor.Funcs{}, rbacObjects("proxy", everyone, []string{"create"}, []string{"pods"})...)
+	if err := RunProxyTLSFloorJob(ctx, other, none); err != nil {
+		t.Fatal("a floor without a policy has nothing to isolate", err)
+	}
+
+	operatorNS := baseJob()
+	operatorNS.FloorName = ""
+	operatorNS.OperatorNamespace = "kafscale-system"
+	opened := floorJobClient(t, interceptor.Funcs{}, rbacObjects("kafscale-system", everyone, []string{"create"}, []string{"serviceaccounts/token"})...)
+	err = RunProxyTLSFloorJob(ctx, opened, operatorNS)
+	if err == nil || !strings.Contains(err.Error(), "allowSharedOperatorNamespace") {
+		t.Fatal("an operator namespace that is not isolated must fail the job", err)
+	}
+	operatorNS.AllowSharedOperatorNamespace = true
+	if err := RunProxyTLSFloorJob(ctx, opened, operatorNS); err != nil {
+		t.Fatal(err)
+	}
+	clean := floorJobClient(t, interceptor.Funcs{})
+	if err := RunProxyTLSFloorJob(ctx, clean, FloorJobOptions{OperatorNamespace: "kafscale-system"}); err != nil {
+		t.Fatal(err)
+	}
+
+	boom := errors.New("boom")
+	listFails := interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*rbacv1.RoleBindingList); ok {
+			return boom
+		}
+		return c.List(ctx, list, opts...)
+	}}
+	if err := RunProxyTLSFloorJob(ctx, floorJobClient(t, listFails), FloorJobOptions{OperatorNamespace: "kafscale-system"}); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if err := RunProxyTLSFloorJob(ctx, floorJobClient(t, listFails), opts); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+}
+
+func jobFloorMaybe(c client.Client, name string) (*unstructured.Unstructured, error) {
+	floor := &unstructured.Unstructured{}
+	floor.SetGroupVersionKind(proxyTLSFloorGVK)
+	return floor, c.Get(context.Background(), client.ObjectKey{Name: name}, floor)
+}
+
+func TestJobRecordsTheProtectedIPs(t *testing.T) {
 	ctx := context.Background()
 	opts := baseJob()
-	opts.LegacyName = "rel-proxy-tls-floor"
-	opts.LegacyNamespace = "proxy"
-	cluster := isolatedCluster()
-	legacy := legacyFloor(cluster, "pq-strict")
-	legacy.SetName(opts.LegacyName)
-	legacy.SetNamespace(opts.LegacyNamespace)
-
-	c := floorJobClient(t, interceptor.Funcs{}, legacy)
-	err := RunProxyTLSFloorJob(ctx, c, opts)
-	if err == nil || !strings.Contains(err.Error(), "never lowers") {
-		t.Fatal("a stronger namespaced floor must not be lowered by the migration", err)
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "rel-proxy", Namespace: "proxy"},
+		Spec:       corev1.ServiceSpec{ClusterIPs: []string{"10.96.0.7", "10.96.0.7", "None"}},
+		Status:     corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{Ingress: []corev1.LoadBalancerIngress{{IP: "203.0.113.5"}, {Hostname: "lb.example.com"}}}},
 	}
-	opts.Profile = "pq-strict"
+	c := floorJobClient(t, interceptor.Funcs{}, svc)
 	if err := RunProxyTLSFloorJob(ctx, c, opts); err != nil {
 		t.Fatal(err)
 	}
-
-	absent := floorJobClient(t, interceptor.Funcs{})
-	if err := RunProxyTLSFloorJob(ctx, absent, opts); err != nil {
-		t.Fatal("no namespaced floor means nothing to migrate", err)
+	ips, _, _ := unstructured.NestedStringSlice(jobFloor(t, c, opts.FloorName).Object, "spec", "protectedIPs")
+	if strings.Join(ips, ",") != "10.96.0.7,203.0.113.5" {
+		t.Fatal("the floor must protect the cluster and load balancer addresses once each", ips)
 	}
-	noKind := floorJobClient(t, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == legacyProxyTLSFloorGVK {
-			return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "kafscale.io", Kind: "ProxyTLSFloor"}}
-		}
-		return c.Get(ctx, key, obj, opts...)
-	}})
-	if err := RunProxyTLSFloorJob(ctx, noKind, opts); err != nil {
-		t.Fatal("a cluster that never had the namespaced CRD has nothing to migrate", err)
-	}
-	boom := errors.New("boom")
-	broken := floorJobClient(t, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == legacyProxyTLSFloorGVK {
-			return boom
-		}
-		return c.Get(ctx, key, obj, opts...)
-	}})
-	if err := RunProxyTLSFloorJob(ctx, broken, opts); !errors.Is(err, boom) {
+	before := jobFloor(t, c, opts.FloorName).GetResourceVersion()
+	if err := RunProxyTLSFloorJob(ctx, c, opts); err != nil {
 		t.Fatal(err)
 	}
-	invalid := legacyFloor(cluster, "nonsense")
-	invalid.SetName(opts.LegacyName)
-	invalid.SetNamespace(opts.LegacyNamespace)
-	if err := RunProxyTLSFloorJob(ctx, floorJobClient(t, interceptor.Funcs{}, invalid), opts); err == nil {
-		t.Fatal("an unreadable namespaced floor must fail rather than lower")
+	if jobFloor(t, c, opts.FloorName).GetResourceVersion() != before {
+		t.Fatal("an unchanged address list must not write")
+	}
+	none := floorJobClient(t, interceptor.Funcs{})
+	if err := RunProxyTLSFloorJob(ctx, none, opts); err != nil {
+		t.Fatal("a Service that does not exist yet protects nothing", err)
+	}
+
+	boom := errors.New("boom")
+	getFails := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*corev1.Service); ok {
+			return boom
+		}
+		if err := c.Get(ctx, key, obj, opts...); err != nil {
+			return err
+		}
+		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == floorCRDGVK {
+			return markEstablished(u)
+		}
+		return nil
+	}}
+	if err := RunProxyTLSFloorJob(ctx, floorJobClient(t, getFails), opts); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	updateFails := interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		return boom
+	}}
+	seeded := jobFloor(t, c, opts.FloorName)
+	seeded.SetResourceVersion("")
+	unstructured.RemoveNestedField(seeded.Object, "spec", "protectedIPs")
+	if err := RunProxyTLSFloorJob(ctx, floorJobClient(t, updateFails, svc, seeded, crdWithSchema("clusterproxytlsfloors.kafscale.io", "2")), opts); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	missing := FloorJobOptions{FloorName: "gone"}
+	if err := syncHelmProtectedIPs(ctx, floorJobClient(t, interceptor.Funcs{}), missing); err == nil {
+		t.Fatal("a missing floor must surface")
 	}
 }
 
 func TestParseFloorJobArgs(t *testing.T) {
-	opts, err := ParseFloorJobArgs([]string{"--crd-file=/crd/x.yaml", "--floor-name=f", "--instance=rel", "--namespace=proxy", "--legacy-name=l", "--legacy-namespace=n", "--profile=pq-strict", "--require-pq", "--image=img", "--service-type=ClusterIP", "--ports=kafka, http,", "--services=a,b", "--allow-downgrade", "--timeout=3s"})
+	opts, err := ParseFloorJobArgs([]string{"--floor-name=f", "--instance=rel", "--namespace=proxy", "--profile=pq-strict", "--require-pq", "--image=img", "--chart-image=chart", "--allowed-images=a, b,", "--service-type=ClusterIP", "--ports=kafka, http,", "--services=a,b", "--secrets=tls,acl", "--service-annotation=k=v=w", "--service-annotation=x=y,z", "--allow-downgrade", "--apply-cluster-crd", "--allow-shared-namespace", "--deployment=d", "--pod-labels=a=b,c=d", "--broker-namespaces=b1,b2", "--operator-user=u", "--trusted-subjects=s1,s2", "--operator-namespace=op", "--allow-shared-operator-namespace", "--timeout=3s"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if opts.CRDFile != "/crd/x.yaml" || opts.FloorName != "f" || !opts.RequirePQ || !opts.AllowDowngrade || opts.Timeout != 3*time.Second {
+	if opts.FloorName != "f" || !opts.RequirePQ || !opts.AllowDowngrade || !opts.ApplyClusterCRD || !opts.AllowSharedNamespace || !opts.AllowSharedOperatorNamespace || opts.Timeout != 3*time.Second || opts.ChartImage != "chart" || opts.Deployment != "d" || opts.OperatorUser != "u" || opts.OperatorNamespace != "op" {
 		t.Fatal(opts)
 	}
-	if strings.Join(opts.Ports, "|") != "kafka|http" || strings.Join(opts.Services, "|") != "a|b" {
-		t.Fatal(opts.Ports, opts.Services)
+	if strings.Join(opts.Ports, "|") != "kafka|http" || strings.Join(opts.Services, "|") != "a|b" || strings.Join(opts.Secrets, "|") != "tls|acl" || strings.Join(opts.AllowedImages, "|") != "a|b" || strings.Join(opts.BrokerNamespaces, "|") != "b1|b2" || strings.Join(opts.TrustedSubjects, "|") != "s1|s2" {
+		t.Fatal(opts)
 	}
-	if _, err := ParseFloorJobArgs([]string{"--unknown"}); err == nil {
-		t.Fatal("an unknown flag must fail")
+	if opts.ServiceAnnotations["k"] != "v=w" || opts.ServiceAnnotations["x"] != "y,z" || opts.PodLabels["a"] != "b" || opts.PodLabels["c"] != "d" {
+		t.Fatal(opts.ServiceAnnotations, opts.PodLabels)
+	}
+	for _, bad := range [][]string{{"--unknown"}, {"--service-annotation=novalue"}, {"--service-annotation==v"}, {"--pod-labels=novalue"}} {
+		if _, err := ParseFloorJobArgs(bad); err == nil {
+			t.Fatal("must fail", bad)
+		}
+	}
+	var flags repeatedFlag
+	_ = flags.Set("a")
+	if flags.String() != "a" {
+		t.Fatal(flags.String())
 	}
 }

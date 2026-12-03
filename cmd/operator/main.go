@@ -97,6 +97,7 @@ func main() {
 }
 
 func runProxyTLSFloor(args []string) {
+	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 	opts, err := operator.ParseFloorJobArgs(args)
 	if err != nil {
 		setupLog.Error(err, "invalid proxy-tls-floor arguments")

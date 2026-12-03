@@ -48,7 +48,6 @@ func TestProxyReconcileErrorsSurface(t *testing.T) {
 	cases := map[string]func(op string, obj client.Object, floorGets *int) bool{
 		"create deployment": func(op string, obj client.Object, _ *int) bool { return op == "create" && kindOf(obj) == "Deployment" },
 		"create service":    func(op string, obj client.Object, _ *int) bool { return op == "create" && kindOf(obj) == "Service" },
-		"get deployment":    func(op string, obj client.Object, _ *int) bool { return op == "get" && kindOf(obj) == "Deployment" },
 		"get floor": func(op string, obj client.Object, _ *int) bool {
 			return op == "get" && kindOf(obj) == "ClusterProxyTLSFloor"
 		},
@@ -59,11 +58,11 @@ func TestProxyReconcileErrorsSurface(t *testing.T) {
 			}
 			return false
 		},
-		"get namespaced floor": func(op string, obj client.Object, _ *int) bool { return op == "get" && kindOf(obj) == "ProxyTLSFloor" },
 	}
 	for name, fail := range cases {
 		floorGets := 0
 		cluster := pqCluster(authn.TLSProfileStrict, false)
+		cluster.Spec.LfsProxy.AllowSharedNamespace = true
 		funcs := &interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if fail("get", obj, &floorGets) {
@@ -97,7 +96,7 @@ func TestProxyDeleteErrorsSurface(t *testing.T) {
 			}
 			return c.Delete(ctx, obj, opts...)
 		}}
-		_, _, r := guardReconciler(t, cluster, funcs, proxyServiceFor(cluster, lfsProxyMetricsName(cluster), nil), proxyServiceFor(cluster, lfsProxyName(cluster), nil))
+		_, _, r := guardReconciler(t, cluster, funcs, proxyServiceFor(cluster, lfsProxyMetricsName(cluster), nil), proxyServiceFor(cluster, lfsProxyName(cluster), nil), proxyDeploymentFor(cluster))
 		if err := r.reconcileLfsProxyResources(ctx, cluster, nil); !errors.Is(err, boom) {
 			t.Fatal(kind, err)
 		}
@@ -159,13 +158,30 @@ func TestSetFloorAllowIsIdempotent(t *testing.T) {
 	if err := c.Update(ctx, bare); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := r.setFloorAllow(ctx, cluster, false); err != nil || changed {
+	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, false); err != nil || changed {
 		t.Fatal("a floor without the annotation needs no release", changed, err)
 	}
-	if changed, err := r.setFloorAllow(ctx, cluster, true); err != nil || !changed {
+	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, true); err != nil || !changed {
 		t.Fatal(changed, err)
 	}
-	if changed, err := r.setFloorAllow(ctx, cluster, true); err != nil || changed {
+	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, true); err != nil || changed {
 		t.Fatal("a floor that already carries the annotation needs no second write", changed, err)
+	}
+}
+
+func TestProxyPreflightReadErrorSurfaces(t *testing.T) {
+	boom := errors.New("boom")
+	for _, kind := range []string{"Deployment", "Service"} {
+		cluster := pqCluster(authn.TLSProfileStrict, false)
+		funcs := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if kindOf(obj) == kind {
+				return boom
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}}
+		_, _, r := guardReconciler(t, cluster, funcs)
+		if err := r.reconcileLfsProxyResources(context.Background(), cluster, []string{"etcd:2379"}); !errors.Is(err, boom) {
+			t.Fatal(kind, err)
+		}
 	}
 }

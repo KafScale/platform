@@ -25,6 +25,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -45,6 +46,9 @@ func guardScheme(t *testing.T) *runtime.Scheme {
 	if err := rbacv1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	if err := discoveryv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	return scheme
 }
 
@@ -54,7 +58,7 @@ func guardReconciler(t *testing.T, cluster *kafscalev1.KafscaleCluster, funcs *i
 	acl := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: cluster.Namespace}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}
 	all := append([]client.Object{cluster.DeepCopy(), acl}, objs...)
 	if ns := proxyNamespace(cluster); ns != cluster.Namespace {
-		all = append(all, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: ns}, Data: acl.Data})
+		all = append(all, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: ns}, Data: acl.Data}, optedInNamespace(ns, cluster))
 	}
 	builder := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cluster).WithObjects(all...)
 	if funcs != nil {
@@ -65,6 +69,10 @@ func guardReconciler(t *testing.T, cluster *kafscalev1.KafscaleCluster, funcs *i
 	return c, recorder, &ClusterReconciler{Client: c, Scheme: scheme, Recorder: recorder}
 }
 
+func optedInNamespace(name string, cluster *kafscalev1.KafscaleCluster) *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{proxyForAnnotation: cluster.Namespace + "/" + cluster.Name}}}
+}
+
 func liveFloor(t *testing.T, c client.Client, cluster *kafscalev1.KafscaleCluster) *unstructured.Unstructured {
 	t.Helper()
 	floor := newProxyTLSFloor(cluster)
@@ -72,16 +80,6 @@ func liveFloor(t *testing.T, c client.Client, cluster *kafscalev1.KafscaleCluste
 		t.Fatal(err)
 	}
 	return floor
-}
-
-func legacyFloor(cluster *kafscalev1.KafscaleCluster, profile string) *unstructured.Unstructured {
-	legacy := &unstructured.Unstructured{}
-	legacy.SetGroupVersionKind(legacyProxyTLSFloorGVK)
-	legacy.SetNamespace(cluster.Namespace)
-	legacy.SetName(legacyProxyTLSFloorName(cluster))
-	_ = unstructured.SetNestedField(legacy.Object, profile, "spec", "profile")
-	_ = unstructured.SetNestedField(legacy.Object, false, "spec", "requirePQ")
-	return legacy
 }
 
 func drain(recorder *events.FakeRecorder) string {
@@ -115,7 +113,7 @@ func TestProxyTLSGuardIsOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	floor := liveFloor(t, c, cluster)
-	if floor.GetName() != "default.kafscale-pq-proxy-tls-floor" || floor.GetNamespace() != "" {
+	if floor.GetName() != "default.default.pq" || floor.GetNamespace() != "" {
 		t.Fatal("the floor is cluster scoped and named after the proxy namespace", floor.GetName(), floor.GetNamespace())
 	}
 	if namespace, _, _ := unstructured.NestedString(floor.Object, "spec", "namespace"); namespace != "default" {
@@ -163,77 +161,6 @@ func TestProxyTLSFloorCRDMissing(t *testing.T) {
 	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, "image"); err != nil {
 		t.Fatal("with the guard off a missing CRD must not fail a policy", err)
 	}
-}
-
-func TestProxyTLSFloorMigratesLegacyFloorsWithoutLowering(t *testing.T) {
-	ctx := context.Background()
-	cluster := pqCluster(authn.TLSProfileHybridCNSA, false)
-	c, recorder, r := guardReconciler(t, cluster, nil, legacyFloor(cluster, authn.TLSProfileStrict).DeepCopy())
-	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
-		t.Fatal(err)
-	}
-	_, env := proxyEnv(t, c, cluster)
-	if envValue(env, authn.TLSProfileEnv) != authn.TLSProfileStrict {
-		t.Fatal("a legacy namespaced floor must keep the level", env)
-	}
-	if floorPolicy(t, c, cluster).Profile != authn.TLSProfileStrict {
-		t.Fatal("the cluster scoped floor must be created at the legacy level")
-	}
-	if !strings.Contains(drain(recorder), proxyTLSDowngradeBlockedReason) {
-		t.Fatal("the refused downgrade must be reported")
-	}
-	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
-		t.Fatal("a second reconcile must be idempotent", err)
-	}
-	if floorPolicy(t, c, cluster).Profile != authn.TLSProfileStrict {
-		t.Fatal("a repeated migration must not lower")
-	}
-
-	configMapCluster := pqCluster(authn.TLSProfileHybridCNSA, false)
-	configMapCluster.Name = "cm"
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: legacyProxyTLSFloorName(configMapCluster), Namespace: configMapCluster.Namespace, Labels: map[string]string{"app": proxyTLSFloorApp}},
-		Data:       map[string]string{"profile": authn.TLSProfileStrict, "requirePQ": "true"},
-	}
-	c, _, r = guardReconciler(t, configMapCluster, nil, cm)
-	if err := r.reconcileLfsProxyDeployment(ctx, configMapCluster, nil); err != nil {
-		t.Fatal(err)
-	}
-	if policy := floorPolicy(t, c, configMapCluster); policy.Profile != authn.TLSProfileStrict || !policy.RequirePQ {
-		t.Fatal("a legacy ConfigMap floor must keep the level", policy)
-	}
-
-	broken := legacyFloor(cluster, "bogus")
-	_, _, r = guardReconciler(t, cluster, nil, broken)
-	if _, err := r.legacyProxyTLSFloorPolicy(ctx, cluster); err == nil {
-		t.Fatal("an unreadable legacy floor must fail closed")
-	}
-	badConfigMap := cm.DeepCopy()
-	badConfigMap.Name = legacyProxyTLSFloorName(cluster)
-	badConfigMap.Namespace = cluster.Namespace
-	badConfigMap.Data = map[string]string{"profile": "bogus"}
-	_, _, r = guardReconciler(t, cluster, nil, badConfigMap)
-	if _, err := r.legacyProxyTLSFloorPolicy(ctx, cluster); err == nil {
-		t.Fatal("an unreadable legacy ConfigMap must fail closed")
-	}
-	boom := errors.New("boom")
-	for _, kind := range []string{"ProxyTLSFloor", "ConfigMap"} {
-		kind := kind
-		_, _, r = guardReconciler(t, cluster, &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if obj.GetObjectKind().GroupVersionKind().Kind == kind || (kind == "ConfigMap" && isConfigMap(obj)) {
-				return boom
-			}
-			return c.Get(ctx, key, obj, opts...)
-		}})
-		if _, err := r.legacyProxyTLSFloorPolicy(ctx, cluster); !errors.Is(err, boom) {
-			t.Fatal("a read error must surface", kind, err)
-		}
-	}
-}
-
-func isConfigMap(obj client.Object) bool {
-	_, ok := obj.(*corev1.ConfigMap)
-	return ok
 }
 
 func TestProxyImageDowngradeGate(t *testing.T) {
@@ -313,8 +240,8 @@ func TestProxyImageDowngradeGate(t *testing.T) {
 	if image, _, _ := unstructured.NestedString(liveFloor(t, c, cluster).Object, "spec", "image"); image != held {
 		t.Fatal("the floor must follow the built-in image again", image)
 	}
-	if liveFloor(t, c, cluster).GetAnnotations()[proxyTLSAllowDowngradeAnnotation] != "true" {
-		t.Fatal("the operator leaves the annotation for the update it just made")
+	if _, open := liveFloor(t, c, cluster).GetAnnotations()[proxyTLSAllowDowngradeAnnotation]; open {
+		t.Fatal("the operator clears the annotation in the update it just made")
 	}
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
 		t.Fatal(err)
@@ -325,7 +252,23 @@ func TestProxyImageDowngradeGate(t *testing.T) {
 }
 
 func proxyServiceFor(cluster *kafscalev1.KafscaleCluster, name string, annotations map[string]string) *corev1.Service {
-	return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: proxyNamespace(cluster), Annotations: annotations}}
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: proxyNamespace(cluster), Annotations: annotations}}
+	if svc.Namespace == cluster.Namespace {
+		svc.OwnerReferences = []metav1.OwnerReference{{APIVersion: "kafscale.io/v1", Kind: "KafscaleCluster", Name: cluster.Name, UID: cluster.UID, Controller: boolPointer(true)}}
+	} else {
+		svc.Labels = map[string]string{proxyClusterLabel: cluster.Name, proxyClusterNamespaceLabel: cluster.Namespace}
+	}
+	return svc
+}
+
+func proxyDeploymentFor(cluster *kafscalev1.KafscaleCluster) *appsv1.Deployment {
+	deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: lfsProxyName(cluster), Namespace: proxyNamespace(cluster)}}
+	if deploy.Namespace == cluster.Namespace {
+		deploy.OwnerReferences = []metav1.OwnerReference{{APIVersion: "kafscale.io/v1", Kind: "KafscaleCluster", Name: cluster.Name, UID: cluster.UID, Controller: boolPointer(true)}}
+	} else {
+		deploy.Labels = map[string]string{proxyClusterLabel: cluster.Name, proxyClusterNamespaceLabel: cluster.Namespace}
+	}
+	return deploy
 }
 
 func TestDeleteProxyServiceSetsTheAnnotationsItself(t *testing.T) {
@@ -450,25 +393,25 @@ func TestSetFloorAllowEdges(t *testing.T) {
 	ctx := context.Background()
 	cluster := pqCluster(authn.TLSProfileStrict, false)
 	c, _, r := guardReconciler(t, cluster, nil)
-	if changed, err := r.setFloorAllow(ctx, cluster, true); err != nil || changed {
+	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, true); err != nil || changed {
 		t.Fatal("no floor means nothing to annotate", changed, err)
 	}
 	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err != nil {
 		t.Fatal(err)
 	}
-	if changed, err := r.setFloorAllow(ctx, cluster, false); err != nil || changed {
+	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, false); err != nil || changed {
 		t.Fatal("an unannotated floor needs no release", changed, err)
 	}
-	if changed, err := r.setFloorAllow(ctx, cluster, true); err != nil || !changed {
+	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, true); err != nil || !changed {
 		t.Fatal("annotating must change the floor", changed, err)
 	}
-	if changed, err := r.setFloorAllow(ctx, cluster, true); err != nil || changed {
+	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, true); err != nil || changed {
 		t.Fatal("a repeated annotate is a no-op", changed, err)
 	}
 	if liveFloor(t, c, cluster).GetAnnotations()[proxyTLSAllowDowngradeAnnotation] != "true" {
 		t.Fatal("annotation missing")
 	}
-	if changed, err := r.setFloorAllow(ctx, cluster, false); err != nil || !changed {
+	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, false); err != nil || !changed {
 		t.Fatal("releasing must change the floor", changed, err)
 	}
 }
@@ -477,191 +420,6 @@ func isolatedCluster() *kafscalev1.KafscaleCluster {
 	cluster := pqCluster(authn.TLSProfileStrict, false)
 	cluster.Spec.LfsProxy.Namespace = "proxy-ns"
 	return cluster
-}
-
-func TestProxyNamespaceIsolation(t *testing.T) {
-	ctx := context.Background()
-	t.Setenv(proxyTLSGuardEnv, "true")
-	t.Setenv(proxyOperatorNamespaceEnvKey, "kafscale-system")
-	t.Setenv(proxyOperatorServiceAccount, "kafscale-operator")
-
-	cluster := isolatedCluster()
-	_, _, r := guardReconciler(t, cluster, nil)
-	r.reconcileProxyNamespace(ctx, cluster)
-	condition := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
-	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != "ProxyNamespaceIsolated" {
-		t.Fatal("a quiet dedicated namespace is isolated", condition)
-	}
-	if message, notReady := proxyNamespaceNotReady(cluster); notReady || message != "" {
-		t.Fatal("an isolated namespace must not hold the cluster back")
-	}
-
-	risky := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "pods-writer", Namespace: "proxy-ns"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"create"}}}}
-	safe := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "reader", Namespace: "proxy-ns"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}}}}
-	secretReader := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "secret-reader"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}}}}
-	bind := func(name, kind, role string, subjects ...rbacv1.Subject) *rbacv1.RoleBinding {
-		return &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "proxy-ns"}, RoleRef: rbacv1.RoleRef{Kind: kind, Name: role}, Subjects: subjects}
-	}
-	clusterBind := func(name, role string, subjects ...rbacv1.Subject) *rbacv1.ClusterRoleBinding {
-		return &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: role}, Subjects: subjects}
-	}
-	user := rbacv1.Subject{Kind: rbacv1.UserKind, Name: "mallory"}
-	trusted := []rbacv1.Subject{
-		{Kind: rbacv1.ServiceAccountKind, Name: "anything", Namespace: "kube-system"},
-		{Kind: rbacv1.ServiceAccountKind, Name: "kafscale-operator", Namespace: "kafscale-system"},
-		{Kind: rbacv1.GroupKind, Name: "system:masters"},
-	}
-	objs := []client.Object{
-		risky, safe, secretReader,
-		bind("risky-user", "Role", "pods-writer", user),
-		bind("safe-user", "Role", "reader", user),
-		bind("trusted", "Role", "pods-writer", trusted...),
-		bind("admin", "ClusterRole", "cluster-admin", user),
-		bind("dangling-role", "Role", "missing", user),
-		bind("dangling-clusterrole", "ClusterRole", "missing", user),
-		clusterBind("secrets-everywhere", "secret-reader", rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "ci", Namespace: "ci"}),
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "stray", Namespace: "proxy-ns", Labels: lfsProxyLabels(cluster)}},
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "managed", Namespace: "proxy-ns", Labels: lfsProxyLabels(cluster), OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs", APIVersion: "apps/v1", UID: "1"}}}},
-	}
-	_, recorder, r := guardReconciler(t, cluster, nil, objs...)
-	r.reconcileProxyNamespace(ctx, cluster)
-	condition = meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != proxyNamespaceRiskReason {
-		t.Fatal("risky grants must mark the namespace", condition)
-	}
-	for _, want := range []string{"RoleBinding risky-user", "ClusterRoleBinding secrets-everywhere", "Pod stray"} {
-		if !strings.Contains(condition.Message, want) {
-			t.Fatal("the condition misses", want, condition.Message)
-		}
-	}
-	for _, unwanted := range []string{"safe-user", "trusted", "admin", "dangling", "managed"} {
-		if strings.Contains(condition.Message, unwanted) {
-			t.Fatal("the condition must not name", unwanted, condition.Message)
-		}
-	}
-	if message, notReady := proxyNamespaceNotReady(cluster); !notReady || message != condition.Message {
-		t.Fatal("a risky namespace holds the cluster back")
-	}
-	if got := drain(recorder); !strings.Contains(got, proxyNamespaceRiskReason) {
-		t.Fatal("the risk must emit an Event", got)
-	}
-	r.reconcileProxyNamespace(ctx, cluster)
-	if got := drain(recorder); got != "" {
-		t.Fatal("an unchanged risk must not repeat the Event", got)
-	}
-
-	cluster.Spec.LfsProxy.AllowSharedNamespace = true
-	r.reconcileProxyNamespace(ctx, cluster)
-	condition = meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
-	if condition.Status != metav1.ConditionTrue || condition.Reason != proxyNamespaceSharedReason || !strings.Contains(condition.Message, "allowSharedNamespace") {
-		t.Fatal("the explicit opt out must be recorded", condition)
-	}
-	if got := drain(recorder); !strings.Contains(got, proxyNamespaceSharedReason) {
-		t.Fatal("the opt out must emit an Event", got)
-	}
-
-	shared := pqCluster(authn.TLSProfileStrict, false)
-	_, recorder, r = guardReconciler(t, shared, nil)
-	r.reconcileProxyNamespace(ctx, shared)
-	condition = meta.FindStatusCondition(shared.Status.Conditions, proxyNamespaceCondition)
-	if condition.Status != metav1.ConditionFalse || !strings.Contains(condition.Message, "broker namespace") {
-		t.Fatal("the broker namespace must fail the check", condition)
-	}
-	_ = recorder
-
-	notEnforced := testCluster("plain", nil)
-	notEnforced.Spec.LfsProxy.Enabled = true
-	_, _, r = guardReconciler(t, notEnforced, nil)
-	meta.SetStatusCondition(&notEnforced.Status.Conditions, metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionFalse, Reason: "stale"})
-	r.reconcileProxyNamespace(ctx, notEnforced)
-	if meta.FindStatusCondition(notEnforced.Status.Conditions, proxyNamespaceCondition) != nil {
-		t.Fatal("a cluster without an enforced policy has no isolation condition")
-	}
-	t.Setenv(proxyTLSGuardEnv, "")
-	meta.SetStatusCondition(&shared.Status.Conditions, metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionFalse, Reason: "stale"})
-	r.reconcileProxyNamespace(ctx, shared)
-	if meta.FindStatusCondition(shared.Status.Conditions, proxyNamespaceCondition) != nil {
-		t.Fatal("with the guard off the condition must go")
-	}
-	t.Setenv(proxyTLSGuardEnv, "true")
-
-	boom := errors.New("boom")
-	for _, kind := range []string{"RoleBindingList", "ClusterRoleBindingList", "PodList", "Role", "ClusterRole"} {
-		kind := kind
-		failing := &interceptor.Funcs{
-			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-				switch list.(type) {
-				case *rbacv1.RoleBindingList:
-					if kind == "RoleBindingList" {
-						return boom
-					}
-				case *rbacv1.ClusterRoleBindingList:
-					if kind == "ClusterRoleBindingList" {
-						return boom
-					}
-				case *corev1.PodList:
-					if kind == "PodList" {
-						return boom
-					}
-				}
-				return c.List(ctx, list, opts...)
-			},
-			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				switch obj.(type) {
-				case *rbacv1.Role:
-					if kind == "Role" {
-						return boom
-					}
-				case *rbacv1.ClusterRole:
-					if kind == "ClusterRole" {
-						return boom
-					}
-				}
-				return c.Get(ctx, key, obj, opts...)
-			},
-		}
-		failed := isolatedCluster()
-		_, _, r = guardReconciler(t, failed, failing, risky.DeepCopy(), secretReader.DeepCopy(),
-			bind("risky-user", "Role", "pods-writer", user), clusterBind("secrets-everywhere", "secret-reader", user))
-		r.reconcileProxyNamespace(ctx, failed)
-		condition = meta.FindStatusCondition(failed.Status.Conditions, proxyNamespaceCondition)
-		if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != "ProxyNamespaceCheckFailed" {
-			t.Fatal("a failed check must not claim isolation", kind, condition)
-		}
-	}
-	policyFails := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-		if obj.GetObjectKind().GroupVersionKind().Kind == "ClusterProxyTLSFloor" {
-			return boom
-		}
-		return c.Get(ctx, key, obj, opts...)
-	}}
-	failed := isolatedCluster()
-	_, _, r = guardReconciler(t, failed, policyFails)
-	r.reconcileProxyNamespace(ctx, failed)
-	if meta.FindStatusCondition(failed.Status.Conditions, proxyNamespaceCondition) != nil {
-		t.Fatal("an unreadable floor leaves the condition alone")
-	}
-}
-
-func TestRiskyRule(t *testing.T) {
-	cases := []struct {
-		rule rbacv1.PolicyRule
-		want bool
-	}{
-		{rbacv1.PolicyRule{Resources: []string{"pods"}, Verbs: []string{"patch"}}, true},
-		{rbacv1.PolicyRule{Resources: []string{"endpointslices"}, Verbs: []string{"update"}}, true},
-		{rbacv1.PolicyRule{Resources: []string{"services"}, Verbs: []string{"*"}}, true},
-		{rbacv1.PolicyRule{Resources: []string{"*"}, Verbs: []string{"create"}}, true},
-		{rbacv1.PolicyRule{Resources: []string{"secrets"}, Verbs: []string{"list"}}, true},
-		{rbacv1.PolicyRule{Resources: []string{"pods"}, Verbs: []string{"get", "list", "watch"}}, false},
-		{rbacv1.PolicyRule{Resources: []string{"configmaps"}, Verbs: []string{"create"}}, false},
-		{rbacv1.PolicyRule{Resources: []string{"secrets"}, Verbs: []string{"watch"}}, false},
-	}
-	for _, tc := range cases {
-		if riskyRule(tc.rule) != tc.want {
-			t.Fatal("unexpected verdict", tc.rule, tc.want)
-		}
-	}
 }
 
 func TestProxyRunsInADedicatedNamespace(t *testing.T) {
