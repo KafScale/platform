@@ -438,6 +438,9 @@ func fillProxyTLSFloor(floor *unstructured.Unstructured, cluster *kafscalev1.Kaf
 }
 
 func lfsProxySecretNames(cluster *kafscalev1.KafscaleCluster) []string {
+	if proxyNamespace(cluster) == cluster.Namespace {
+		return []string{}
+	}
 	refs := []string{cluster.Spec.Security.IdentitySecretRef, cluster.Spec.Security.TLSSecretRef, cluster.Spec.Security.ACLSecretRef, cluster.Spec.S3.CredentialsSecretRef, cluster.Spec.LfsProxy.HTTP.APIKeySecretRef}
 	names := []string{}
 	seen := map[string]bool{}

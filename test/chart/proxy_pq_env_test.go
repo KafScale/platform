@@ -19,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -33,10 +34,9 @@ const (
 )
 
 var (
-	floorGVK     = schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ClusterProxyTLSFloor"}
-	legacyGVK    = schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"}
-	chartDir     = filepath.Join("..", "..", "deploy", "helm", "kafscale")
-	floorCRDPath = filepath.Join(chartDir, "files", "clusterproxytlsfloors-crd.yaml")
+	floorGVK = schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ClusterProxyTLSFloor"}
+	chartDir = filepath.Join("..", "..", "deploy", "helm", "kafscale")
+	crdDir   = filepath.Join("..", "..", "pkg", "operator", "crds")
 )
 
 type pqCluster struct {
@@ -141,17 +141,19 @@ func (p *pqCluster) apply(docs []*unstructured.Unstructured) error {
 
 func (p *pqCluster) activate(probe func() error, undo func()) {
 	p.t.Helper()
-	for deadline := time.Now().Add(40 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		err := probe()
-		if err != nil && policyDenied(err) {
-			return
+	var last error
+	err := wait.PollUntilContextTimeout(context.Background(), 250*time.Millisecond, 40*time.Second, true, func(context.Context) (bool, error) {
+		last = probe()
+		if last != nil && policyDenied(last) {
+			return true, nil
 		}
-		if err == nil && undo != nil {
+		if last == nil && undo != nil {
 			undo()
 		}
-		if time.Now().After(deadline) {
-			p.t.Fatal("the admission policy never became active", err)
-		}
+		return false, nil
+	})
+	if err != nil {
+		p.t.Fatal("the admission policy never became active", last)
 	}
 }
 
@@ -451,7 +453,7 @@ func renderDocsAllowEmpty(t *testing.T, showOnly string, extra ...string) []*uns
 	return docs
 }
 
-func (p *pqCluster) floorJob(extra ...string) error {
+func (p *pqCluster) floorJobOptions(extra ...string) operator.FloorJobOptions {
 	p.t.Helper()
 	for _, doc := range renderDocs(p.t, "templates/proxy-tls-floor-job.yaml", extra...) {
 		if doc.GetKind() != "Job" {
@@ -462,26 +464,24 @@ func (p *pqCluster) floorJob(extra ...string) error {
 		if len(rawArgs) == 0 || rawArgs[0] != "proxy-tls-floor" {
 			p.t.Fatal("the Job does not run the floor command", rawArgs)
 		}
-		args := []string{}
-		for _, arg := range rawArgs[1:] {
-			if strings.HasPrefix(arg, "--crd-file=") {
-				arg = "--crd-file=" + floorCRDPath
-			}
-			args = append(args, arg)
-		}
-		opts, err := operator.ParseFloorJobArgs(args)
+		opts, err := operator.ParseFloorJobArgs(rawArgs[1:])
 		if err != nil {
 			p.t.Fatal(err)
 		}
-		return operator.RunProxyTLSFloorJob(context.Background(), p.c, opts)
+		return opts
 	}
 	p.t.Fatal("the render has no floor Job")
-	return nil
+	return operator.FloorJobOptions{}
+}
+
+func (p *pqCluster) floorJob(extra ...string) error {
+	p.t.Helper()
+	return operator.RunProxyTLSFloorJob(context.Background(), p.c, p.floorJobOptions(extra...))
 }
 
 func (p *pqCluster) installFloorCRD() {
 	p.t.Helper()
-	if err := operator.RunProxyTLSFloorJob(context.Background(), p.c, operator.FloorJobOptions{CRDFile: floorCRDPath}); err != nil {
+	if err := operator.RunProxyTLSFloorJob(context.Background(), p.c, operator.FloorJobOptions{}); err != nil {
 		p.t.Fatal(err)
 	}
 }

@@ -292,7 +292,7 @@ spec:
       message: 'no Service in the proxy namespace may set externalIPs while a ClusterProxyTLSFloor is active, because externalIPs can intercept the proxy address'
     - expression: '!variables.floorActive || !has(object.spec.externalIPs) || !object.spec.externalIPs.exists(ip, ip in variables.protected)'
       message: 'no Service may set an externalIP that is a ClusterIP or load balancer address of a proxy Service while a ClusterProxyTLSFloor is active, because externalIPs can intercept the proxy address'
-    - expression: '!variables.floorActive || variables.trusted || !has(object.status) || !has(object.status.loadBalancer) || !has(object.status.loadBalancer.ingress) || !object.status.loadBalancer.ingress.exists(i, has(i.ip) && i.ip in variables.protected)'
+    - expression: '!variables.floorActive || variables.trusted || !(has(request.subResource) && request.subResource == "status") || !has(object.status) || !has(object.status.loadBalancer) || !has(object.status.loadBalancer.ingress) || !object.status.loadBalancer.ingress.exists(i, has(i.ip) && i.ip in variables.protected)'
       message: 'only the Kubernetes service and cloud controllers may put a proxy Service address into the load balancer status of a Service while a ClusterProxyTLSFloor is active; add other controllers with proxy.guard.trustedControllers'
     - expression: '!variables.selects || !variables.floorActive || variables.allow || variables.name in variables.names'
       message: 'only the proxy Service may select the proxy pods while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
@@ -322,7 +322,7 @@ spec:
     - expression: '!variables.isProxy || !variables.floorActive || variables.trusted'
       message: 'only the Kubernetes service and cloud controllers may write the status of the proxy Service while a ClusterProxyTLSFloor is active; add other controllers with proxy.guard.trustedControllers'
 ---
-{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-sts" $name) "paramRef" .paramRef "matchRes" .matchRes) }}
+{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-sts" $name) "paramRef" $svcRef "matchRes" .matchRes) }}
 ---
 {{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-eps" $name) "noParam" true) }}
   matchConstraints:

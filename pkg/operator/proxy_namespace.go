@@ -239,9 +239,6 @@ func (r *ClusterReconciler) deleteOwnedProxyObjects(ctx context.Context, cluster
 		if ref := metav1.GetControllerOf(obj); obj.GetNamespace() == cluster.Namespace && (ref == nil || ref.UID != cluster.UID) {
 			continue
 		}
-		if r.adoptable(cluster, obj) != nil {
-			continue
-		}
 		if svc, ok := obj.(*corev1.Service); ok {
 			if err := r.deleteServiceObject(ctx, cluster, svc, true); err != nil {
 				return err

@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -63,7 +64,7 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 	}
 	ctx := context.Background()
 	t.Setenv(proxyTLSGuardEnv, "true")
-	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{CRDFile: "../../deploy/helm/kafscale/files/clusterproxytlsfloors-crd.yaml", Timeout: time.Minute}); err != nil {
+	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{Timeout: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: "default"}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}); err != nil {
@@ -127,19 +128,14 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 	})
 	waitForPolicy := func(profile, requirePQ string) {
 		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); ; {
+		waitUntil(t, "proxy Deployment policy "+profile+" "+requirePQ, func() bool {
 			deployment := &appsv1.Deployment{}
-			if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: lfsProxyName(cluster)}, deployment); err == nil {
-				env := deployment.Spec.Template.Spec.Containers[0].Env
-				if envValue(env, authn.TLSProfileEnv) == profile && envValue(env, authn.TLSRequirePQEnv) == requirePQ {
-					return
-				}
+			if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: lfsProxyName(cluster)}, deployment); err != nil {
+				return false
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("proxy Deployment did not reach profile %q require_pq=%s", profile, requirePQ)
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+			env := deployment.Spec.Template.Spec.Containers[0].Env
+			return envValue(env, authn.TLSProfileEnv) == profile && envValue(env, authn.TLSRequirePQEnv) == requirePQ
+		})
 	}
 	waitForPolicy(authn.TLSProfileStrict, "true")
 
@@ -197,17 +193,22 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForPolicy(authn.TLSProfileStrict, "false")
-	for deadline := time.Now().Add(10 * time.Second); ; {
+	waitUntil(t, "blocked condition after recreate", func() bool {
 		var stored kafscalev1.KafscaleCluster
-		if err := c.Get(ctx, client.ObjectKeyFromObject(recreated), &stored); err == nil {
-			cond := meta.FindStatusCondition(stored.Status.Conditions, proxyTLSDowngradeBlockedCondition)
-			if cond != nil && cond.Status == metav1.ConditionTrue {
-				return
-			}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(recreated), &stored); err != nil {
+			return false
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("blocked condition not set after recreate")
-		}
-		time.Sleep(20 * time.Millisecond)
+		cond := meta.FindStatusCondition(stored.Status.Conditions, proxyTLSDowngradeBlockedCondition)
+		return cond != nil && cond.Status == metav1.ConditionTrue
+	})
+}
+
+func waitUntil(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	err := wait.PollUntilContextTimeout(context.Background(), 20*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
+		return done(), nil
+	})
+	if err != nil {
+		t.Fatal("timed out waiting for", what)
 	}
 }

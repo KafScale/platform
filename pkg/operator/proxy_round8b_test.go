@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -378,4 +377,3 @@ func wrapReconciler(t *testing.T, r *ClusterReconciler, funcs *interceptor.Funcs
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), *funcs)
 }
 
-var _ = appsv1.SchemeGroupVersion

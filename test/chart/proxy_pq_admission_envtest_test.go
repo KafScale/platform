@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
+	"github.com/KafScale/platform/v2/pkg/operator"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -187,9 +188,22 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 	})
 	assertAdmitted(t, "a Pod with proxy labels in another namespace", p.c.Create(ctx, elsewhere))
 
-	plain := podFromTemplate(t, deployment, "plain", map[string]string{"app": "x"})
-	mutateProxyContainer(plain, func(c map[string]any) { c["image"] = "busybox:1.36" })
+	plain := barePod(admissionNamespace, "plain", map[string]string{"app": "x"}, nil)
 	assertAdmitted(t, "an unlabelled Pod", p.c.Create(ctx, plain))
+	for name, pod := range secretUsers(admissionNamespace, "tls") {
+		assertDeniedWith(t, name, p.c.Create(ctx, pod), "only the proxy pods may use the Secrets")
+	}
+	assertAdmitted(t, "a Pod using another Secret", p.c.Create(ctx, secretUsers(admissionNamespace, "unrelated-secret")["a Pod mounting the Secret"]))
+	assertAdmitted(t, "a Pod using the Secret name in another namespace", p.c.Create(ctx, secretUsers("other", "identity")["a Pod mounting the Secret"]))
+	assertDeniedWith(t, "an ephemeral container reading the Secret", p.requestEphemeralWithSecret(admissionNamespace, "plain", "identity"), "only the proxy pods may use the Secrets")
+	named := podFromTemplate(t, deployment, "pq-kafscale-proxy-abc-12345", labels)
+	assertAdmitted(t, "a Pod named like a proxy replica", p.c.Create(ctx, named))
+	for _, sub := range []string{"exec", "attach"} {
+		assertDeniedWith(t, sub+" into a proxy Pod", p.connect(admissionNamespace, "pq-kafscale-proxy-abc-12345", sub), "exec and attach are not allowed")
+		if err := p.connect(admissionNamespace, "plain", sub); err == nil || policyDenied(err) {
+			t.Fatal(sub+" into another Pod must pass admission", err)
+		}
+	}
 	relabelled := p.get(podGVK, admissionNamespace, "plain")
 	relabelled.SetLabels(labels)
 	assertDenied(t, "adding the proxy labels to a weaker Pod", p.c.Update(ctx, relabelled))
@@ -220,9 +234,17 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 	assertDenied(t, "an externalName on the proxy Service", mutateService(func(s *unstructured.Unstructured) {
 		_ = unstructured.SetNestedField(s.Object, "evil.example.com", "spec", "externalName")
 	}))
-	assertDenied(t, "a cloud load balancer TLS annotation", mutateService(func(s *unstructured.Unstructured) {
-		s.SetAnnotations(map[string]string{"service.beta.kubernetes.io/aws-load-balancer-ssl-cert": "arn"})
+	for name, annotation := range map[string]string{
+		"a cloud load balancer TLS annotation":            "service.beta.kubernetes.io/aws-load-balancer-ssl-cert",
+		"a provider annotation the denylist did not know": "service.beta.kubernetes.io/azure-load-balancer-internal",
+		"an arbitrary annotation":                         "example.com/anything",
+	} {
+		assertDenied(t, name, mutateService(func(s *unstructured.Unstructured) { s.SetAnnotations(map[string]string{annotation: "x"}) }))
+	}
+	assertAdmitted(t, "the Helm and kubectl bookkeeping annotations", mutateService(func(s *unstructured.Unstructured) {
+		s.SetAnnotations(map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{}", "meta.helm.sh/release-name": "pq", "meta.helm.sh/release-namespace": admissionNamespace})
 	}))
+	assertAdmitted(t, "removing them again", mutateService(func(s *unstructured.Unstructured) { s.SetAnnotations(nil) }))
 	assertDenied(t, "an owner reference change", mutateService(func(s *unstructured.Unstructured) {
 		_ = unstructured.SetNestedSlice(s.Object, []any{map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": "u"}}, "metadata", "ownerReferences")
 	}))
@@ -237,6 +259,20 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 	assertDenied(t, "a status write by a user", statusWrite(ctx, p.c, service.GetName()))
 	assertAdmitted(t, "a status write by the service controller", statusWrite(ctx, p.as(trustedServiceController), service.GetName()))
 
+	record := p.floorJobOptions(strict...)
+	record.AllowSharedNamespace = true
+	if err := operator.RunProxyTLSFloorJob(ctx, p.c, record); err != nil {
+		t.Fatal("the Job records the Service addresses", err)
+	}
+	protected, _, _ := unstructured.NestedStringSlice(p.floor().Object, "spec", "protectedIPs")
+	if len(protected) == 0 {
+		t.Fatal("the floor must list the proxy Service addresses", p.floor().Object["spec"])
+	}
+	assertDeniedWith(t, "externalIPs naming a protected address in another namespace", p.c.Create(ctx, func() *unstructured.Unstructured {
+		svc := serviceObject("other", "intercept", map[string]string{"app": "x"}, int64(9092))
+		_ = unstructured.SetNestedStringSlice(svc.Object, []string{protected[0]}, "spec", "externalIPs")
+		return svc
+	}()), "externalIP")
 	assertDenied(t, "a manual EndpointSlice for the proxy Service", p.c.Create(ctx, endpointSlice(admissionNamespace, "manual", service.GetName())))
 	assertAdmitted(t, "an EndpointSlice by the endpointslice controller", p.as(trustedEndpointController).Create(ctx, endpointSlice(admissionNamespace, "managed", service.GetName())))
 	assertAdmitted(t, "an EndpointSlice of another Service", p.c.Create(ctx, endpointSlice(admissionNamespace, "broker", "broker")))
@@ -255,6 +291,12 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 		t.Fatal("the floor namespace must be immutable", err)
 	}
 	assertDenied(t, "a label change on the floor", p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(map[string]string{"x": "y"}) }))
+	assertDenied(t, "dropping the protected Secrets", p.setFloor(func(f *unstructured.Unstructured) {
+		_ = unstructured.SetNestedStringSlice(f.Object, []string{}, "spec", "secrets")
+	}))
+	assertDenied(t, "changing the Service annotations", p.setFloor(func(f *unstructured.Unstructured) {
+		_ = unstructured.SetNestedStringMap(f.Object, map[string]string{"service.beta.kubernetes.io/x": "y"}, "spec", "serviceAnnotations")
+	}))
 	assertDenied(t, "an annotation add together with a lowering", p.setFloor(func(f *unstructured.Unstructured) {
 		f.SetAnnotations(map[string]string{allowAnnotation: "true", "helm.sh/resource-policy": "keep"})
 		_ = unstructured.SetNestedField(f.Object, "", "spec", "profile")
@@ -284,4 +326,5 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 		t.Fatal("a proxy Deployment must be denied while the floor is missing", err)
 	}
 	assertAdmitted(t, "an unrelated Deployment while the floor is missing", p.c.Create(ctx, brokerDeployment(admissionNamespace, "broker")))
+	assertDenied(t, "a manual EndpointSlice while the floor is missing", p.c.Create(ctx, endpointSlice(admissionNamespace, "manual-late", service.GetName())))
 }

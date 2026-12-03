@@ -233,7 +233,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 			job = doc
 		}
 	}
-	for _, want := range []string{"helm.sh/hook: pre-install,pre-upgrade", "- proxy-tls-floor", "--crd-file=/crd/clusterproxytlsfloors.yaml", "--floor-name=default.pq", "--namespace=default", "--profile=pq-strict", "--require-pq=false", "--ports=kafka", "--services=pq-kafscale-proxy", "--legacy-name=pq-proxy-tls-floor", "runAsNonRoot: true"} {
+	for _, want := range []string{"helm.sh/hook: pre-install,pre-upgrade", "- proxy-tls-floor", "--floor-name=default.pq", "--namespace=default", "--profile=pq-strict", "--require-pq=false", "--ports=kafka", "--services=pq-kafscale-proxy", "--chart-image=", "--deployment=pq-kafscale-proxy", "--pod-labels=", "runAsNonRoot: true"} {
 		if !strings.Contains(job, want) {
 			t.Fatal("the floor Job misses", want, job)
 		}
@@ -246,7 +246,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 			t.Fatal("the floor Job must not delete", doc)
 		}
 	}
-	for _, want := range []string{`verbs: ["get", "create", "update"]`, "customresourcedefinitions", "clusterproxytlsfloors"} {
+	for _, want := range []string{`verbs: ["get", "update"]`, `verbs: ["create"]`, `resourceNames: ["clusterproxytlsfloors.kafscale.io"]`, `resourceNames: ["default.pq"]`, "customresourcedefinitions", "clusterproxytlsfloors", "hook-failed"} {
 		if !strings.Contains(out, want) {
 			t.Fatal("the floor Job RBAC misses", want)
 		}
@@ -257,8 +257,8 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if !strings.Contains(deploymentVAP, `resourceNames: ["pq-kafscale-proxy"]`) || !strings.Contains(deploymentVAP, `object.metadata.name == "pq-kafscale-proxy"`) || strings.Contains(deploymentVAP, "objectSelector") {
 		t.Fatal("the Deployment policy must match only the proxy Deployment by name, so that other Deployments never wait on the floor")
 	}
-	if strings.Count(out, "parameterNotFoundAction: Allow") != 2 || !strings.Contains(out, "proxy-tls-net") || !strings.Contains(out, "proxy-tls-eps") {
-		t.Fatal("only the Service wide guards and the endpoint guards may allow a missing floor")
+	if strings.Count(out, "parameterNotFoundAction: Allow") != 3 || !strings.Contains(out, "proxy-tls-net") || !strings.Contains(out, "proxy-tls-sec") || !strings.Contains(out, "proxy-tls-exec") {
+		t.Fatal("only the Service wide, Secret and exec guards, which cannot be narrowed, may allow a missing floor")
 	}
 	if strings.Count(out, "objectSelector:") != 2 && !strings.Contains(out, `app.kubernetes.io/component: proxy`) {
 		t.Fatal("the Pod policies must select the proxy labels before they need the floor")
@@ -274,7 +274,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if strings.Contains(floorVAP, "namespaceObject") || !strings.Contains(floorVAP, "variables.oldAllow && variables.oldRank == 0") || strings.Contains(out, "delete the bindings") {
 		t.Fatal("the floor may be deleted only after it was lowered to no policy under the annotation", floorVAP)
 	}
-	for _, want := range []string{"pq-proxy-tls-pod", "pq-proxy-tls-eph", "pq-proxy-tls-svc", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `"/var/run/secrets/kubernetes.io/serviceaccount"`, `{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "pq", "app.kubernetes.io/name": "kafscale-proxy"}`, "string(p.targetPort) in params.spec.ports", "pq-proxy-tls-eps", "pq-proxy-tls-sts", "pq-proxy-tls-net", `resources: ["endpointslices"]`, `resources: ["endpoints"]`, `resources: ["services/status"]`, "externalIPs", "aws-load-balancer-ssl-", "oldOwners == variables.newOwners", "variables.oldMine", "system:serviceaccount:kube-system:endpointslice-controller"} {
+	for _, want := range []string{"pq-proxy-tls-pod", "pq-proxy-tls-eph", "pq-proxy-tls-svc", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `"/var/run/secrets/kubernetes.io/serviceaccount"`, `{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "pq", "app.kubernetes.io/name": "kafscale-proxy"}`, "string(p.targetPort) in params.spec.ports", "pq-proxy-tls-eps", "pq-proxy-tls-sts", "pq-proxy-tls-net", `resources: ["endpointslices"]`, `resources: ["endpoints"]`, `resources: ["services/status"]`, "externalIPs", "variables.exemptAnnotations", "pq-proxy-tls-sec", "pq-proxy-tls-exec", "variables.floorAnnotations", "params.spec.protectedIPs", "oldOwners == variables.newOwners", "variables.oldMine", "system:serviceaccount:kube-system:endpointslice-controller"} {
 		if !strings.Contains(out, want) {
 			t.Fatal("the Helm policies miss", want)
 		}
@@ -325,7 +325,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 }
 
 func TestProxyTLSFloorCRD(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "helm", "kafscale", "files", "clusterproxytlsfloors-crd.yaml"))
+	data, err := os.ReadFile(filepath.Join(crdDir, "clusterproxytlsfloors.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,13 +373,18 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{"app: kafscale-proxy-tls-floor", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
+	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
 		if !strings.Contains(out, want) {
 			t.Fatal("operator guards miss", want)
 		}
 	}
-	if strings.Count(out, "parameterNotFoundAction: Allow") != 2 {
-		t.Fatal("only the Service wide and endpoint guards may allow a missing floor")
+	if strings.Count(out, "parameterNotFoundAction: Allow") != 5 {
+		t.Fatal("only the guards that cannot be narrowed to a proxy label may allow a missing floor")
+	}
+	for _, doc := range strings.Split(out, "\n---\n") {
+		if strings.Contains(doc, "kind: ValidatingAdmissionPolicy\n") && (strings.Contains(doc, "operator-proxy-svc\n") || strings.Contains(doc, "operator-proxy-sts\n")) && strings.Contains(doc, "objectSelector") {
+			t.Fatal("the operator Service policies must not depend on a label the writer controls", doc)
+		}
 	}
 	if !strings.Contains(out, "system:serviceaccount:kube-system:generic-garbage-collector") || !strings.Contains(out, `oldObject.metadata.ownerReferences.filter(o, has(o.controller) && o.controller)[0].kind == "KafscaleCluster"`) {
 		t.Fatal("the garbage collector exemption must need the cluster as the sole controller owner")
@@ -447,7 +452,7 @@ func TestOperatorGuardRendersCRDOnlyJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	if !strings.Contains(out, "--crd-file=/crd/clusterproxytlsfloors.yaml") || strings.Contains(out, "--floor-name=") || !strings.Contains(out, "helm.sh/hook: pre-install,pre-upgrade") {
+	if !strings.Contains(out, "--apply-cluster-crd") || !strings.Contains(out, "--operator-namespace=default") || strings.Contains(out, "--floor-name=") || !strings.Contains(out, "helm.sh/hook: pre-install,pre-upgrade") {
 		t.Fatal("the operator guard needs the CRD from the hook Job and no Helm floor", out)
 	}
 }
