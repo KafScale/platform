@@ -116,6 +116,8 @@ spec:
               value: "true"
 {{- end }}
 {{- end }}
+            - name: KAFSCALE_OPERATOR_BROKER_TERMINATION_GRACE_SECONDS
+              value: "{{ .Values.operator.brokerTerminationGracePeriodSeconds }}"
             - name: KAFSCALE_OPERATOR_ETCD_REPLICAS
               value: "{{ .Values.operator.etcdReplicas }}"
 {{- if .Values.operator.etcdStorageSize }}

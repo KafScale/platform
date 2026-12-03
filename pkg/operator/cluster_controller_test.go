@@ -325,3 +325,53 @@ func TestReconcileBrokerReadiness(t *testing.T) {
 		}
 	}
 }
+
+func TestBrokerTerminationGraceSeconds(t *testing.T) {
+	cases := map[string]int64{"": 60, "abc": 60, "0": 60, "-5": 60, "30": 60, "31": 31, "90": 90, " 120 ": 120}
+	for value, want := range cases {
+		t.Setenv(operatorBrokerTerminationGraceEnv, value)
+		if got := brokerTerminationGraceSeconds(); got != want {
+			t.Fatalf("value %q gave %d, want %d", value, got, want)
+		}
+		if flush := brokerShutdownFlushSeconds(); flush != want-brokerShutdownReserveSeconds || flush < 1 {
+			t.Fatalf("value %q gave flush budget %d", value, flush)
+		}
+	}
+}
+
+func TestReconcileBrokerSetsTerminationGracePeriod(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		env   string
+		grace int64
+		flush string
+	}{
+		{"", 60, "30"},
+		{"90", 90, "60"},
+	} {
+		t.Setenv(operatorBrokerTerminationGraceEnv, tc.env)
+		cluster := &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: "grace", Namespace: "default"}}
+		scheme := testScheme(t)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
+		r := &ClusterReconciler{Client: c, Scheme: scheme}
+		if err := r.reconcileBrokerDeployment(ctx, cluster, []string{"http://etcd:2379"}); err != nil {
+			t.Fatal(err)
+		}
+		var sts appsv1.StatefulSet
+		if err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: "grace-broker"}, &sts); err != nil {
+			t.Fatal(err)
+		}
+		if g := sts.Spec.Template.Spec.TerminationGracePeriodSeconds; g == nil || *g != tc.grace {
+			t.Fatalf("env %q: grace period %v, want %d", tc.env, g, tc.grace)
+		}
+		flush := ""
+		for _, env := range sts.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == brokerShutdownFlushEnv {
+				flush = env.Value
+			}
+		}
+		if flush != tc.flush {
+			t.Fatalf("env %q: flush budget %q, want %q", tc.env, flush, tc.flush)
+		}
+	}
+}
