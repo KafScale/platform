@@ -190,6 +190,8 @@ Limits:
 | `KAFSCALE_PROXY_TLS_MAX_HANDSHAKES_PER_IP` | Proxy | `maxHandshakesPerIP` | 8 | Pending connections per source IP, 1 to 60000 |
 | `KAFSCALE_PROXY_TLS_HANDSHAKE_TIMEOUT_MS` | Proxy | `handshakeTimeoutMs` | 1000 | Total handshake deadline in ms, 1 to 60000. In Helm, 0 or an empty value uses the default. |
 | `KAFSCALE_PROXY_TLS_HANDSHAKE_QUEUE_MS` | Proxy | `handshakeQueueMs` | 100 | Wait for a handshake slot in ms, 1 to 60000 |
+| `KAFSCALE_PROXY_TLS_REQUIRE_PQ` | Proxy | `proxy.tls.pq.requirePQ` / `spec.proxy.tls.pq.requirePQ` | false | See [Post-quantum key exchange](#post-quantum-key-exchange) |
+| `KAFSCALE_PROXY_TLS_PROFILE` | Proxy | `proxy.tls.pq.profile` / `spec.proxy.tls.pq.profile` | empty | See [Post-quantum key exchange](#post-quantum-key-exchange) |
 
 Helm values live under `proxy.security`. CRD fields live under `spec.security`.
 
@@ -199,6 +201,108 @@ How the settings combine:
 - mTLS needs the client CA and principal mapping files, plus the forwarding key.
 - Invalid or incomplete configuration fails startup.
 - TLS 1.3 is required.
+
+## Post-quantum key exchange
+
+Since Go 1.24, the proxy's TLS listeners use the hybrid post-quantum key exchange X25519MLKEM768 by default with every client that offers it.
+Clients that do not offer it fall back to a classical group such as X25519.
+This covers the Kafka listener and the LFS HTTPS listener.
+
+What this does not cover:
+
+- Only the key exchange is post-quantum. Certificates and signatures stay classical (RSA, ECDSA or Ed25519) unless you install an ML-DSA certificate, so the server identity is not quantum resistant.
+- Do not describe a KafScale deployment as quantum resistant on the strength of these settings.
+- Proxy-to-broker traffic stays plaintext inside the cluster, as described in [Trust boundary](#trust-boundary-and-what-is-not-covered).
+
+### Settings
+
+| Environment variable | Helm value | CRD field | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `KAFSCALE_PROXY_TLS_REQUIRE_PQ` | `proxy.tls.pq.requirePQ` | `spec.proxy.tls.pq.requirePQ` | false | Reject handshakes that do not negotiate an ML-KEM group |
+| `KAFSCALE_PROXY_TLS_PROFILE` | `proxy.tls.pq.profile` | `spec.proxy.tls.pq.profile` | empty | Key exchange profile, see the table below |
+| none | `proxy.tls.pq.allowDowngrade` | `spec.proxy.tls.pq.allowDowngrade` | false | Allow one change to a weaker setting |
+
+| Profile | Key exchange | TLS version | Notes |
+| --- | --- | --- | --- |
+| empty (default) | Go default list, X25519MLKEM768 first | Listener default | The proxy never sets `CurvePreferences`. Classical clients still connect unless `requirePQ` is true. |
+| `hybrid-cnsa` | SecP384r1MLKEM1024 only | 1.3 only | CNSA 2.0 style: a hybrid of P-384 and ML-KEM-1024. Go 1.26 and later clients offer it by default. |
+| `pq-strict` | ML-KEM-1024 only, no classical part | 1.3 only | Follows the key exchange of draft-becker-cnsa2-tls-profile-06. Clients must offer `MLKEM1024` explicitly, for example Go 1.27 with `CurvePreferences: []tls.CurveID{tls.MLKEM1024}`. |
+
+Limits of `pq-strict`:
+
+- AES-256 is not enforced. Go fixes the TLS 1.3 cipher suites and picks TLS_AES_128_GCM_SHA256 when the client offers it, so AES-128 may be negotiated. The proxy logs a WARN about this at startup and counts every such session as `weak_suite`. It does not reject them.
+- CNSA 2.0 requires AES-256, so the name `cnsa2` is reserved until Go can enforce AES-256.
+- CNSA 2.0 also requires ML-DSA-87 certificates. Issuing and installing them is the admin's job, through the same `tlsSecretRef` Secret. Check that every client can verify ML-DSA certificates before you switch.
+
+How the settings combine:
+
+- With `requirePQ` true or any profile set, a client that offers no accepted group is rejected during the handshake.
+- A profile also sets TLS 1.3 as the minimum on both listeners.
+- Building the proxy needs Go 1.27, which added ML-KEM-1024 to `crypto/tls`. Release images use Go 1.27.4.
+
+### Logs and metrics
+
+The proxy health port serves these counters on `/metrics` when the Kafka listener or the LFS HTTPS listener uses TLS.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `kafscale_proxy_tls_handshakes_total` | `group` | Completed handshakes by negotiated key exchange group |
+| `kafscale_proxy_tls_weak_total` | `reason` | Accepted sessions or certificates with weaker cryptography |
+| `kafscale_proxy_tls_rejected_total` | `reason` | Handshakes rejected by `requirePQ` or a profile |
+
+`kafscale_proxy_tls_weak_total` reasons. Each one also logs a WARN:
+
+- `classical_kex`: the group is not an ML-KEM hybrid or ML-KEM. With `requirePQ` or a profile this is rejected instead.
+- `classical_cert`: the leaf certificate signature is not ML-DSA. Logged and counted once per certificate, for server and client certificates, not per connection.
+- `old_tls`: the session uses TLS 1.2. Only the LFS HTTPS listener allows TLS 1.2, and only without a profile.
+- `weak_suite`: a profile is set and the cipher suite is not AES-256.
+
+`kafscale_proxy_tls_rejected_total` reasons are `classical_fallback` (the client offered no ML-KEM group) and `profile_mismatch` (the client offered ML-KEM groups, but not the one the profile requires).
+
+Each handshake also logs `negotiated_group` and `pq=true` or `pq=false` at info level.
+All of these logs are rate limited to one line per minute for each listener and reason or group, with a `suppressed` count.
+At startup, a profile with an RSA, ECDSA or Ed25519 server certificate logs a WARN that the certificate is classical.
+
+### Fail closed
+
+The proxy refuses to start when:
+
+- `KAFSCALE_PROXY_TLS_PROFILE` or `KAFSCALE_PROXY_TLS_REQUIRE_PQ` has an unknown value.
+- Either one is set but the proxy has no TLS listener.
+- A startup self test cannot complete a handshake that meets the policy, for example a build that lacks ML-KEM-1024.
+
+### Operator-managed proxy
+
+Set the policy on the cluster. It needs `spec.security.tlsSecretRef`.
+
+```yaml
+spec:
+  proxy:
+    tls:
+      pq:
+        requirePQ: true
+        profile: hybrid-cnsa
+```
+
+- The operator renders the proxy environment from `spec.proxy.tls.pq` on every reconcile. A `kubectl edit` of the Deployment environment is put back on the next reconcile, and recreated pods use the operator-owned template.
+- Whenever the Deployment environment does not match the spec, after a manual edit or a stricter spec, the operator logs it and emits a `ProxyTLSPolicyRestored` Event.
+- The API server rejects a downgrade, from `pq-strict` to `hybrid-cnsa` to empty, or `requirePQ` from true to false, unless `allowDowngrade` is true in the same update. Removing `spec.proxy.tls.pq` counts as a downgrade.
+- When a downgrade goes through, the operator logs it and emits a Warning Event with reason `ProxyTLSDowngrade` on the cluster.
+- Set `allowDowngrade` back to false right after the change, so the next downgrade needs a deliberate step again.
+- Apply the updated CRD before you set these fields. Helm does not upgrade schemas from `crds/`. The operator also needs `create` on `events.k8s.io` events, which the chart's ClusterRole grants.
+
+```bash
+kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"proxy":{"tls":{"pq":{"profile":"hybrid-cnsa","allowDowngrade":true}}}}}'
+kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+```
+
+### Standalone Helm proxy
+
+Set `proxy.tls.pq.requirePQ` and `proxy.tls.pq.profile`. They need `proxy.security.tlsSecretRef`.
+
+- This proxy is not managed by the operator, so `helm upgrade` is what restores a hand-edited environment.
+- `helm upgrade` and `helm install` refuse a change that weakens the running proxy unless `proxy.tls.pq.allowDowngrade=true`. The check reads the live Deployment, so it does not run under `helm template`.
+- Set `allowDowngrade` back to false in your values after the upgrade.
 
 ## Rotation and reload
 
