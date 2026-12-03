@@ -36,29 +36,6 @@
 {{- $deployName := include "kafscale.componentName" (dict "root" . "component" "proxy") }}
 {{- $vapName := include "kafscale.proxyTLSPolicyName" . }}
 {{- $proxyImage := printf "%s:%s" .Values.proxy.image.repository (ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest) }}
-apiVersion: kafscale.io/v1
-kind: ClusterProxyTLSFloor
-metadata:
-  name: {{ $floorName }}
-  labels:
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/part-of: kafscale
-    app.kubernetes.io/component: proxy-tls-floor
-  annotations:
-    helm.sh/resource-policy: keep
-{{- if $pqAllowDowngrade }}
-    kafscale.io/pq-allow-downgrade: "true"
-{{- end }}
-spec:
-  namespace: {{ $proxyNamespace | quote }}
-  profile: {{ $pqProfile | quote }}
-  requirePQ: {{ $pqRequire }}
-  image: {{ $proxyImage | quote }}
-  ports:
-    - kafka
-  serviceType: {{ .Values.proxy.service.type | quote }}
-  services:
-    - {{ $deployName | quote }}
 {{- $selector := fromYaml (include "kafscale.componentSelectorLabels" (dict "root" . "component" "proxy")) }}
 {{- $selectorCEL := include "kafscale.pq.celMap" $selector }}
 {{- $deployMounts := `["/etc/kafscale/security/acl", "/etc/kafscale/security/tls", "/etc/kafscale/security/identity", "/tmp"]` }}

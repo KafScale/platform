@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
+	"github.com/KafScale/platform/v2/pkg/operator"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -35,7 +36,7 @@ var (
 	floorGVK     = schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ClusterProxyTLSFloor"}
 	legacyGVK    = schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"}
 	chartDir     = filepath.Join("..", "..", "deploy", "helm", "kafscale")
-	floorCRDPath = filepath.Join(chartDir, "templates", "clusterproxytlsfloors-crd.yaml")
+	floorCRDPath = filepath.Join(chartDir, "files", "clusterproxytlsfloors-crd.yaml")
 )
 
 type pqCluster struct {
@@ -448,4 +449,39 @@ func renderDocsAllowEmpty(t *testing.T, showOnly string, extra ...string) []*uns
 		}
 	}
 	return docs
+}
+
+func (p *pqCluster) floorJob(extra ...string) error {
+	p.t.Helper()
+	for _, doc := range renderDocs(p.t, "templates/proxy-tls-floor-job.yaml", extra...) {
+		if doc.GetKind() != "Job" {
+			continue
+		}
+		containers, _, _ := unstructured.NestedSlice(doc.Object, "spec", "template", "spec", "containers")
+		rawArgs, _, _ := unstructured.NestedStringSlice(containers[0].(map[string]any), "args")
+		if len(rawArgs) == 0 || rawArgs[0] != "proxy-tls-floor" {
+			p.t.Fatal("the Job does not run the floor command", rawArgs)
+		}
+		args := []string{}
+		for _, arg := range rawArgs[1:] {
+			if strings.HasPrefix(arg, "--crd-file=") {
+				arg = "--crd-file=" + floorCRDPath
+			}
+			args = append(args, arg)
+		}
+		opts, err := operator.ParseFloorJobArgs(args)
+		if err != nil {
+			p.t.Fatal(err)
+		}
+		return operator.RunProxyTLSFloorJob(context.Background(), p.c, opts)
+	}
+	p.t.Fatal("the render has no floor Job")
+	return nil
+}
+
+func (p *pqCluster) installFloorCRD() {
+	p.t.Helper()
+	if err := operator.RunProxyTLSFloorJob(context.Background(), p.c, operator.FloorJobOptions{CRDFile: floorCRDPath}); err != nil {
+		p.t.Fatal(err)
+	}
 }

@@ -77,22 +77,17 @@ func exerciseBrokerScaling(t *testing.T, p *pqCluster, brokerNamespace, state st
 }
 
 func TestProxyPQBrokerScalingIsNeverBlocked(t *testing.T) {
-	p := startPQCluster(t, floorCRDPath)
+	p := startPQCluster(t)
+	p.installFloorCRD()
 	ctx := context.Background()
 	p.namespace(admissionNamespace)
 	p.namespace("brokers")
 	strict := []string{"--set", "proxy.tls.pq.profile=" + authn.TLSProfileStrict}
 	admission := renderDocs(t, "templates/proxy-tls-admission.yaml", strict...)
 	guard := renderDocs(t, "templates/operator-tls-floor-guard.yaml", "--set", "operator.proxyTLSFloorGuard.enabled=true")
-	var withoutFloor []*unstructured.Unstructured
-	for _, doc := range admission {
-		if doc.GetKind() != "ClusterProxyTLSFloor" {
-			withoutFloor = append(withoutFloor, doc)
-		}
-	}
 	proxyDeployment := renderDocs(t, "templates/proxy-deployment.yaml", strict...)[0]
 	assertAdmitted(t, "the proxy Deployment of an existing install", p.c.Create(ctx, proxyDeployment.DeepCopy()))
-	if err := p.apply(withoutFloor); err != nil {
+	if err := p.apply(admission); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.apply(guard); err != nil {
@@ -107,7 +102,7 @@ func TestProxyPQBrokerScalingIsNeverBlocked(t *testing.T) {
 		return scaleTo(ctx, p.c, deploymentGVK, admissionNamespace, proxyDeployment.GetName(), 0)
 	}())
 
-	if err := p.apply(admission); err != nil {
+	if err := p.floorJob(strict...); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.c.Create(ctx, operatorFloor("demo", authn.TLSProfileStrict)); err == nil {

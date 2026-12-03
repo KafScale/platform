@@ -222,35 +222,34 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if strings.Contains(out, "kafscale.io/pq-allow-downgrade:") {
 		t.Fatal("allow-downgrade annotation rendered by default")
 	}
-	var floor struct {
-		Metadata struct {
-			Annotations map[string]string `json:"annotations"`
-		} `json:"metadata"`
-		Spec struct {
-			Profile   string `json:"profile"`
-			RequirePQ bool   `json:"requirePQ"`
-		} `json:"spec"`
-	}
-	seenFloor := false
-	var deploymentVAP, floorVAP string
+	var deploymentVAP, floorVAP, job string
 	for _, doc := range strings.Split(out, "\n---\n") {
 		switch {
 		case strings.Contains(doc, "kind: ValidatingAdmissionPolicy\n") && strings.Contains(doc, "-dep"):
 			deploymentVAP = doc
 		case strings.Contains(doc, "kind: ValidatingAdmissionPolicy\n") && strings.Contains(doc, "-floor"):
 			floorVAP = doc
-		case strings.Contains(doc, "kind: ClusterProxyTLSFloor"):
-			if err := yaml.Unmarshal([]byte(doc), &floor); err != nil {
-				t.Fatal(err)
-			}
-			seenFloor = true
+		case strings.Contains(doc, "kind: Job\n"):
+			job = doc
 		}
 	}
-	if !seenFloor || floor.Spec.Profile != authn.TLSProfileStrict || floor.Spec.RequirePQ || floor.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
-		t.Fatal("ClusterProxyTLSFloor not rendered", floor)
+	for _, want := range []string{"helm.sh/hook: pre-install,pre-upgrade", "- proxy-tls-floor", "--crd-file=/crd/clusterproxytlsfloors.yaml", "--floor-name=default.pq", "--namespace=default", "--profile=pq-strict", "--require-pq=false", "--ports=kafka", "--services=pq-kafscale-proxy", "--legacy-name=pq-proxy-tls-floor", "runAsNonRoot: true"} {
+		if !strings.Contains(job, want) {
+			t.Fatal("the floor Job misses", want, job)
+		}
 	}
-	if strings.Contains(out, "kind: ConfigMap\nmetadata:\n  name: pq-proxy-tls-floor") {
-		t.Fatal("the floor must be a ClusterProxyTLSFloor, not a ConfigMap")
+	if strings.Contains(job, "--allow-downgrade") || strings.Contains(out, "kind: ClusterProxyTLSFloor\nmetadata:") {
+		t.Fatal("the floor is applied by the hook Job, not rendered, and is not annotated by default")
+	}
+	for _, doc := range strings.Split(out, "\n---\n") {
+		if strings.Contains(doc, "kind: ClusterRole\n") && strings.Contains(doc, "helm.sh/hook:") && (strings.Contains(doc, "delete") && !strings.Contains(doc, "hook-delete-policy") || strings.Contains(doc, `"delete"`)) {
+			t.Fatal("the floor Job must not delete", doc)
+		}
+	}
+	for _, want := range []string{`verbs: ["get", "create", "update"]`, "customresourcedefinitions", "clusterproxytlsfloors"} {
+		if !strings.Contains(out, want) {
+			t.Fatal("the floor Job RBAC misses", want)
+		}
 	}
 	if !strings.Contains(deploymentVAP, "kind: ClusterProxyTLSFloor") || !strings.Contains(out, "parameterNotFoundAction: Deny") || !strings.Contains(out, "paramRef:") {
 		t.Fatal("the Deployment policy must take the floor as a CRD parameter and deny when it is missing")
@@ -275,7 +274,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if strings.Contains(floorVAP, "namespaceObject") || !strings.Contains(floorVAP, "variables.oldAllow && variables.oldRank == 0") || strings.Contains(out, "delete the bindings") {
 		t.Fatal("the floor may be deleted only after it was lowered to no policy under the annotation", floorVAP)
 	}
-	for _, want := range []string{"pq-proxy-tls-pod", "pq-proxy-tls-eph", "pq-proxy-tls-svc", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `"/var/run/secrets/kubernetes.io/serviceaccount"`, `{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "pq", "app.kubernetes.io/name": "kafscale-proxy"}`, "string(p.targetPort) in params.spec.ports", "ports:\n    - kafka", "serviceType:", "pq-proxy-tls-eps", "pq-proxy-tls-sts", "pq-proxy-tls-net", `resources: ["endpointslices"]`, `resources: ["endpoints"]`, `resources: ["services/status"]`, "externalIPs", "aws-load-balancer-ssl-", "oldOwners == variables.newOwners", "variables.oldMine", "namespace: \"default\"", "system:serviceaccount:kube-system:endpointslice-controller"} {
+	for _, want := range []string{"pq-proxy-tls-pod", "pq-proxy-tls-eph", "pq-proxy-tls-svc", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `"/var/run/secrets/kubernetes.io/serviceaccount"`, `{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "pq", "app.kubernetes.io/name": "kafscale-proxy"}`, "string(p.targetPort) in params.spec.ports", "pq-proxy-tls-eps", "pq-proxy-tls-sts", "pq-proxy-tls-net", `resources: ["endpointslices"]`, `resources: ["endpoints"]`, `resources: ["services/status"]`, "externalIPs", "aws-load-balancer-ssl-", "oldOwners == variables.newOwners", "variables.oldMine", "system:serviceaccount:kube-system:endpointslice-controller"} {
 		if !strings.Contains(out, want) {
 			t.Fatal("the Helm policies miss", want)
 		}
@@ -298,8 +297,8 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, allowed)
 	}
-	if !strings.Contains(allowed, "kafscale.io/pq-allow-downgrade:") {
-		t.Fatal("allow-downgrade annotation not rendered", allowed)
+	if !strings.Contains(allowed, "--allow-downgrade") {
+		t.Fatal("the floor Job must annotate the floor under allowDowngrade", allowed)
 	}
 	deployment = appsv1.Deployment{}
 	for _, doc := range strings.Split(allowed, "\n---\n") {
@@ -316,17 +315,17 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, disabled)
 	}
-	if !strings.Contains(disabled, "kind: ClusterProxyTLSFloor") || !strings.Contains(disabled, `profile: ""`) || !strings.Contains(disabled, "requirePQ: false") || !strings.Contains(disabled, "kafscale.io/pq-allow-downgrade:") {
+	if !strings.Contains(disabled, "--floor-name=default.pq") || !strings.Contains(disabled, "- --profile=\n") || !strings.Contains(disabled, "--require-pq=false") || !strings.Contains(disabled, "--allow-downgrade") {
 		t.Fatal("a full disable with allowDowngrade must lower the floor to empty", disabled)
 	}
 	off, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
-	if err != nil || strings.Contains(off, "kind: ClusterProxyTLSFloor\nmetadata:") || strings.Contains(off, "proxy-tls-dep") {
+	if err != nil || strings.Contains(off, "- proxy-tls-floor") || strings.Contains(off, "proxy-tls-dep") {
 		t.Fatal("nothing should be rendered without a policy or allowDowngrade", err)
 	}
 }
 
 func TestProxyTLSFloorCRD(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "helm", "kafscale", "templates", "clusterproxytlsfloors-crd.yaml"))
+	data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "helm", "kafscale", "files", "clusterproxytlsfloors-crd.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,5 +421,33 @@ func TestProxyTLSFloorNameIgnoresOverrides(t *testing.T) {
 		if !strings.Contains(out, `== "pq" &&`) || !strings.Contains(out, "app.kubernetes.io/component") {
 			t.Fatal("the Deployment policy must match the release labels", override)
 		}
+	}
+}
+
+func TestDefaultRenderHasNoGuardResources(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	out, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	for _, unwanted := range []string{"ValidatingAdmissionPolicy", "ClusterProxyTLSFloor", "kafscale-proxy-tls-floor", "pre-install,pre-upgrade", "KAFSCALE_PROXY_TLS_GUARD", "POD_SERVICE_ACCOUNT", "customresourcedefinitions", "proxytlsfloors"} {
+		if strings.Contains(out, unwanted) {
+			t.Fatal("a default render must not carry the opt-in guard", unwanted)
+		}
+	}
+}
+
+func TestOperatorGuardRendersCRDOnlyJob(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	out, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy", "--set", "operator.proxyTLSFloorGuard.enabled=true")
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if !strings.Contains(out, "--crd-file=/crd/clusterproxytlsfloors.yaml") || strings.Contains(out, "--floor-name=") || !strings.Contains(out, "helm.sh/hook: pre-install,pre-upgrade") {
+		t.Fatal("the operator guard needs the CRD from the hook Job and no Helm floor", out)
 	}
 }

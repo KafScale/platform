@@ -24,6 +24,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -42,6 +43,10 @@ func init() {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "proxy-tls-floor" {
+		runProxyTLSFloor(os.Args[2:])
+		return
+	}
 	var metricsAddr string
 	var enableLeaderElection bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
@@ -86,6 +91,24 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+func runProxyTLSFloor(args []string) {
+	opts, err := operator.ParseFloorJobArgs(args)
+	if err != nil {
+		setupLog.Error(err, "invalid proxy-tls-floor arguments")
+		os.Exit(2)
+	}
+	c, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "unable to create a client")
+		os.Exit(1)
+	}
+	if err := operator.RunProxyTLSFloorJob(ctrl.SetupSignalHandler(), c, opts); err != nil {
+		setupLog.Error(err, "proxy-tls-floor failed")
+		os.Exit(1)
+	}
+	setupLog.Info("proxy-tls-floor applied")
 }
 
 func leaderElectionID() string {

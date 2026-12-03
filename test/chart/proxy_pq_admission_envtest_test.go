@@ -29,10 +29,13 @@ const (
 )
 
 func TestProxyPQAdmissionDeployment(t *testing.T) {
-	p := startPQCluster(t, floorCRDPath)
+	p := startPQCluster(t)
 	ctx := context.Background()
 	p.namespace(admissionNamespace)
 	strict := []string{"--set", "proxy.tls.pq.profile=" + authn.TLSProfileStrict}
+	if err := p.floorJob(strict...); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.apply(renderDocs(t, "templates/proxy-tls-admission.yaml", strict...)); err != nil {
 		t.Fatal(err)
 	}
@@ -95,9 +98,6 @@ func TestProxyPQAdmissionDeployment(t *testing.T) {
 	assertDenied(t, "a sidecar", update(func(d *unstructured.Unstructured) {
 		spec(d)["containers"] = append(spec(d)["containers"].([]any), map[string]any{"name": "side", "image": "busybox:1.36"})
 	}))
-	assertDeniedWith(t, "stripped pod template labels", update(func(d *unstructured.Unstructured) {
-		_ = unstructured.SetNestedField(d.Object, map[string]any{"app": "x"}, "spec", "template", "metadata", "labels")
-	}), "pod template must keep the labels")
 	assertDenied(t, "a mount over the binary", update(func(d *unstructured.Unstructured) {
 		spec(d)["volumes"] = append(spec(d)["volumes"].([]any), map[string]any{"name": "bin", "emptyDir": map[string]any{}})
 		setContainerField(t, d, []string{"spec", "template", "spec"}, func(c map[string]any) {
@@ -128,6 +128,10 @@ func TestProxyPQAdmissionDeployment(t *testing.T) {
 	stripped := weaker.DeepCopy()
 	stripped.SetLabels(map[string]string{})
 	assertDenied(t, "a weaker recreate without labels", p.c.Create(ctx, stripped))
+	unlabelledTemplate := deployment.DeepCopy()
+	_ = unstructured.SetNestedField(unlabelledTemplate.Object, map[string]any{"app": "x"}, "spec", "template", "metadata", "labels")
+	_ = unstructured.SetNestedField(unlabelledTemplate.Object, map[string]any{"app": "x"}, "spec", "selector", "matchLabels")
+	assertDeniedWith(t, "a recreate with stripped pod template labels", p.c.Create(ctx, unlabelledTemplate), "pod template must keep the labels")
 	assertAdmitted(t, "the chart Deployment again", p.c.Create(ctx, deployment.DeepCopy()))
 
 	other := weaker.DeepCopy()
@@ -149,11 +153,14 @@ func TestProxyPQAdmissionDeployment(t *testing.T) {
 }
 
 func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
-	p := startPQCluster(t, floorCRDPath)
+	p := startPQCluster(t)
 	ctx := context.Background()
 	p.namespace(admissionNamespace)
 	p.namespace("other")
 	strict := []string{"--set", "proxy.tls.pq.profile=" + authn.TLSProfileStrict}
+	if err := p.floorJob(strict...); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.apply(renderDocs(t, "templates/proxy-tls-admission.yaml", strict...)); err != nil {
 		t.Fatal(err)
 	}
