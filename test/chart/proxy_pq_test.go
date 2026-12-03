@@ -263,7 +263,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 			t.Fatal("Deployment policy misses", want)
 		}
 	}
-	if !strings.Contains(floorVAP, `operations: ["UPDATE", "DELETE"]`) || !strings.Contains(floorVAP, `resourceNames: ["pq-proxy-tls-floor"]`) {
+	if !strings.Contains(floorVAP, `operations: ["CREATE", "UPDATE", "DELETE"]`) || !strings.Contains(floorVAP, `object.metadata.name == "pq-proxy-tls-floor"`) || strings.Contains(floorVAP, "resourceNames") {
 		t.Fatal("floor policy must guard UPDATE and DELETE of the named floor", floorVAP)
 	}
 	var deployment appsv1.Deployment

@@ -340,6 +340,14 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 		t.Fatal(err)
 	}
 	denied("deleting the floor", c.Delete(ctx, floor))
+	second := floor.DeepCopy()
+	second.SetName("other-proxy-tls-floor")
+	second.SetResourceVersion("")
+	second.SetUID("")
+	unstructured.RemoveNestedField(second.Object, "metadata", "creationTimestamp")
+	unstructured.RemoveNestedField(second.Object, "metadata", "generation")
+	unstructured.RemoveNestedField(second.Object, "metadata", "uid")
+	denied("creating a second floor for the release", c.Create(ctx, second))
 
 	weakerValues := renderDocs(t, "templates/proxy-tls-admission.yaml", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA)
 	var weakerFloor *unstructured.Unstructured

@@ -155,9 +155,11 @@ spec:
     resourceRules:
       - apiGroups: ["kafscale.io"]
         apiVersions: ["*"]
-        operations: ["UPDATE", "DELETE"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["proxytlsfloors"]
-        resourceNames: [{{ $floorName | quote }}]
+  matchConditions:
+    - name: this-release
+      expression: 'request.operation == "DELETE" ? (oldObject.metadata.name == {{ $floorName | quote }} || (has(oldObject.metadata.labels) && ("app.kubernetes.io/instance" in oldObject.metadata.labels) && oldObject.metadata.labels["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in oldObject.metadata.labels) && oldObject.metadata.labels["app.kubernetes.io/component"] == "proxy-tls-floor")) : (object.metadata.name == {{ $floorName | quote }} || (has(object.metadata.labels) && ("app.kubernetes.io/instance" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/component"] == "proxy-tls-floor"))'
   variables:
     - name: allow
       expression: 'has(object.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
@@ -168,8 +170,12 @@ spec:
     - name: oldRank
       expression: 'oldObject.spec.profile == "pq-strict" ? 2 : (oldObject.spec.profile == "hybrid-cnsa" ? 1 : 0)'
   validations:
-    - expression: 'request.operation == "DELETE" ? variables.oldAllow : (variables.allow || (variables.rank >= variables.oldRank && (object.spec.requirePQ || !oldObject.spec.requirePQ)))'
-      message: 'the ProxyTLSFloor cannot be lowered or deleted unless it carries the annotation kafscale.io/pq-allow-downgrade "true"'
+    - expression: 'request.operation != "CREATE" || object.metadata.name == {{ $floorName | quote }}'
+      message: 'the release already has a ProxyTLSFloor named {{ $floorName }}; do not create another floor for this release'
+    - expression: 'request.operation != "DELETE" || variables.oldAllow'
+      message: 'the ProxyTLSFloor cannot be deleted unless it carries the annotation kafscale.io/pq-allow-downgrade "true"'
+    - expression: 'request.operation != "UPDATE" || variables.allow || (variables.rank >= variables.oldRank && (object.spec.requirePQ || !oldObject.spec.requirePQ))'
+      message: 'the ProxyTLSFloor cannot be lowered unless it carries the annotation kafscale.io/pq-allow-downgrade "true"'
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
