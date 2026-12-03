@@ -207,6 +207,10 @@ buffered tail; read-committed requests remain bounded by durable offsets.
 Earliest (`-2`) and latest (`-1`) responses use timestamp `-1`. Other negative
 timestamp selectors return `INVALID_REQUEST`.
 
+Buffered records are flushed to S3 after `KAFSCALE_FLUSH_INTERVAL_MS` (default
+500) even when no later write arrives, so an acks=0 tail becomes readable within
+one interval. A broker restart before that flush loses the buffered records.
+
 A sparse time index is persisted in each S3 `.index` object. Its cumulative
 maxima are computed from record timestamps, including compressed records.
 Producer-supplied timestamp-type flags and maxima are normalized to CreateTime
