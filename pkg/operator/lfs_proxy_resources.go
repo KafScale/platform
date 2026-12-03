@@ -25,6 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
@@ -65,20 +66,37 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		return err
 	}
 	s3Checksum, s3ChecksumKnown := r.s3CredentialsChecksum(ctx, cluster)
-	tlsPolicy, err := proxyTLSPolicy(cluster)
-	if err != nil {
-		return err
-	}
-
 	deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
 		Name:      lfsProxyName(cluster),
 		Namespace: cluster.Namespace,
 	}}
-
-	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
-		if containers := deploy.Spec.Template.Spec.Containers; len(containers) > 0 {
-			r.reportProxyTLSChange(ctx, cluster, containers[0].Env, tlsPolicy)
+	var liveEnv []corev1.EnvVar
+	var liveAnn string
+	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(deploy), deploy); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return err
 		}
+		deploy = &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+			Name:      lfsProxyName(cluster),
+			Namespace: cluster.Namespace,
+		}}
+	} else if len(deploy.Spec.Template.Spec.Containers) > 0 {
+		liveEnv = append([]corev1.EnvVar(nil), deploy.Spec.Template.Spec.Containers[0].Env...)
+		if deploy.Annotations != nil {
+			liveAnn = deploy.Annotations[proxyTLSPolicyAnnotation]
+		}
+	}
+	applied, blocked, err := r.resolveProxyTLSPolicy(ctx, cluster, liveEnv, liveAnn)
+	if err != nil {
+		return err
+	}
+	if !blocked {
+		if err := r.applyProxyTLSFloor(ctx, cluster, applied); err != nil {
+			return err
+		}
+	}
+
+	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
 		replicas := int32(2)
 		if cluster.Spec.LfsProxy.Replicas != nil && *cluster.Spec.LfsProxy.Replicas > 0 {
 			replicas = *cluster.Spec.LfsProxy.Replicas
@@ -100,10 +118,19 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
-		applyProxyTLSPolicy(&deploy.Spec.Template.Spec.Containers[0], tlsPolicy)
+		if deploy.Annotations == nil {
+			deploy.Annotations = map[string]string{}
+		}
+		deploy.Annotations[proxyTLSPolicyAnnotation] = proxyTLSPolicyAnnotationValue(applied)
+		applyProxyTLSPolicy(&deploy.Spec.Template.Spec.Containers[0], applied)
 		return controllerutil.SetControllerReference(cluster, deploy, r.Scheme)
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	r.reportProxyTLSEvents(ctx, cluster, liveEnv, liveAnn, applied, blocked, result)
+	r.setProxyTLSDowngradeCondition(cluster, blocked, applied)
+	return nil
 }
 
 func (r *ClusterReconciler) reconcileLfsProxyService(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
@@ -219,6 +246,13 @@ func (r *ClusterReconciler) lfsProxyContainer(cluster *kafscalev1.KafscaleCluste
 	}
 	if lfsProxyHTTPEnabled(cluster.Spec.LfsProxy) {
 		env = append(env, corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_ADDR", Value: fmt.Sprintf(":%d", portHTTP)})
+		if cluster.Spec.Proxy.TLS.PQ.RequirePQ || cluster.Spec.Proxy.TLS.PQ.Profile != "" {
+			env = append(env,
+				corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", Value: "true"},
+				corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_CERT_FILE", Value: kafkaSecurityPath + "/tls/tls.crt"},
+				corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_KEY_FILE", Value: kafkaSecurityPath + "/tls/tls.key"},
+			)
+		}
 		if cluster.Spec.LfsProxy.HTTP.APIKeySecretRef != "" {
 			key := strings.TrimSpace(cluster.Spec.LfsProxy.HTTP.APIKeySecretKey)
 			if key == "" {

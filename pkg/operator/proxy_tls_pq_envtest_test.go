@@ -29,6 +29,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -101,7 +102,13 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 		if err := c.Get(ctx, req.NamespacedName, &cluster); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
-		return ctrl.Result{}, r.reconcileLfsProxyDeployment(ctx, &cluster, nil)
+		if err := r.reconcileLfsProxyDeployment(ctx, &cluster, nil); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := c.Status().Update(ctx, &cluster); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
 	})); err != nil {
 		t.Fatal(err)
 	}
@@ -163,4 +170,40 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 		t.Fatal("upgrade rejected", err)
 	}
 	waitForPolicy(authn.TLSProfileStrict, "false")
+
+	noTLS := pqCluster(authn.TLSProfileHybridCNSA, false)
+	noTLS.Name = "pq-notls"
+	noTLS.Spec.Security.TLSSecretRef = ""
+	if err := c.Create(ctx, noTLS); err == nil || !strings.Contains(err.Error(), "tlsSecretRef") {
+		t.Fatal("policy without tlsSecretRef accepted", err)
+	}
+
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	deployment = &appsv1.Deployment{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: lfsProxyName(cluster)}, deployment); err == nil {
+		_ = c.Delete(ctx, deployment)
+	}
+	recreated := pqCluster("", false)
+	if err := c.Create(ctx, recreated); err != nil {
+		t.Fatal(err)
+	}
+	waitForPolicy(authn.TLSProfileStrict, "false")
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		var stored kafscalev1.KafscaleCluster
+		if err := c.Get(ctx, client.ObjectKeyFromObject(recreated), &stored); err == nil {
+			cond := meta.FindStatusCondition(stored.Status.Conditions, proxyTLSDowngradeBlockedCondition)
+			if cond != nil && cond.Status == metav1.ConditionTrue {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("blocked condition not set after recreate")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

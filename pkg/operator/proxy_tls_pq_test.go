@@ -17,6 +17,7 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -24,10 +25,12 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func pqCluster(profile string, requirePQ bool) *kafscalev1.KafscaleCluster {
@@ -45,15 +48,6 @@ func proxyEnv(t *testing.T, c client.Client, cluster *kafscalev1.KafscaleCluster
 	return deployment, deployment.Spec.Template.Spec.Containers[0].Env
 }
 
-func hasEnv(env []corev1.EnvVar, name string) bool {
-	for _, entry := range env {
-		if entry.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
 func nextEvent(t *testing.T, recorder *events.FakeRecorder) string {
 	t.Helper()
 	select {
@@ -65,19 +59,45 @@ func nextEvent(t *testing.T, recorder *events.FakeRecorder) string {
 	}
 }
 
+func pqReconciler(t *testing.T, cluster *kafscalev1.KafscaleCluster) (client.Client, *events.FakeRecorder, *ClusterReconciler) {
+	t.Helper()
+	scheme := testScheme(t)
+	acl := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: cluster.Namespace}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cluster).WithObjects(cluster.DeepCopy(), acl).Build()
+	recorder := events.NewFakeRecorder(10)
+	return c, recorder, &ClusterReconciler{Client: c, Scheme: scheme, Recorder: recorder}
+}
+
+func floorPolicy(t *testing.T, c client.Client, cluster *kafscalev1.KafscaleCluster) authn.PQPolicy {
+	t.Helper()
+	cm := &corev1.ConfigMap{}
+	assertFound(t, c, cm, cluster.Namespace, proxyTLSFloorName(cluster))
+	policy, err := authn.ParsePQPolicy(cm.Data["profile"], cm.Data["requirePQ"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cm.OwnerReferences != nil {
+		t.Fatal("floor ConfigMap must not be owned by the cluster")
+	}
+	return policy
+}
+
 func TestProxyTLSPolicyReconcileRestoresManualEdits(t *testing.T) {
 	ctx := context.Background()
-	scheme := testScheme(t)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: "default"}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}).Build()
-	recorder := events.NewFakeRecorder(10)
-	r := &ClusterReconciler{Client: c, Scheme: scheme, Recorder: recorder}
 	cluster := pqCluster(authn.TLSProfileStrict, true)
+	c, recorder, r := pqReconciler(t, cluster)
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
 		t.Fatal(err)
 	}
 	deployment, env := proxyEnv(t, c, cluster)
 	if envValue(env, authn.TLSProfileEnv) != authn.TLSProfileStrict || envValue(env, authn.TLSRequirePQEnv) != "true" {
 		t.Fatal("policy not rendered", env)
+	}
+	if deployment.Annotations[proxyTLSPolicyAnnotation] != proxyTLSPolicyAnnotationValue(authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}) {
+		t.Fatal("policy annotation missing", deployment.Annotations)
+	}
+	if floorPolicy(t, c, cluster).Profile != authn.TLSProfileStrict {
+		t.Fatal("floor not written")
 	}
 	if len(recorder.Events) != 0 {
 		t.Fatal("event recorded on create")
@@ -105,7 +125,7 @@ func TestProxyTLSPolicyReconcileRestoresManualEdits(t *testing.T) {
 	if envValue(env, authn.TLSProfileEnv) != authn.TLSProfileStrict || envValue(env, authn.TLSRequirePQEnv) != "true" {
 		t.Fatal("reconcile did not restore the policy", env)
 	}
-	if event := nextEvent(t, recorder); !strings.Contains(event, "Normal "+proxyTLSRestoreReason) {
+	if event := nextEvent(t, recorder); !strings.Contains(event, "Warning "+proxyTLSRestoreReason) {
 		t.Fatal(event)
 	}
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil || len(recorder.Events) != 0 {
@@ -119,18 +139,69 @@ func TestProxyTLSPolicyReconcileRestoresManualEdits(t *testing.T) {
 	if event := nextEvent(t, recorder); !strings.Contains(event, "Warning "+proxyTLSDowngradeReason) || !strings.Contains(event, "allowDowngrade back to false") {
 		t.Fatal(event)
 	}
-	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{}
-	r.Recorder = nil
+	if floorPolicy(t, c, cluster).Profile != authn.TLSProfileHybridCNSA {
+		t.Fatal("floor not lowered after an allowed downgrade")
+	}
+}
+
+func TestProxyTLSPolicyRefusesDowngrade(t *testing.T) {
+	ctx := context.Background()
+	cluster := pqCluster(authn.TLSProfileStrict, true)
+	c, recorder, r := pqReconciler(t, cluster)
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
 		t.Fatal(err)
 	}
-	_, env = proxyEnv(t, c, cluster)
-	if hasEnv(env, authn.TLSProfileEnv) || hasEnv(env, authn.TLSRequirePQEnv) {
-		t.Fatal("default policy rendered PQ env", env)
-	}
-	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{RequirePQ: true}
+	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileHybridCNSA}
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
 		t.Fatal(err)
+	}
+	_, env := proxyEnv(t, c, cluster)
+	if envValue(env, authn.TLSProfileEnv) != authn.TLSProfileStrict || envValue(env, authn.TLSRequirePQEnv) != "true" {
+		t.Fatal("weaker spec applied without allowDowngrade", env)
+	}
+	if floorPolicy(t, c, cluster).Profile != authn.TLSProfileStrict {
+		t.Fatal("floor lowered without allowDowngrade")
+	}
+	if event := nextEvent(t, recorder); !strings.Contains(event, "Warning "+proxyTLSDowngradeBlockedReason) {
+		t.Fatal(event)
+	}
+	cond := meta.FindStatusCondition(cluster.Status.Conditions, proxyTLSDowngradeBlockedCondition)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != proxyTLSDowngradeBlockedReason {
+		t.Fatal("blocked condition not set", cond)
+	}
+}
+
+func TestProxyTLSPolicyFloorSurvivesRecreate(t *testing.T) {
+	ctx := context.Background()
+	cluster := pqCluster(authn.TLSProfileStrict, true)
+	c, recorder, r := pqReconciler(t, cluster)
+	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+		t.Fatal(err)
+	}
+	deployment, _ := proxyEnv(t, c, cluster)
+	if err := c.Delete(ctx, deployment); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	weaker := pqCluster("", false)
+	if err := c.Create(ctx, weaker); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileLfsProxyDeployment(ctx, weaker, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, env := proxyEnv(t, c, weaker)
+	if envValue(env, authn.TLSProfileEnv) != authn.TLSProfileStrict || envValue(env, authn.TLSRequirePQEnv) != "true" {
+		t.Fatal("recreate dropped the floor", env)
+	}
+	if event := nextEvent(t, recorder); !strings.Contains(event, "Warning "+proxyTLSDowngradeBlockedReason) {
+		t.Fatal(event)
+	}
+	cond := meta.FindStatusCondition(weaker.Status.Conditions, proxyTLSDowngradeBlockedCondition)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatal("blocked condition missing after recreate", cond)
 	}
 }
 
@@ -166,5 +237,43 @@ func TestProxyTLSPolicyValidation(t *testing.T) {
 		if proxyTLSWeaker(tc.next, tc.current) != tc.weaker {
 			t.Fatal(tc)
 		}
+	}
+}
+
+func TestProxyTLSPolicyHelpers(t *testing.T) {
+	ctx := context.Background()
+	if name := proxyTLSFloorName(&kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("n", 80)}}); len(name) > 63 || strings.HasSuffix(name, "-") {
+		t.Fatal("floor name not truncated", name)
+	}
+	for _, value := range []string{"", "no-equals", "profile=pq-strict,other=1", "profile=cnsa2,requirePQ=false"} {
+		if _, ok := parseProxyTLSPolicyAnnotation(value); ok {
+			t.Fatal("accepted", value)
+		}
+	}
+	policy, ok := parseProxyTLSPolicyAnnotation("profile=hybrid-cnsa,requirePQ=true")
+	if !ok || policy.Profile != authn.TLSProfileHybridCNSA || !policy.RequirePQ {
+		t.Fatal(policy, ok)
+	}
+
+	scheme := testScheme(t)
+	cluster := pqCluster(authn.TLSProfileStrict, true)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+			return errors.New("get failed")
+		},
+	}).Build()
+	r := &ClusterReconciler{Client: c, Scheme: scheme}
+	if _, err := r.proxyTLSFloorPolicy(ctx, cluster); err == nil {
+		t.Fatal("floor get error ignored")
+	}
+	if _, _, err := r.resolveProxyTLSPolicy(ctx, cluster, nil, ""); err == nil {
+		t.Fatal("resolve ignored floor get error")
+	}
+
+	broken := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: proxyTLSFloorName(cluster), Namespace: cluster.Namespace}, Data: map[string]string{"profile": "cnsa2", "requirePQ": "true"}}
+	c = fake.NewClientBuilder().WithScheme(scheme).WithObjects(broken).Build()
+	r = &ClusterReconciler{Client: c, Scheme: scheme}
+	if _, err := r.proxyTLSFloorPolicy(ctx, cluster); err == nil {
+		t.Fatal("invalid floor accepted")
 	}
 }
