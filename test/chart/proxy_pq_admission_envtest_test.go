@@ -253,12 +253,24 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 	}))
 	assertDenied(t, "a second Service selecting the proxy Pods", p.c.Create(ctx, serviceObject(admissionNamespace, "extra", map[string]string{"app.kubernetes.io/instance": admissionRelease, "app.kubernetes.io/component": "proxy"}, int64(9092))))
 	assertDenied(t, "externalIPs on any Service in the proxy namespace", p.c.Create(ctx, withExternalIPs(serviceObject(admissionNamespace, "ips", map[string]string{"app": "x"}, int64(9092)))))
-	assertAdmitted(t, "externalIPs on a Service in another namespace", p.c.Create(ctx, withExternalIPs(serviceObject("other", "ips", map[string]string{"app": "x"}, int64(9092)))))
+	assertDeniedWith(t, "externalIPs on a Service in an unlabelled namespace", p.c.Create(ctx, withExternalIPs(serviceObject("other", "ips", map[string]string{"app": "x"}, int64(9092)))), allowExternalIPsLabel)
 	assertAdmitted(t, "an unrelated Service", p.c.Create(ctx, serviceObject(admissionNamespace, "unrelated", map[string]string{"app": "x"}, int64(9092))))
 	assertDenied(t, "deleting the proxy Service", p.c.Delete(ctx, p.get(serviceGVK, admissionNamespace, service.GetName())))
 	assertDenied(t, "a status write by a user", statusWrite(ctx, p.c, service.GetName()))
 	assertAdmitted(t, "a status write by the service controller", statusWrite(ctx, p.as(trustedServiceController), service.GetName()))
 
+	proxyClusterIP, _, _ := unstructured.NestedString(p.get(serviceGVK, admissionNamespace, service.GetName()).Object, "spec", "clusterIP")
+	if proxyClusterIP == "" {
+		t.Fatal("the proxy Service must have a ClusterIP")
+	}
+	if early, _, _ := unstructured.NestedStringSlice(p.floor().Object, "spec", "protectedIPs"); len(early) != 0 {
+		t.Fatal("the pre-install Job ran before the Service existed, so no address is protected yet", early)
+	}
+	assertDeniedWith(t, "an early claim of the proxy ClusterIP before any post hook ran", p.c.Create(ctx, func() *unstructured.Unstructured {
+		svc := serviceObject("other", "early-claim", map[string]string{"app": "x"}, int64(9092))
+		_ = unstructured.SetNestedStringSlice(svc.Object, []string{proxyClusterIP}, "spec", "externalIPs")
+		return svc
+	}()), allowExternalIPsLabel)
 	record := p.floorJobOptions(strict...)
 	record.AllowSharedNamespace = true
 	if err := operator.RunProxyTLSFloorJob(ctx, p.c, record); err != nil {
@@ -268,7 +280,11 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 	if len(protected) == 0 {
 		t.Fatal("the floor must list the proxy Service addresses", p.floor().Object["spec"])
 	}
-	assertDeniedWith(t, "externalIPs naming a protected address in another namespace", p.c.Create(ctx, func() *unstructured.Unstructured {
+	otherNamespace := p.get(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}, "", "other")
+	otherNamespace.SetLabels(map[string]string{"kubernetes.io/metadata.name": "other", allowExternalIPsLabel: "true"})
+	assertAdmitted(t, "an administrator labelling a namespace", p.c.Update(ctx, otherNamespace))
+	assertAdmitted(t, "externalIPs on a Service in a labelled namespace", p.c.Create(ctx, withExternalIPs(serviceObject("other", "ips", map[string]string{"app": "x"}, int64(9092)))))
+	assertDeniedWith(t, "externalIPs naming a protected address in a labelled namespace", p.c.Create(ctx, func() *unstructured.Unstructured {
 		svc := serviceObject("other", "intercept", map[string]string{"app": "x"}, int64(9092))
 		_ = unstructured.SetNestedStringSlice(svc.Object, []string{protected[0]}, "spec", "externalIPs")
 		return svc

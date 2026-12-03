@@ -291,12 +291,16 @@ func TestOperatorProxyPQAdmission(t *testing.T) {
 	address := live()
 	_ = unstructured.SetNestedStringSlice(address.Object, []string{"10.96.0.10", "203.0.113.7"}, "spec", "protectedIPs")
 	assertAdmitted(t, "recording more protected addresses", operator.Update(ctx, address))
-	assertDeniedWith(t, "externalIPs naming a protected address in another namespace", p.c.Create(ctx, func() *unstructured.Unstructured {
+	assertDeniedWith(t, "externalIPs naming another address in an unlabelled namespace", p.c.Create(ctx, withExternalIPs(serviceObject("other", "unlabelled-ips", map[string]string{"app": "x"}, int64(9092)))), allowExternalIPsLabel)
+	otherNamespace := p.get(namespaceGVK, "", "other")
+	otherNamespace.SetLabels(map[string]string{"kubernetes.io/metadata.name": "other", allowExternalIPsLabel: "true"})
+	assertAdmitted(t, "an administrator labelling a namespace", p.c.Update(ctx, otherNamespace))
+	assertDeniedWith(t, "externalIPs naming a protected address in a labelled namespace", p.c.Create(ctx, func() *unstructured.Unstructured {
 		svc := serviceObject("other", "intercept", map[string]string{"app": "x"}, int64(9092))
 		_ = unstructured.SetNestedStringSlice(svc.Object, []string{"203.0.113.7"}, "spec", "externalIPs")
 		return svc
 	}()), "externalIP")
-	assertAdmitted(t, "externalIPs naming another address in another namespace", p.c.Create(ctx, withExternalIPs(serviceObject("other", "elsewhere-ips", map[string]string{"app": "x"}, int64(9092)))))
+	assertAdmitted(t, "externalIPs naming another address in a labelled namespace", p.c.Create(ctx, withExternalIPs(serviceObject("other", "elsewhere-ips", map[string]string{"app": "x"}, int64(9092)))))
 	assertAdmitted(t, "a Service in another namespace for the status probe", p.c.Create(ctx, serviceObject("other", "lb", map[string]string{"app": "x"}, int64(9092))))
 	protectedStatus := func(c client.Client, ip string) error {
 		svc := p.get(serviceGVK, "other", "lb")
@@ -346,9 +350,15 @@ func TestOperatorProxyPQAdmission(t *testing.T) {
 	annotatedService := p.get(serviceGVK, admissionNamespace, "demo-lfs-proxy")
 	annotatedService.SetAnnotations(map[string]string{allowAnnotation: "true"})
 	assertAdmitted(t, "annotating the Service", p.c.Update(ctx, annotatedService))
-	assertAdmitted(t, "a selector change with both annotations", mutate("demo-lfs-proxy", func(s *unstructured.Unstructured) {
+	assertDenied(t, "a selector change by a Service editor with both annotations", mutate("demo-lfs-proxy", func(s *unstructured.Unstructured) {
 		_ = unstructured.SetNestedField(s.Object, map[string]any{"app": "elsewhere"}, "spec", "selector")
 	}))
+	assertDenied(t, "a status-bearing externalIPs change by a Service editor with both annotations", mutate("demo-lfs-proxy", func(s *unstructured.Unstructured) {
+		_ = unstructured.SetNestedStringSlice(s.Object, []string{"10.1.1.1"}, "spec", "externalIPs")
+	}))
+	operatorSvc := p.get(serviceGVK, admissionNamespace, "demo-lfs-proxy")
+	_ = unstructured.SetNestedField(operatorSvc.Object, map[string]any{"app": "elsewhere"}, "spec", "selector")
+	assertAdmitted(t, "a selector change by the operator with both annotations", operator.Update(ctx, operatorSvc))
 	assertAdmitted(t, "lowering an annotated operator floor", setProfile(operator, "", true))
 	assertAdmitted(t, "a weaker Pod once the floor is lowered", p.c.Create(ctx, operatorPod("weaker-allowed", "demo", operatorImage, weakEnv, nil)))
 	assertAdmitted(t, "an ephemeral container once the floor is lowered", requestEphemeral(ctx, p.c, client.ObjectKey{Namespace: admissionNamespace, Name: "demo-lfs-proxy-0"}))

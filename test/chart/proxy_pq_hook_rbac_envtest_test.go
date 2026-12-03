@@ -30,7 +30,7 @@ func (p *pqCluster) asServiceAccount(namespace, name string) client.Client {
 		UserName: "system:serviceaccount:" + namespace + ":" + name,
 		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:" + namespace, "system:authenticated"},
 	}
-	c, err := client.New(cfg, client.Options{})
+	c, err := client.New(cfg, client.Options{Scheme: pqScheme()})
 	if err != nil {
 		p.t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func (p *pqCluster) asUser(name string) client.Client {
 	p.t.Helper()
 	cfg := rest.CopyConfig(p.cfg)
 	cfg.Impersonate = rest.ImpersonationConfig{UserName: name}
-	c, err := client.New(cfg, client.Options{})
+	c, err := client.New(cfg, client.Options{Scheme: pqScheme()})
 	if err != nil {
 		p.t.Fatal(err)
 	}

@@ -275,14 +275,17 @@ guard is opt in and off by default, so a plain upgrade of an existing install
 with default values renders no policy, floor or hook Job and behaves as before.
 A standalone Helm proxy policy needs Kubernetes 1.30 or later, because the
 chart installs ValidatingAdmissionPolicies and a cluster scoped
-`ClusterProxyTLSFloor` named `<proxy namespace>.<release>`. A pre-install and
-pre-upgrade hook Job installs the CRD and writes the floor, so there is nothing
+`ClusterProxyTLSFloor` named `<proxy namespace>.<release>`. A hook Job that runs before and after
+install and upgrade installs the CRD, writes the floor and records the Service addresses, so there is nothing
 to apply by hand. A downgrade is one `helm upgrade` with
 `proxy.tls.pq.allowDowngrade=true` followed by one without it. The chart
 image, including a chart version bump, and `proxy.guard.allowedImages` are not a
 downgrade. The hook Job also checks that the proxy namespace is isolated, and
 `proxy.guard.trustedSubjects`, `proxy.guard.trustedControllers` and
-`proxy.guard.allowSharedNamespace` tune that check. The chart guards
+`proxy.guard.allowSharedNamespace` tune that check. While a floor is active,
+`spec.externalIPs` is denied on every Service unless an administrator labels the
+Namespace `kafscale.io/allow-external-ips=true`, and the Job fails on Services
+that already set it. The chart guards
 the operator proxy the same way with `operator.proxyTLSFloorGuard.enabled`, and
 `proxy.namespace` or `spec.lfsProxy.namespace` moves the proxy into a dedicated
 namespace that the administrator annotated with `kafscale.io/proxy-for`, which the guard requires unless `allowSharedNamespace` is set. See

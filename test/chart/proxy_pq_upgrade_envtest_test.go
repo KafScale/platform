@@ -76,8 +76,6 @@ func TestProxyPQUpgradeWithDefaultValues(t *testing.T) {
 	if out, err := helmUpgradeWith(t, p, old, nil); err != nil {
 		t.Fatal("the 2.2.0 install must work", err, out)
 	}
-	proxy := p.get(deploymentGVK, upgradeNamespace, "pq-kafscale-proxy")
-	weaker := proxy.DeepCopy()
 	if out, err := helmUpgradeWith(t, p, chartDir, nil); err != nil {
 		t.Fatal("a plain helm upgrade with default values must succeed", err, out)
 	}
@@ -109,7 +107,6 @@ func TestProxyPQUpgradeWithDefaultValues(t *testing.T) {
 		c["env"] = envWith(env, authn.TLSProfileEnv, "")
 	})
 	assertAdmitted(t, "a proxy change nothing guards", p.c.Update(ctx, live))
-	_ = weaker
 	exerciseBrokerScaling(t, p, "brokers", "upgrade-other")
 	exerciseBrokerScaling(t, p, upgradeNamespace, "upgrade-same")
 	assertAdmitted(t, "a proxy replica change", scaleTo(ctx, p.c, deploymentGVK, upgradeNamespace, "pq-kafscale-proxy", 0))

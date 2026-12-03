@@ -274,7 +274,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if strings.Contains(floorVAP, "namespaceObject") || !strings.Contains(floorVAP, "variables.oldAllow && variables.oldRank == 0") || strings.Contains(out, "delete the bindings") {
 		t.Fatal("the floor may be deleted only after it was lowered to no policy under the annotation", floorVAP)
 	}
-	for _, want := range []string{"pq-proxy-tls-pod", "pq-proxy-tls-eph", "pq-proxy-tls-svc", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `"/var/run/secrets/kubernetes.io/serviceaccount"`, `{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "pq", "app.kubernetes.io/name": "kafscale-proxy"}`, "string(p.targetPort) in params.spec.ports", "pq-proxy-tls-eps", "pq-proxy-tls-sts", "pq-proxy-tls-net", `resources: ["endpointslices"]`, `resources: ["endpoints"]`, `resources: ["services/status"]`, "externalIPs", "variables.exemptAnnotations", "pq-proxy-tls-sec", "pq-proxy-tls-exec", "variables.floorAnnotations", "params.spec.protectedIPs", "oldOwners == variables.newOwners", "variables.oldMine", "system:serviceaccount:kube-system:endpointslice-controller"} {
+	for _, want := range []string{"pq-proxy-tls-pod", "pq-proxy-tls-eph", "pq-proxy-tls-svc", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `"/var/run/secrets/kubernetes.io/serviceaccount"`, `{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "pq", "app.kubernetes.io/name": "kafscale-proxy"}`, "string(p.targetPort) in params.spec.ports", "pq-proxy-tls-eps", "externalIPsAllowed", "kafscale.io/allow-external-ips", "pq-proxy-tls-sts", "pq-proxy-tls-net", `resources: ["endpointslices"]`, `resources: ["endpoints"]`, `resources: ["services/status"]`, "externalIPs", "variables.exemptAnnotations", "pq-proxy-tls-sec", "pq-proxy-tls-exec", "variables.floorAnnotations", "params.spec.protectedIPs", "oldOwners == variables.newOwners", "variables.oldMine", "system:serviceaccount:kube-system:endpointslice-controller"} {
 		if !strings.Contains(out, want) {
 			t.Fatal("the Helm policies miss", want)
 		}
@@ -373,7 +373,7 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
+	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "externalIPsAllowed", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
 		if !strings.Contains(out, want) {
 			t.Fatal("operator guards miss", want)
 		}
@@ -454,5 +454,27 @@ func TestOperatorGuardRendersCRDOnlyJob(t *testing.T) {
 	}
 	if !strings.Contains(out, "--apply-cluster-crd") || !strings.Contains(out, "--operator-namespace=default") || strings.Contains(out, "--floor-name=") || !strings.Contains(out, "helm.sh/hook: pre-install,pre-upgrade,post-install,post-upgrade") {
 		t.Fatal("the operator guard needs the CRD from the hook Job and no Helm floor", out)
+	}
+}
+
+func TestOperatorRoleReadsNamespacesWithTheGuardOff(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	const get = "resources: [\"namespaces\"]\n    verbs: [\"get\"]"
+	const list = "resources: [\"namespaces\"]\n    verbs: [\"list\"]"
+	off, err := helmTemplate(t)
+	if err != nil {
+		t.Fatal(err, off)
+	}
+	if !strings.Contains(off, get) || strings.Contains(off, list) {
+		t.Fatal("the operator reads the opt-in annotation of a Namespace without the guard, and lists Namespaces only with it")
+	}
+	on, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy", "--set", "operator.proxyTLSFloorGuard.enabled=true")
+	if err != nil {
+		t.Fatal(err, on)
+	}
+	if !strings.Contains(on, get) || !strings.Contains(on, list) {
+		t.Fatal("the guard adds list on Namespaces")
 	}
 }

@@ -14,12 +14,15 @@ import (
 	"testing"
 	"time"
 
+	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	"github.com/KafScale/platform/v2/pkg/authn"
 	"github.com/KafScale/platform/v2/pkg/operator"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -27,10 +30,11 @@ import (
 )
 
 const (
-	admissionNamespace = "pq-admission"
-	admissionRelease   = "pq"
-	allowAnnotation    = "kafscale.io/pq-allow-downgrade"
-	floorName          = admissionNamespace + "." + admissionRelease
+	admissionNamespace    = "pq-admission"
+	admissionRelease      = "pq"
+	allowAnnotation       = "kafscale.io/pq-allow-downgrade"
+	allowExternalIPsLabel = "kafscale.io/allow-external-ips"
+	floorName             = admissionNamespace + "." + admissionRelease
 )
 
 var (
@@ -69,7 +73,7 @@ func startPQCluster(t *testing.T, crds ...string) *pqCluster {
 			t.Error(err)
 		}
 	})
-	c, err := client.New(cfg, client.Options{})
+	c, err := client.New(cfg, client.Options{Scheme: pqScheme()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,11 +88,18 @@ func (p *pqCluster) as(user string) client.Client {
 	p.t.Helper()
 	cfg := rest.CopyConfig(p.cfg)
 	cfg.Impersonate = rest.ImpersonationConfig{UserName: user, Groups: []string{"system:masters"}}
-	c, err := client.New(cfg, client.Options{})
+	c, err := client.New(cfg, client.Options{Scheme: pqScheme()})
 	if err != nil {
 		p.t.Fatal(err)
 	}
 	return c
+}
+
+func pqScheme() *runtime.Scheme {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = kafscalev1.AddToScheme(scheme)
+	return scheme
 }
 
 func (p *pqCluster) namespace(name string) *unstructured.Unstructured {
@@ -468,6 +479,10 @@ func (p *pqCluster) floorJobOptions(extra ...string) operator.FloorJobOptions {
 		if err != nil {
 			p.t.Fatal(err)
 		}
+		if opts.FloorName != "" && opts.WaitForAddresses != 2*time.Minute {
+			p.t.Fatal("the chart must pass the bounded address wait", opts.WaitForAddresses)
+		}
+		opts.WaitForAddresses = 0
 		return opts
 	}
 	p.t.Fatal("the render has no floor Job")
