@@ -302,7 +302,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 		t.Fatal("a full disable with allowDowngrade must lower the floor to empty", disabled)
 	}
 	off, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
-	if err != nil || strings.Contains(off, "kind: ProxyTLSFloor") || strings.Contains(off, "kind: ValidatingAdmissionPolicy") {
+	if err != nil || strings.Contains(off, "kind: ProxyTLSFloor") || strings.Contains(off, "proxy-tls-dep") {
 		t.Fatal("nothing should be rendered without a policy or allowDowngrade", err)
 	}
 }

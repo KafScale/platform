@@ -314,6 +314,7 @@ jobs:
           KUBEBUILDER_ASSETS="$("$(go env GOPATH)/bin/setup-envtest" use -p path 1.35.0)"
           export KUBEBUILDER_ASSETS
           go test -race -tags=e2e ./pkg/operator -run '^Test(AffinityOverridesAPI|KafkaSecurityAPI|BrokerHPAReplicasAPI|ProxyTLSPolicyAPI)$' -v -count=1 -timeout=2m
+          go test -race -tags=e2e ./test/chart -run '^TestProxyPQAdmissionBypasses$' -v -count=1 -timeout=3m
           make test-operator-envtest
 
       - name: Run nested module tests

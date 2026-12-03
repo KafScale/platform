@@ -271,7 +271,9 @@ Post-quantum key exchange for the proxy Kafka listener and the LFS HTTPS
 listener is set with `proxy.tls.pq.requirePQ`, `proxy.tls.pq.profile` and
 `proxy.tls.pq.allowDowngrade`, which need `proxy.security.tlsSecretRef`. A
 standalone Helm proxy policy needs Kubernetes 1.30 or later, because the
-chart installs a ValidatingAdmissionPolicy and a kept floor ConfigMap. See
+chart installs ValidatingAdmissionPolicies and a kept `ProxyTLSFloor` object, whose CRD you apply
+before upgrading an existing install. The chart also guards the operator's floor ConfigMaps with
+`operator.proxyTLSFloorGuard.enabled`. See
 [Post-quantum key exchange](../../../docs/kafka-authentication.md#post-quantum-key-exchange)
 for the profiles, the limits and the downgrade rules.
 
