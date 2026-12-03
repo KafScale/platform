@@ -88,9 +88,6 @@ _site/
 Gemfile
 Gemfile.lock
 
-# Ignore demo node_modules
-examples/E50_JS-kafscale-demo/node_modules/
-
 # Go compiled binaries (top-level)
 /e2e-client
 /lfs-proxy
