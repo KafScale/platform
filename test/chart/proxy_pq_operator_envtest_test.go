@@ -138,7 +138,7 @@ func TestOperatorProxyPQAdmission(t *testing.T) {
 	}
 
 	demo := operatorFloor("demo", authn.TLSProfileHybridCNSA)
-	p.activate(func() error { return p.c.Create(ctx, demo.DeepCopy()) }, func() { _ = p.c.Delete(ctx, demo.DeepCopy()) })
+	p.activate(func() error { return p.c.Create(ctx, demo.DeepCopy(), client.DryRunAll) })
 	assertDeniedWith(t, "a floor written by a user", p.c.Create(ctx, demo.DeepCopy()), "only the operator service account")
 	assertAdmitted(t, "a floor written by the operator", operator.Create(ctx, demo.DeepCopy()))
 	assertAdmitted(t, "an unlabelled floor of another writer", p.c.Create(ctx, floorOf(admissionNamespace+".mine", admissionNamespace, authn.TLSProfileStrict)))

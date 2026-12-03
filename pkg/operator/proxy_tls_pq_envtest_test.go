@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -76,12 +77,14 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	update := func(change func(*kafscalev1.ProxyTLSPQSpec)) error {
-		var stored kafscalev1.KafscaleCluster
-		if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), &stored); err != nil {
-			t.Fatal(err)
-		}
-		change(&stored.Spec.Proxy.TLS.PQ)
-		return c.Update(ctx, &stored)
+		return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var stored kafscalev1.KafscaleCluster
+			if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), &stored); err != nil {
+				return err
+			}
+			change(&stored.Spec.Proxy.TLS.PQ)
+			return c.Update(ctx, &stored)
+		})
 	}
 	for name, change := range map[string]func(*kafscalev1.ProxyTLSPQSpec){
 		"pq-strict to hybrid-cnsa": func(pq *kafscalev1.ProxyTLSPQSpec) { pq.Profile = authn.TLSProfileHybridCNSA },
@@ -139,20 +142,22 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 	}
 	waitForPolicy(authn.TLSProfileStrict, "true")
 
-	deployment := &appsv1.Deployment{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: lfsProxyName(cluster)}, deployment); err != nil {
-		t.Fatal(err)
-	}
-	container := &deployment.Spec.Template.Spec.Containers[0]
-	for i := range container.Env {
-		switch container.Env[i].Name {
-		case authn.TLSProfileEnv:
-			container.Env[i].Value = ""
-		case authn.TLSRequirePQEnv:
-			container.Env[i].Value = "false"
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deployment := &appsv1.Deployment{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: lfsProxyName(cluster)}, deployment); err != nil {
+			return err
 		}
-	}
-	if err := c.Update(ctx, deployment); err != nil {
+		container := &deployment.Spec.Template.Spec.Containers[0]
+		for i := range container.Env {
+			switch container.Env[i].Name {
+			case authn.TLSProfileEnv:
+				container.Env[i].Value = ""
+			case authn.TLSRequirePQEnv:
+				container.Env[i].Value = "false"
+			}
+		}
+		return c.Update(ctx, deployment)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	waitForPolicy(authn.TLSProfileStrict, "true")
@@ -184,7 +189,7 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 	if err := c.Delete(ctx, cluster); err != nil {
 		t.Fatal(err)
 	}
-	deployment = &appsv1.Deployment{}
+	deployment := &appsv1.Deployment{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: lfsProxyName(cluster)}, deployment); err == nil {
 		_ = c.Delete(ctx, deployment)
 	}

@@ -129,10 +129,10 @@ func (p *pqCluster) floor() *unstructured.Unstructured {
 	return p.get(floorGVK, "", floorName)
 }
 
-func (p *pqCluster) setFloor(mutate func(floor *unstructured.Unstructured)) error {
+func (p *pqCluster) setFloor(mutate func(floor *unstructured.Unstructured), opts ...client.UpdateOption) error {
 	live := p.floor()
 	mutate(live)
-	return p.c.Update(context.Background(), live)
+	return p.c.Update(context.Background(), live, opts...)
 }
 
 func (p *pqCluster) annotateFloor() error {
@@ -150,18 +150,46 @@ func (p *pqCluster) apply(docs []*unstructured.Unstructured) error {
 	return applyDocs(context.Background(), p.c, docs)
 }
 
-func (p *pqCluster) activate(probe func() error, undo func()) {
+func (p *pqCluster) waitForAdmissionPolicies() {
 	p.t.Helper()
+	var last string
+	err := wait.PollUntilContextTimeout(context.Background(), 250*time.Millisecond, 60*time.Second, true, func(context.Context) (bool, error) {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(schema.GroupVersionKind{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "ValidatingAdmissionPolicyList"})
+		if err := p.c.List(context.Background(), list); err != nil {
+			last = err.Error()
+			return false, nil
+		}
+		if len(list.Items) == 0 {
+			last = "no validating admission policies"
+			return false, nil
+		}
+		for i := range list.Items {
+			policy := &list.Items[i]
+			_, found, _ := unstructured.NestedMap(policy.Object, "status", "typeChecking")
+			if !found {
+				last = policy.GetName() + " has no typeChecking"
+				return false, nil
+			}
+			warnings, _, _ := unstructured.NestedSlice(policy.Object, "status", "typeChecking", "expressionWarnings")
+			if len(warnings) > 0 {
+				p.t.Fatalf("validating admission policy %s has type-check warnings: %v", policy.GetName(), warnings)
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		p.t.Fatal("timed out waiting for validating admission policy type checking:", last)
+	}
+}
+
+func (p *pqCluster) activate(probe func() error) {
+	p.t.Helper()
+	p.waitForAdmissionPolicies()
 	var last error
-	err := wait.PollUntilContextTimeout(context.Background(), 250*time.Millisecond, 40*time.Second, true, func(context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(context.Background(), 250*time.Millisecond, 60*time.Second, true, func(context.Context) (bool, error) {
 		last = probe()
-		if last != nil && policyDenied(last) {
-			return true, nil
-		}
-		if last == nil && undo != nil {
-			undo()
-		}
-		return false, nil
+		return last != nil && policyDenied(last), nil
 	})
 	if err != nil {
 		p.t.Fatal("the admission policy never became active", last)

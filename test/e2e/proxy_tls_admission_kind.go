@@ -75,9 +75,9 @@ func (k *proxyTLSKind) lowerAndDeleteFloor() {
 func (k *proxyTLSKind) uninstallKeepingFloor() {
 	k.t.Helper()
 	k.annotateFloor()
+	defer k.clearFloorAllow()
 	k.must("kubectl", "-n", k.ns, "annotate", "service", k.service(), "kafscale.io/pq-allow-downgrade=true")
 	k.must("helm", "uninstall", k.release, "--namespace", k.ns)
-	k.clearFloorAllow()
 }
 
 func (k *proxyTLSKind) weakerProxyPod(name, profile string) string {

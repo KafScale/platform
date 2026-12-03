@@ -94,7 +94,7 @@ func TestProxyPQBrokerScalingIsNeverBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe := operatorPod("probe", "probe", operatorImage, nil, nil)
-	p.activate(func() error { return p.c.Create(ctx, probe.DeepCopy()) }, func() { _ = p.c.Delete(ctx, probe.DeepCopy()) })
+	p.activate(func() error { return p.c.Create(ctx, probe.DeepCopy(), client.DryRunAll) })
 
 	exerciseBrokerScaling(t, p, "brokers", "missing-other")
 	exerciseBrokerScaling(t, p, admissionNamespace, "missing-same")

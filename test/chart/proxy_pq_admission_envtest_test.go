@@ -48,9 +48,7 @@ func TestProxyPQAdmissionDeployment(t *testing.T) {
 		t.Fatal("the floor must be cluster scoped")
 	}
 	p.activate(func() error {
-		return p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(map[string]string{"x": "y"}) })
-	}, func() {
-		_ = p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(floor.GetLabels()) })
+		return p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(map[string]string{"x": "y"}) }, client.DryRunAll)
 	})
 
 	deployment := renderDocs(t, "templates/proxy-deployment.yaml", strict...)[0]
@@ -177,11 +175,8 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 	if err := p.apply(renderDocs(t, "templates/proxy-tls-admission.yaml", strict...)); err != nil {
 		t.Fatal(err)
 	}
-	original := p.floor()
 	p.activate(func() error {
-		return p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(map[string]string{"x": "y"}) })
-	}, func() {
-		_ = p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(original.GetLabels()) })
+		return p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(map[string]string{"x": "y"}) }, client.DryRunAll)
 	})
 	deployment := renderDocs(t, "templates/proxy-deployment.yaml", strict...)[0]
 	deployment.SetNamespace(admissionNamespace)

@@ -14,6 +14,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/operator"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var namespaceGVK = schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}
@@ -62,11 +63,7 @@ func TestProxyPQSharedNamespaceNeverBlocksBrokerPods(t *testing.T) {
 	}
 	assertAdmitted(t, "the proxy policies", p.apply(renderDocs(t, "templates/proxy-tls-admission.yaml", strict...)))
 	p.activate(func() error {
-		return p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(map[string]string{"probe": "x"}) })
-	}, func() {
-		if err := p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(nil) }); err != nil {
-			t.Fatal(err)
-		}
+		return p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(map[string]string{"probe": "x"}) }, client.DryRunAll)
 	})
 	for name, pod := range secretUsers(admissionNamespace, "tls") {
 		assertAdmitted(t, "a broker Pod with "+name+" while the floor is active", p.c.Create(ctx, pod))
