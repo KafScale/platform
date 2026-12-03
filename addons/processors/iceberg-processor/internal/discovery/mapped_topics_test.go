@@ -21,9 +21,11 @@ import (
 	"errors"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	processorconfig "github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/config"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -38,10 +40,15 @@ type fakeS3 struct {
 	gets     map[string]int
 	listErr  error
 	getErr   map[string]error
+	modified map[string]time.Time
+	pageSize int
+	pages    int
 }
 
+var fixedModified = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
 func newFakeS3() *fakeS3 {
-	return &fakeS3{objects: map[string]string{}, gets: map[string]int{}, getErr: map[string]error{}}
+	return &fakeS3{objects: map[string]string{}, gets: map[string]int{}, getErr: map[string]error{}, modified: map[string]time.Time{}}
 }
 
 func (f *fakeS3) putSegment(topic string, partition int, base int, complete bool) {
@@ -69,9 +76,24 @@ func (f *fakeS3) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, _
 		}
 	}
 	sort.Strings(keys)
+	start := 0
+	if in.ContinuationToken != nil {
+		start, _ = strconv.Atoi(aws.ToString(in.ContinuationToken))
+	}
+	end := len(keys)
 	out := &s3.ListObjectsV2Output{}
-	for _, key := range keys {
-		out.Contents = append(out.Contents, types.Object{Key: aws.String(key)})
+	if f.pageSize > 0 && start+f.pageSize < end {
+		end = start + f.pageSize
+		out.IsTruncated = aws.Bool(true)
+		out.NextContinuationToken = aws.String(strconv.Itoa(end))
+	}
+	f.pages++
+	for _, key := range keys[start:end] {
+		modified, ok := f.modified[key]
+		if !ok {
+			modified = fixedModified
+		}
+		out.Contents = append(out.Contents, types.Object{Key: aws.String(key), Size: aws.Int64(int64(len(f.objects[key]))), LastModified: aws.Time(modified)})
 	}
 	return out, nil
 }
@@ -244,7 +266,7 @@ func TestListCompletedForgetsDeletedSegments(t *testing.T) {
 	if _, err := lister.ListCompleted(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if lister.verified.has(gone + ".kfs") {
+	if lister.verified.has(verifiedID{key: gone + ".kfs", size: 8, modified: fixedModified.UnixNano()}) {
 		t.Fatal("deleted segment is still remembered")
 	}
 	if len(lister.verified.keys) != 1 {
@@ -252,13 +274,99 @@ func TestListCompletedForgetsDeletedSegments(t *testing.T) {
 	}
 }
 
-func TestVerifiedSegmentsStopsAtItsLimit(t *testing.T) {
+func TestVerifiedSegmentsEvictsAtItsLimit(t *testing.T) {
 	cache := newVerifiedSegments(2)
-	cache.add("a")
-	cache.add("b")
-	cache.add("c")
-	if !cache.has("a") || !cache.has("b") || cache.has("c") {
+	a, b, c := verifiedID{key: "a"}, verifiedID{key: "b"}, verifiedID{key: "c"}
+	cache.add(a)
+	cache.add(b)
+	cache.add(b)
+	cache.add(c)
+	if len(cache.keys) != 2 || !cache.has(c) {
 		t.Fatalf("unexpected contents %v", cache.keys)
+	}
+}
+
+func TestVerifiedSegmentsNilCacheIsSafe(t *testing.T) {
+	var cache *verifiedSegments
+	id := verifiedID{key: "a"}
+	cache.add(id)
+	cache.retain(nil)
+	if cache.has(id) {
+		t.Fatal("nil cache remembered a segment")
+	}
+}
+
+func TestListCompletedWithoutCacheStillVerifiesFooters(t *testing.T) {
+	client := newFakeS3()
+	client.putSegment("orders", 0, 0, true)
+	lister := newTestLister(client, "orders")
+	lister.verified = nil
+	for i := 0; i < 2; i++ {
+		segments, err := lister.ListCompleted(context.Background())
+		if err != nil || len(segments) != 1 {
+			t.Fatalf("segments %d err %v", len(segments), err)
+		}
+	}
+	if client.totalGets() != 2 {
+		t.Fatalf("expected a footer read per listing, got %d", client.totalGets())
+	}
+}
+
+func TestListCompletedRereadsFooterOfOverwrittenObject(t *testing.T) {
+	cases := map[string]func(client *fakeS3, key string){
+		"modified time": func(client *fakeS3, key string) {
+			client.objects[key] = "bodyxxxx"
+			client.modified[key] = fixedModified.Add(time.Hour)
+		},
+		"size": func(client *fakeS3, key string) {
+			client.objects[key] = "longer-bodyxxxx"
+		},
+	}
+	for name, overwrite := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := newFakeS3()
+			client.putSegment("orders", 0, 0, true)
+			lister := newTestLister(client, "orders")
+			ctx := context.Background()
+			if segments, err := lister.ListCompleted(ctx); err != nil || len(segments) != 1 {
+				t.Fatalf("segments %d err %v", len(segments), err)
+			}
+			key := "ns/orders/0/segment-" + strings.Repeat("0", 19) + "0.kfs"
+			overwrite(client, key)
+			segments, err := lister.ListCompleted(ctx)
+			if err != nil || len(segments) != 0 {
+				t.Fatalf("overwritten incomplete segment still listed: %d err %v", len(segments), err)
+			}
+		})
+	}
+}
+
+func TestListCompletedFollowsPaginatedListings(t *testing.T) {
+	client := newFakeS3()
+	for partition := 0; partition < 3; partition++ {
+		for base := 0; base < 3; base++ {
+			client.putSegment("orders", partition, base, true)
+		}
+	}
+	client.putSegment("payments", 0, 0, true)
+	client.pageSize = 2
+	lister := newTestLister(client, "orders", "payments")
+	segments, err := lister.ListCompleted(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segments) != 10 {
+		t.Fatalf("expected 10 segments across pages, got %d", len(segments))
+	}
+	if client.pages < 8 {
+		t.Fatalf("expected many pages, got %d", client.pages)
+	}
+	gets := client.totalGets()
+	if _, err := lister.ListCompleted(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if client.totalGets() != gets {
+		t.Fatal("verified footers were read again")
 	}
 }
 

@@ -148,35 +148,59 @@ type topicSchema struct {
 	columns []config.Column
 }
 
-func (w *icebergWriter) Write(ctx context.Context, records []Record) error {
+func (w *icebergWriter) Write(ctx context.Context, records []Record) (int, error) {
 	if len(records) == 0 {
-		return nil
+		return 0, nil
 	}
 
+	total := 0
 	buckets := groupByTopic(records)
 	for topic, topicRecords := range buckets {
 		tbl, schema, err := w.loadTable(ctx, topic)
 		if err != nil {
-			return err
+			return 0, err
 		}
 
-		if err := w.appendWithRetry(ctx, topic, tbl, schema, topicRecords); err != nil {
+		skipped, err := w.appendWithRetry(ctx, topic, tbl, schema, topicRecords)
+		if err != nil {
 			w.mu.Lock()
 			delete(w.tables, topic)
 			w.mu.Unlock()
-			return err
+			return 0, err
 		}
+		total += skipped
 	}
 
-	return nil
+	return total, nil
 }
 
-func (w *icebergWriter) appendWithRetry(ctx context.Context, topic string, tbl *table.Table, schema *topicSchema, topicRecords []Record) error {
+type skipSummary struct {
+	count       int
+	firstOffset int64
+	column      string
+}
+
+func (s *skipSummary) add(record Record, column string) {
+	if s.count == 0 {
+		s.firstOffset = record.Offset
+		s.column = column
+	}
+	s.count++
+}
+
+func (w *icebergWriter) appendWithRetry(ctx context.Context, topic string, tbl *table.Table, schema *topicSchema, topicRecords []Record) (int, error) {
 	var lastErr error
 	for attempt := 0; attempt < commitAttempts; attempt++ {
-		recordReader, err := recordsToArrow(schema.arrow, schema.columns, topicRecords)
+		recordReader, skipped, err := recordsToArrow(schema.arrow, schema.columns, topicRecords)
 		if err != nil {
-			return err
+			return 0, err
+		}
+		if skipped.count > 0 {
+			log.Printf("skipping %d records topic=%s: no value for required column %q, first offset %d", skipped.count, topic, skipped.column, skipped.firstOffset)
+		}
+		if skipped.count == len(topicRecords) {
+			recordReader.Release()
+			return skipped.count, nil
 		}
 		updated, err := tbl.Append(ctx, recordReader, iceberg.Properties{
 			"kafscale.commit.attempt": fmt.Sprintf("%d", attempt+1),
@@ -185,7 +209,7 @@ func (w *icebergWriter) appendWithRetry(ctx context.Context, topic string, tbl *
 		if err == nil {
 			tbl = updated
 			if !hasSnapshotDataFiles(tbl) {
-				return fmt.Errorf("iceberg commit produced no data files for topic %q", topic)
+				return 0, fmt.Errorf("iceberg commit produced no data files for topic %q", topic)
 			}
 			if reloaded, loadErr := loadTableWithRetry(ctx, w.catalog, w.mappings[topic].identifier, 3, 150*time.Millisecond); loadErr == nil {
 				tbl = reloaded
@@ -193,7 +217,7 @@ func (w *icebergWriter) appendWithRetry(ctx context.Context, topic string, tbl *
 			w.mu.Lock()
 			w.tables[topic] = tbl
 			w.mu.Unlock()
-			return nil
+			return skipped.count, nil
 		}
 		lastErr = err
 		if isCommitConflict(err) {
@@ -206,10 +230,10 @@ func (w *icebergWriter) appendWithRetry(ctx context.Context, topic string, tbl *
 			}
 		}
 		if err := sleepWithContext(ctx, time.Duration(attempt+1)*200*time.Millisecond); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return lastErr
+	return 0, lastErr
 }
 
 func (w *icebergWriter) Close(ctx context.Context) error {
@@ -918,7 +942,8 @@ func baseFields() []iceberg.NestedField {
 	}
 }
 
-func recordsToArrow(schema *arrow.Schema, columns []config.Column, records []Record) (array.RecordReader, error) {
+func recordsToArrow(schema *arrow.Schema, columns []config.Column, records []Record) (array.RecordReader, skipSummary, error) {
+	var skipped skipSummary
 	mem := memory.NewGoAllocator()
 	builder := array.NewRecordBuilder(mem, schema)
 	defer builder.Release()
@@ -934,8 +959,13 @@ func recordsToArrow(schema *arrow.Schema, columns []config.Column, records []Rec
 	columnBuilders := buildColumnBuilders(builder, columns)
 
 	for _, record := range records {
-		if name := MissingRequiredColumn(columns, record); name != "" {
-			return nil, fmt.Errorf("record %s:%d:%d has no value for required column %q", record.Topic, record.Partition, record.Offset, name)
+		var values map[string]interface{}
+		if len(columns) > 0 {
+			values = extractJSONValues(record.Value)
+		}
+		if name := missingRequired(columns, values, record.Columns); name != "" {
+			skipped.add(record, name)
+			continue
 		}
 		recordIDBuilder.Append(fmt.Sprintf("%s:%d:%d", record.Topic, record.Partition, record.Offset))
 		topicBuilder.Append(record.Topic)
@@ -953,19 +983,16 @@ func recordsToArrow(schema *arrow.Schema, columns []config.Column, records []Rec
 			valueBuilder.Append(record.Value)
 		}
 		headersBuilder.Append(serializeHeaders(record.Headers))
-		if len(columnBuilders) > 0 {
-			values := extractJSONValues(record.Value)
-			appendColumnValues(columnBuilders, values, record.Columns)
-		}
+		appendColumnValues(columnBuilders, values, record.Columns)
 	}
 
 	record := builder.NewRecord()
 	recordReader, err := array.NewRecordReader(schema, []arrow.RecordBatch{record})
 	if err != nil {
 		record.Release()
-		return nil, err
+		return nil, skipped, err
 	}
-	return recordReader, nil
+	return recordReader, skipped, nil
 }
 
 func serializeHeaders(headers []decoder.Header) string {
@@ -1184,18 +1211,12 @@ func appendColumnValues(builders []columnBuilder, values map[string]interface{},
 	}
 }
 
-func MissingRequiredColumn(columns []config.Column, record Record) string {
-	var values map[string]interface{}
-	parsed := false
+func missingRequired(columns []config.Column, values map[string]interface{}, extras map[string]interface{}) string {
 	for _, col := range columns {
 		if !col.Required {
 			continue
 		}
-		if !parsed {
-			values = extractJSONValues(record.Value)
-			parsed = true
-		}
-		val, ok := columnInput(values, record.Columns, col.Name)
+		val, ok := columnInput(values, extras, col.Name)
 		if !ok || !convertible(col.Type, val) {
 			return col.Name
 		}

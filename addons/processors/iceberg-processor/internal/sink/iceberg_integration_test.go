@@ -72,7 +72,7 @@ func TestIcebergWriteSmoke(t *testing.T) {
 			Value:     []byte(`{"id":1}`),
 		},
 	}
-	if err := writer.Write(context.Background(), records); err != nil {
+	if _, err := writer.Write(context.Background(), records); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
 }
@@ -137,7 +137,7 @@ func TestIcebergWriteWithLfsMetadata(t *testing.T) {
 			},
 		},
 	}
-	if err := writer.Write(context.Background(), records); err != nil {
+	if _, err := writer.Write(context.Background(), records); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
 }

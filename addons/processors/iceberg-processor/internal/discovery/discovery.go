@@ -140,37 +140,56 @@ type s3Lister struct {
 	verified *verifiedSegments
 }
 
+type verifiedID struct {
+	key      string
+	size     int64
+	modified int64
+}
+
 type verifiedSegments struct {
 	mu   sync.Mutex
 	max  int
-	keys map[string]struct{}
+	keys map[verifiedID]struct{}
 }
 
 func newVerifiedSegments(max int) *verifiedSegments {
-	return &verifiedSegments{max: max, keys: make(map[string]struct{})}
+	return &verifiedSegments{max: max, keys: make(map[verifiedID]struct{})}
 }
 
-func (v *verifiedSegments) has(key string) bool {
+func (v *verifiedSegments) has(id verifiedID) bool {
+	if v == nil {
+		return false
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	_, ok := v.keys[key]
+	_, ok := v.keys[id]
 	return ok
 }
 
-func (v *verifiedSegments) add(key string) {
+func (v *verifiedSegments) add(id verifiedID) {
+	if v == nil {
+		return
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if len(v.keys) < v.max {
-		v.keys[key] = struct{}{}
+	if _, ok := v.keys[id]; !ok && len(v.keys) >= v.max {
+		for old := range v.keys {
+			delete(v.keys, old)
+			break
+		}
 	}
+	v.keys[id] = struct{}{}
 }
 
-func (v *verifiedSegments) retain(live map[string]struct{}) {
+func (v *verifiedSegments) retain(live map[verifiedID]struct{}) {
+	if v == nil {
+		return
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	for key := range v.keys {
-		if _, ok := live[key]; !ok {
-			delete(v.keys, key)
+	for id := range v.keys {
+		if _, ok := live[id]; !ok {
+			delete(v.keys, id)
 		}
 	}
 }
@@ -195,13 +214,13 @@ func (l *s3Lister) wantsTopic(name string) bool {
 	return len(l.topics) == 0 || l.topics[name]
 }
 
-func (l *s3Lister) footerVerified(ctx context.Context, key string) (bool, error) {
-	if l.verified.has(key) {
+func (l *s3Lister) footerVerified(ctx context.Context, id verifiedID) (bool, error) {
+	if l.verified.has(id) {
 		return true, nil
 	}
-	ok, err := l.hasFooterMagic(ctx, key)
+	ok, err := l.hasFooterMagic(ctx, id.key)
 	if err == nil && ok {
-		l.verified.add(key)
+		l.verified.add(id)
 	}
 	return ok, err
 }
@@ -244,6 +263,8 @@ func (l *s3Lister) listCompleted(ctx context.Context, filter map[string]map[int3
 				}
 				if kind == "kfs" {
 					entry.kfsKey = key
+					entry.kfsSize = aws.ToInt64(obj.Size)
+					entry.kfsModified = aws.ToTime(obj.LastModified).UnixNano()
 				} else {
 					entry.indexKey = key
 				}
@@ -252,14 +273,15 @@ func (l *s3Lister) listCompleted(ctx context.Context, filter map[string]map[int3
 	}
 
 	segments := make([]SegmentRef, 0, len(entries))
-	live := make(map[string]struct{}, len(entries))
+	live := make(map[verifiedID]struct{}, len(entries))
 	for key, entry := range entries {
 		if entry.kfsKey == "" || entry.indexKey == "" {
 			continue
 		}
-		live[entry.kfsKey] = struct{}{}
+		id := verifiedID{key: entry.kfsKey, size: entry.kfsSize, modified: entry.kfsModified}
+		live[id] = struct{}{}
 
-		ok, err := l.footerVerified(ctx, entry.kfsKey)
+		ok, err := l.footerVerified(ctx, id)
 		if err != nil || !ok {
 			continue
 		}
@@ -450,8 +472,10 @@ type segmentKey struct {
 }
 
 type segmentEntry struct {
-	kfsKey   string
-	indexKey string
+	kfsKey      string
+	kfsSize     int64
+	kfsModified int64
+	indexKey    string
 }
 
 func normalizePrefix(namespace string) string {

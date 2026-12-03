@@ -16,14 +16,20 @@
 package sink
 
 import (
-	"strings"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/config"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	iceberg "github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
 )
 
-func TestMissingRequiredColumn(t *testing.T) {
+func TestMissingRequired(t *testing.T) {
 	cases := []struct {
 		name    string
 		columns []config.Column
@@ -43,7 +49,7 @@ func TestMissingRequiredColumn(t *testing.T) {
 		{"extras unusable", []config.Column{{Name: "order_id", Type: "long", Required: true}}, Record{Value: []byte(`{"order_id":1}`), Columns: map[string]interface{}{"order_id": nil}}, "order_id"},
 	}
 	for _, tc := range cases {
-		if got := MissingRequiredColumn(tc.columns, tc.record); got != tc.want {
+		if got := missingRequired(tc.columns, extractJSONValues(tc.record.Value), tc.record.Columns); got != tc.want {
 			t.Fatalf("%s: got %q want %q", tc.name, got, tc.want)
 		}
 	}
@@ -82,7 +88,8 @@ func TestConvertible(t *testing.T) {
 	}
 }
 
-func TestRecordsToArrowRejectsMissingRequiredColumn(t *testing.T) {
+func requiredOrderSchema(t *testing.T) *arrow.Schema {
+	t.Helper()
 	iceSchema := iceberg.NewSchema(1,
 		append(baseFields(),
 			iceberg.NestedField{ID: 9, Name: "order_id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
@@ -91,19 +98,106 @@ func TestRecordsToArrowRejectsMissingRequiredColumn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return arrowSchema
+}
+
+func TestRecordsToArrowSkipsRecordsMissingRequiredColumn(t *testing.T) {
+	arrowSchema := requiredOrderSchema(t)
 	columns := []config.Column{{Name: "order_id", Type: "long", Required: true}}
 	good := Record{Topic: "orders", Offset: 1, Value: []byte(`{"order_id":7}`)}
 	bad := Record{Topic: "orders", Partition: 2, Offset: 3, Value: []byte("hello")}
+	worse := Record{Topic: "orders", Partition: 2, Offset: 4, Value: []byte(`{"other":1}`)}
 
-	reader, err := recordsToArrow(arrowSchema, columns, []Record{good})
+	reader, skipped, err := recordsToArrow(arrowSchema, columns, []Record{good, bad, worse})
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader.Release()
+	defer reader.Release()
+	if skipped.count != 2 || skipped.firstOffset != 3 || skipped.column != "order_id" {
+		t.Fatalf("unexpected skip summary %+v", skipped)
+	}
+	if !reader.Next() {
+		t.Fatal("expected a record batch")
+	}
+	batch := reader.RecordBatch()
+	if batch.NumRows() != 1 || batch.Column(3).(*array.Int64).Value(0) != 1 {
+		t.Fatalf("expected only the good record, got %d rows", batch.NumRows())
+	}
+	if batch.Column(8).(*array.Int64).Value(0) != 7 {
+		t.Fatal("required column value lost")
+	}
+}
 
-	_, err = recordsToArrow(arrowSchema, columns, []Record{good, bad})
-	if err == nil || !strings.Contains(err.Error(), `orders:2:3 has no value for required column "order_id"`) {
-		t.Fatalf("got %v", err)
+func TestRecordsToArrowSkipsEveryRecordWhenAllAreIncomplete(t *testing.T) {
+	arrowSchema := requiredOrderSchema(t)
+	columns := []config.Column{{Name: "order_id", Type: "long", Required: true}}
+	reader, skipped, err := recordsToArrow(arrowSchema, columns, []Record{{Topic: "orders", Value: []byte("a")}, {Topic: "orders", Value: []byte("b")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Release()
+	if skipped.count != 2 {
+		t.Fatalf("expected two skips, got %+v", skipped)
+	}
+}
+
+func newRegistryWriter(t *testing.T, cat *fakeCatalog, schemaJSON string) *icebergWriter {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(schemaJSON))
+	}))
+	t.Cleanup(server.Close)
+	return &icebergWriter{
+		catalog:   cat,
+		warehouse: "s3://bucket",
+		registry:  config.SchemaConfig{Registry: config.RegistryConfig{BaseURL: server.URL}},
+		mappings: map[string]tableMapping{
+			"orders": {
+				identifier: table.Identifier{"demo", "orders"},
+				autoCreate: true,
+				mode:       "append",
+				schema:     config.MappingSchemaConfig{Source: "registry"},
+			},
+		},
+		schemas: make(map[string]*topicSchema),
+		tables:  make(map[string]*table.Table),
+	}
+}
+
+const requiredRegistrySchema = `{"type":"object","properties":{"order_id":{"type":"integer"}},"required":["order_id"]}`
+
+func TestWriteSkipsRecordsMissingRegistryRequiredColumn(t *testing.T) {
+	cat := &fakeCatalog{}
+	writer := newRegistryWriter(t, cat, requiredRegistrySchema)
+	records := []Record{
+		{Topic: "orders", Offset: 0, Value: []byte("hello")},
+		{Topic: "orders", Offset: 1, Value: []byte(`{"status":"paid"}`)},
+	}
+	skipped, err := writer.Write(context.Background(), records)
+	if err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if skipped != 2 {
+		t.Fatalf("expected two skipped records, got %d", skipped)
+	}
+	if cat.commitCalls != 0 {
+		t.Fatalf("expected no commit, got %d", cat.commitCalls)
+	}
+}
+
+func TestWriteReturnsCatalogErrors(t *testing.T) {
+	cat := &fakeCatalog{loadErr: errors.New("catalog down")}
+	writer := newRegistryWriter(t, cat, requiredRegistrySchema)
+	if _, err := writer.Write(context.Background(), []Record{{Topic: "orders", Value: []byte("x")}}); err == nil {
+		t.Fatal("expected the catalog error")
+	}
+}
+
+func TestWriteWithNoRecordsSkipsNothing(t *testing.T) {
+	writer := newRegistryWriter(t, &fakeCatalog{}, requiredRegistrySchema)
+	skipped, err := writer.Write(context.Background(), nil)
+	if err != nil || skipped != 0 {
+		t.Fatalf("got %d, %v", skipped, err)
 	}
 }
 
@@ -117,7 +211,7 @@ func TestRecordsToArrowWritesNullForMissingOptionalColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 	columns := []config.Column{{Name: "status", Type: "string"}}
-	reader, err := recordsToArrow(arrowSchema, columns, []Record{{Topic: "orders", Value: []byte("hello")}})
+	reader, _, err := recordsToArrow(arrowSchema, columns, []Record{{Topic: "orders", Value: []byte("hello")}})
 	if err != nil {
 		t.Fatal(err)
 	}

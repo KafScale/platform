@@ -28,70 +28,62 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
-var requiredOrderID = []config.Column{{Name: "order_id", Type: "long", Required: true}, {Name: "status", Type: "string"}}
-
-func TestDropMissingRequired(t *testing.T) {
-	records := []sink.Record{
-		{Topic: "orders", Offset: 0, Value: []byte("hello")},
-		{Topic: "orders", Offset: 1, Value: []byte(`{"order_id":1,"status":"paid"}`)},
-		{Topic: "orders", Offset: 2, Value: []byte(`{"status":"paid"}`)},
-		{Topic: "orders", Offset: 3, Value: []byte(`{"order_id":null}`)},
-		{Topic: "orders", Offset: 4, Value: []byte(`{"order_id":0}`)},
-	}
-	kept, missing := dropMissingRequired(records, requiredOrderID)
-	if missing != 3 || len(kept) != 2 || kept[0].Offset != 1 || kept[1].Offset != 4 {
-		t.Fatalf("kept %+v, missing %d", kept, missing)
-	}
+type skippingSink struct {
+	testSink
+	skip int
 }
 
-func TestDropMissingRequiredWithoutRequiredColumns(t *testing.T) {
-	records := []sink.Record{{Topic: "orders", Offset: 0, Value: []byte("hello")}}
-	kept, missing := dropMissingRequired(records, []config.Column{{Name: "status", Type: "string"}})
-	if missing != 0 || len(kept) != 1 {
-		t.Fatalf("kept %+v, missing %d", kept, missing)
+func (s *skippingSink) Write(ctx context.Context, records []sink.Record) (int, error) {
+	if _, err := s.testSink.Write(ctx, records); err != nil {
+		return 0, err
 	}
+	return min(s.skip, len(records)), nil
 }
 
-func TestProcessPartitionSkipsRecordsMissingRequiredColumns(t *testing.T) {
-	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {
-		{Topic: "orders", Offset: 0, Value: []byte("hello")},
-		{Topic: "orders", Offset: 1, Value: []byte(`{"order_id":1}`)},
-		{Topic: "orders", Offset: 2, Value: []byte(`{"status":"paid"}`)},
-	}}}
+func runRequiredScenario(t *testing.T, records []decoder.Record, skip int) (*skippingSink, *testStore) {
+	t.Helper()
+	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": records}}
 	store := &testStore{}
-	out := &testSink{writes: make(chan struct{}, 1)}
-	mapping := map[string]config.Mapping{"orders": {Topic: "orders", Lfs: config.LfsConfig{Mode: "off"}, Schema: config.MappingSchemaConfig{Columns: requiredOrderID}}}
+	out := &skippingSink{testSink: testSink{writes: make(chan struct{}, 1)}, skip: skip}
+	mapping := map[string]config.Mapping{"orders": {Topic: "orders", Lfs: config.LfsConfig{Mode: "off"}, Schema: config.MappingSchemaConfig{Source: "registry"}}}
 	p := &Processor{decode: dec, store: store, sink: out, mappingByTopic: mapping}
 	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
-	before := testutil.ToFloat64(metrics.RecordsTotal.WithLabelValues("orders", "missing_required"))
 	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
 		t.Fatal(err)
 	}
-	if len(out.all) != 1 || out.all[0].Offset != 1 {
-		t.Fatalf("sink received %+v", out.all)
+	return out, store
+}
+
+func TestProcessPartitionCountsRecordsTheSinkSkipped(t *testing.T) {
+	records := []decoder.Record{
+		{Topic: "orders", Offset: 0, Value: []byte("hello")},
+		{Topic: "orders", Offset: 1, Value: []byte(`{"order_id":1}`)},
+		{Topic: "orders", Offset: 2, Value: []byte(`{"status":"paid"}`)},
+	}
+	missingBefore := testutil.ToFloat64(metrics.RecordsTotal.WithLabelValues("orders", "missing_required"))
+	writtenBefore := testutil.ToFloat64(metrics.RecordsTotal.WithLabelValues("orders", "written"))
+	out, store := runRequiredScenario(t, records, 2)
+	if len(out.all) != 3 {
+		t.Fatalf("sink received %d records", len(out.all))
 	}
 	if store.offsets[offsetKey("orders", 0)] != 2 {
 		t.Fatalf("offsets = %v", store.offsets)
 	}
-	if got := testutil.ToFloat64(metrics.RecordsTotal.WithLabelValues("orders", "missing_required")) - before; got != 2 {
+	if got := testutil.ToFloat64(metrics.RecordsTotal.WithLabelValues("orders", "missing_required")) - missingBefore; got != 2 {
 		t.Fatalf("missing_required counter moved by %v", got)
+	}
+	if got := testutil.ToFloat64(metrics.RecordsTotal.WithLabelValues("orders", "written")) - writtenBefore; got != 1 {
+		t.Fatalf("written counter moved by %v", got)
 	}
 }
 
-func TestProcessPartitionCommitsPastRecordsAllMissingRequiredColumns(t *testing.T) {
-	dec := &testDecoder{records: map[string][]decoder.Record{"segment-0": {
+func TestProcessPartitionAdvancesPastSegmentWhereEveryRecordIsSkipped(t *testing.T) {
+	records := []decoder.Record{
 		{Topic: "orders", Offset: 0, Value: []byte("hello")},
 		{Topic: "orders", Offset: 1, Value: []byte("world")},
-	}}}
-	store := &testStore{}
-	out := &testSink{writes: make(chan struct{}, 1)}
-	mapping := map[string]config.Mapping{"orders": {Topic: "orders", Lfs: config.LfsConfig{Mode: "off"}, Schema: config.MappingSchemaConfig{Columns: requiredOrderID}}}
-	p := &Processor{decode: dec, store: store, sink: out, mappingByTopic: mapping}
-	work := partitionWork{topic: "orders", segments: []discovery.SegmentRef{{Topic: "orders", SegmentKey: "segment-0"}}}
-	if err := p.processPartition(context.Background(), work, checkpoint.Lease{}, make(chan error)); err != nil {
-		t.Fatal(err)
 	}
-	if len(out.all) != 0 || store.offsets[offsetKey("orders", 0)] != 1 {
-		t.Fatalf("sink %+v offsets %v", out.all, store.offsets)
+	_, store := runRequiredScenario(t, records, 2)
+	if store.offsets[offsetKey("orders", 0)] != 1 {
+		t.Fatalf("offset did not advance past the skipped records: %v", store.offsets)
 	}
 }

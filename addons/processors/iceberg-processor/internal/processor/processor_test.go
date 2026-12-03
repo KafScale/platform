@@ -153,7 +153,7 @@ type testSink struct {
 	writes chan struct{}
 }
 
-func (s *testSink) Write(ctx context.Context, records []sink.Record) error {
+func (s *testSink) Write(ctx context.Context, records []sink.Record) (int, error) {
 	s.mu.Lock()
 	s.all = append(s.all, records...)
 	s.mu.Unlock()
@@ -161,7 +161,7 @@ func (s *testSink) Write(ctx context.Context, records []sink.Record) error {
 	case s.writes <- struct{}{}:
 	default:
 	}
-	return nil
+	return 0, nil
 }
 
 func (s *testSink) Close(ctx context.Context) error {
@@ -313,8 +313,8 @@ func TestProcessPartitionStopsAtFailedSegment(t *testing.T) {
 
 type failingSink struct{}
 
-func (failingSink) Write(ctx context.Context, records []sink.Record) error {
-	return fmt.Errorf("catalog unavailable")
+func (failingSink) Write(ctx context.Context, records []sink.Record) (int, error) {
+	return 0, fmt.Errorf("catalog unavailable")
 }
 
 func (failingSink) Close(ctx context.Context) error { return nil }
@@ -447,9 +447,9 @@ func TestProcessPartitionDecodesCommittedSegmentOnce(t *testing.T) {
 
 type lossOnWriteSink struct{ lost chan error }
 
-func (s lossOnWriteSink) Write(ctx context.Context, records []sink.Record) error {
+func (s lossOnWriteSink) Write(ctx context.Context, records []sink.Record) (int, error) {
 	s.lost <- checkpoint.ErrLeaseLost
-	return nil
+	return 0, nil
 }
 
 func (lossOnWriteSink) Close(ctx context.Context) error { return nil }
@@ -569,9 +569,9 @@ func TestProcessPartitionCommitsWorkPartition(t *testing.T) {
 
 type cancelOnWriteSink struct{ cancel context.CancelFunc }
 
-func (s cancelOnWriteSink) Write(ctx context.Context, records []sink.Record) error {
+func (s cancelOnWriteSink) Write(ctx context.Context, records []sink.Record) (int, error) {
 	s.cancel()
-	return ctx.Err()
+	return 0, ctx.Err()
 }
 
 func (cancelOnWriteSink) Close(ctx context.Context) error { return nil }
