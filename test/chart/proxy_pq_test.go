@@ -325,7 +325,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 }
 
 func TestProxyTLSFloorCRD(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join(crdDir, "clusterproxytlsfloors.yaml"))
+	data, err := os.ReadFile(filepath.Join("..", "..", "pkg", "operator", "crds", "clusterproxytlsfloors.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
