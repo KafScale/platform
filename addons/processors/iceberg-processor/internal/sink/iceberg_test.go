@@ -51,7 +51,7 @@ func TestRecordsToArrow(t *testing.T) {
 		},
 	}
 
-	rdr, err := recordsToArrow(arrowSchema, nil, records)
+	rdr, _, err := recordsToArrow(arrowSchema, nil, records)
 	if err != nil {
 		t.Fatalf("recordsToArrow: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestRecordsToArrowWithColumns(t *testing.T) {
 		{Name: "status", Type: "string"},
 	}
 
-	rdr, err := recordsToArrow(arrowSchema, columns, records)
+	rdr, _, err := recordsToArrow(arrowSchema, columns, records)
 	if err != nil {
 		t.Fatalf("recordsToArrow: %v", err)
 	}

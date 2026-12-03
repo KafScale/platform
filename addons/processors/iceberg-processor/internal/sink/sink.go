@@ -35,6 +35,6 @@ type Record struct {
 
 // Writer writes records to a downstream system (Iceberg, OLAP, etc).
 type Writer interface {
-	Write(ctx context.Context, records []Record) error
+	Write(ctx context.Context, records []Record) (skipped int, err error)
 	Close(ctx context.Context) error
 }

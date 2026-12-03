@@ -180,6 +180,15 @@ mappings:
       allow_type_widening: true
 ```
 
+A column with `required: true` is NOT NULL in the table. A record whose value is
+not JSON, or has no usable value for a required column, is not written. This
+holds for columns from the mapping and for columns from the registry, because
+the writer checks the columns it writes. The writer skips such a record, counts
+it in `kafscale_processor_records_total{result="missing_required"}`, and the
+processor commits past it. The writer logs one line per write with the number of
+skipped records, the column and the first offset. Skipped records are not kept
+anywhere, so a topic where every record is skipped points at a wrong mapping.
+
 Registry-driven columns:
 ```yaml
 schema:
@@ -227,6 +236,15 @@ Validation fetches schemas from `schema.registry.base_url/<topic>.json`.
   segment discovery.
 - `etcd`: requires `etcd.endpoints` and skips S3 topic listing.
 - `s3`: ignores etcd and relies on S3 listing only.
+
+Every mode lists only the topics named in `mappings`, so other topics in the
+bucket cost nothing on a poll. A segment whose footer has been verified is
+remembered while it stays in the listing, so a poll reads footers only for
+segments it has not seen before. The memory is keyed by object key, size and
+last-modified time, so an object that is replaced is checked again. It holds up
+to 500000 segments and then drops older entries to make room. A segment that
+leaves the listing is forgotten, which includes a topic that leaves the etcd
+snapshot for a while. A new mapped topic is picked up on the next poll.
 
 ## Offsets and Leases
 
@@ -369,7 +387,8 @@ Default metrics bind: `KAFSCALE_METRICS_ADDR` (default `:9093`).
 - `/healthz` returns `ok`.
 
 Key metrics:
-- `kafscale_processor_records_total{topic,result}`
+- `kafscale_processor_records_total{topic,result}` with `result` of `written`,
+  `invalid`, `missing_required` or `skipped_lfs`
 - `kafscale_processor_batches_total{topic}`
 - `kafscale_processor_write_latency_ms{topic}`
 - `kafscale_processor_errors_total{stage}`

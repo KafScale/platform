@@ -17,6 +17,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -94,7 +95,41 @@ func (s *Server) listCurrentSegments(ctx context.Context, lister discovery.Liste
 			out = append(out, segment)
 		}
 	}
+	if err := s.requireKnownTopics(ctx, out, topics); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+func (s *Server) requireKnownTopics(ctx context.Context, segments []discovery.SegmentRef, topics []string) error {
+	withData := make(map[string]bool, len(segments))
+	for _, segment := range segments {
+		withData[segment.Topic] = true
+	}
+	var known map[string]bool
+	for _, topic := range topics {
+		if topic == "" || withData[topic] {
+			continue
+		}
+		if known == nil {
+			resolver, err := s.getResolver()
+			if err != nil {
+				return err
+			}
+			names, err := resolver.Topics(ctx)
+			if err != nil {
+				return err
+			}
+			known = make(map[string]bool, len(names))
+			for _, name := range names {
+				known[name] = true
+			}
+		}
+		if !known[topic] {
+			return fmt.Errorf("unknown topic %q: unquoted names are lowercased, so quote the name to keep its case", topic)
+		}
+	}
+	return nil
 }
 
 func latestGenerations(segments []discovery.SegmentRef) map[string]int64 {

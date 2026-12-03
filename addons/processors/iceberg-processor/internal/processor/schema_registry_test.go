@@ -126,9 +126,9 @@ func TestStrictInvalidRecordStopsPoll(t *testing.T) {
 
 type shutdownAfterWriteSink struct{ cancel context.CancelFunc }
 
-func (s *shutdownAfterWriteSink) Write(ctx context.Context, records []sink.Record) error {
+func (s *shutdownAfterWriteSink) Write(ctx context.Context, records []sink.Record) (int, error) {
 	s.cancel()
-	return nil
+	return 0, nil
 }
 
 func (s *shutdownAfterWriteSink) Close(ctx context.Context) error { return nil }

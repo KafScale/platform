@@ -201,7 +201,18 @@ System introspection:
 
 Supported SQL subset:
 - `SELECT` with projections and aliases.
-- `WHERE` on `_partition`, `_offset`, `_ts`, `_key`.
+- `WHERE` on `_partition`, `_offset`, `_ts`, `_key`, joined with `AND`:
+  - `_partition = <n>`.
+  - `_offset` and `_ts` with `=`, `<`, `<=`, `>`, `>=`, and `_ts BETWEEN <a> AND <b>`.
+  - `_ts` values are epoch milliseconds or a quoted timestamp such as `'2026-01-01 10:00:00'`, `'2026-01-01T10:00:00Z'` or `'2026-01-01'`. Use `LAST <duration>` for a window relative to now.
+  - A bare number is epoch milliseconds, so epoch seconds match nothing.
+  - A timestamp without a zone is read as UTC.
+  - A date without a time means 00:00:00.000 UTC, so `_ts <= '2026-01-01'` leaves out the rest of that day.
+  - `BETWEEN` includes both ends. `<` and `>` are exact to the millisecond.
+  - `_key = '<text>'` compares the record key with the quoted text. Double a single quote to write one inside the text.
+  - Joins do not accept `WHERE` filters.
+- Topic names that contain a hyphen or keep their case can be quoted with double quotes, for example `FROM "c-zstd"`. Unquoted names are lowercased, so a topic with capital letters must be quoted: `FROM Orders` looks for `orders` and fails with `unknown topic` when only `Orders` exists. Write `FROM "Orders"`. Qualified columns and aliases follow the same rule.
+- A query on a topic that has no current data and is not known to the metadata fails with `unknown topic`. Old segments of a deleted topic do not count. A known topic without data returns zero rows. The metadata is a cached snapshot, so a topic created in the last few seconds can report `unknown topic` until the snapshot refreshes.
 - `ORDER BY _ts` (ASC/DESC).
 - Aggregates: `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`.
 - `GROUP BY` on explicit columns.

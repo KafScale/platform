@@ -22,11 +22,16 @@ import (
 
 // Concurrent requests may still hold the failed handle after another request
 // has restored a new log under the same lease. Only evict that exact handle.
-func (h *handler) dropConflictingPartitionLog(topic string, partition int32, failed *storage.PartitionLog) {
+func (h *handler) evictPartitionLog(topic string, partition int32, failed *storage.PartitionLog) {
 	h.logMu.Lock()
 	defer h.logMu.Unlock()
 	if h.logs[topic][partition] == failed {
 		delete(h.logs[topic], partition)
 		delete(h.logTokens, metadata.PartitionID{Topic: topic, Partition: partition})
 	}
+}
+
+func (h *handler) dropConflictingPartitionLog(topic string, partition int32, failed *storage.PartitionLog) {
+	h.evictPartitionLog(topic, partition, failed)
+	failed.Close()
 }

@@ -78,8 +78,7 @@ func TestDemoStack(t *testing.T) {
 	releasePort(t, brokerAddr)
 
 	topicNames := demoTopicNames()
-	meta := operator.BuildClusterMetadata(cluster, buildDemoTopics(topicNames, cluster.Name))
-	overrideBrokerEndpoints(&meta, brokerAddr)
+	meta := buildDemoMetadata(cluster, buildDemoTopics(topicNames, cluster.Name), brokerAddr)
 	if err := operator.PublishMetadataSnapshot(demoCtx, endpoints, meta); err != nil {
 		t.Fatalf("publish snapshot: %v", err)
 	}
@@ -227,6 +226,12 @@ func buildDemoTopics(names []string, clusterName string) []kafscalev1.KafscaleTo
 		})
 	}
 	return topics
+}
+
+func buildDemoMetadata(cluster *kafscalev1.KafscaleCluster, topics []kafscalev1.KafscaleTopic, addr string) metadata.ClusterMetadata {
+	meta := operator.BuildClusterMetadataForBrokers(cluster, topics, 1)
+	overrideBrokerEndpoints(&meta, addr)
+	return meta
 }
 
 func overrideBrokerEndpoints(meta *metadata.ClusterMetadata, addr string) {

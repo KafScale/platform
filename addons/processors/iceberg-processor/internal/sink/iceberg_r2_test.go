@@ -128,10 +128,10 @@ func TestWriteReloadsTableAfterR2CommitConflict(t *testing.T) {
 	if _, _, err := first.loadTable(ctx, "orders"); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Write(ctx, r2Records(0)); err != nil {
+	if _, err := second.Write(ctx, r2Records(0)); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.Write(ctx, r2Records(1)); err != nil {
+	if _, err := first.Write(ctx, r2Records(1)); err != nil {
 		t.Fatalf("write after concurrent commit: %v", err)
 	}
 	if got := len(cat.meta.Snapshots()); got != 2 {
@@ -149,7 +149,7 @@ func TestWriteDropsCachedTableAfterFailedCommit(t *testing.T) {
 		schemas:   map[string]*topicSchema{},
 		tables:    map[string]*table.Table{},
 	}
-	if err := writer.Write(context.Background(), r2Records(0)); err == nil {
+	if _, err := writer.Write(context.Background(), r2Records(0)); err == nil {
 		t.Fatal("expected write error")
 	}
 	if _, ok := writer.tables["orders"]; ok {
@@ -243,7 +243,7 @@ func TestWriteCachesAppendedTableWhenReloadFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	cat.loadErr = errors.New("ServiceUnavailable: catalog busy")
-	if err := writer.Write(ctx, r2Records(0)); err != nil {
+	if _, err := writer.Write(ctx, r2Records(0)); err != nil {
 		t.Fatal(err)
 	}
 	cached := writer.tables["orders"]
@@ -287,7 +287,7 @@ func TestWriteDropsCachedTableWhenCancelledDuringRetry(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cat.onCommit = cancel
-	if err := writer.Write(ctx, r2Records(0)); !errors.Is(err, context.Canceled) {
+	if _, err := writer.Write(ctx, r2Records(0)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
 	if _, ok := writer.tables["orders"]; ok {

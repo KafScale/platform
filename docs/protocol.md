@@ -207,6 +207,39 @@ buffered tail; read-committed requests remain bounded by durable offsets.
 Earliest (`-2`) and latest (`-1`) responses use timestamp `-1`. Other negative
 timestamp selectors return `INVALID_REQUEST`.
 
+Buffered records are flushed to S3 after `KAFSCALE_FLUSH_INTERVAL_MS` (default
+500) even when no later write arrives, so an acks=0 tail becomes readable within
+one interval. When a flush fails, the retry waits twice as long each time, up to
+30 seconds. A value of zero or less for `KAFSCALE_FLUSH_INTERVAL_MS` is replaced
+by the default and logged as a warning, because without the interval a buffered
+tail would never be flushed. Before a partition is handed to another broker, the broker flushes its buffered
+tail while it still holds the lease. A failed flush is retried up to 3 times with
+a growing delay, and all attempts together must finish within 10 seconds. If
+every attempt fails or the time runs out, the broker logs an error, adds one to
+`kafscale_broker_handover_flush_failures_total`, and releases the partition. A
+handover that is still running when shutdown starts is cancelled. It does not
+release the partition, so the broker keeps the lease and the log, the shutdown
+flush writes the buffered records under that lease, and releasing the leases
+comes last. The rebalance loop stops handing over partitions.
+
+On a graceful shutdown the broker stops accepting connections, waits up to 5
+seconds for requests that are already running, flushes all buffered partitions in
+parallel (8 at a time), and then releases its leases. The flush has
+`KAFSCALE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS` (default 20) to finish, and one error
+line reports how many partitions failed. The flush stops waiting for a partition
+that is still busy when the budget ends and counts it as failed, so the broker
+always moves on to releasing its leases within the budget. The operator sets
+`terminationGracePeriodSeconds` on the broker StatefulSet to 60 by default, so
+Kubernetes does not kill the pod mid-flush, and passes the grace period minus 30
+seconds to brokers as the flush budget. Change it with the chart value
+`operator.brokerTerminationGracePeriodSeconds` or the operator variable
+`KAFSCALE_OPERATOR_BROKER_TERMINATION_GRACE_SECONDS`. A crash or kill before the
+flush loses the buffered records. Produce requests that start after the shutdown
+begins are answered with `NOT_LEADER_OR_FOLLOWER` without taking a new partition lease. A produce request that was
+already running and takes longer than the 5 second wait can still buffer a record
+after that partition was flushed, and with `KAFSCALE_PRODUCE_SYNC_FLUSH=false` that
+record can be lost on release.
+
 A sparse time index is persisted in each S3 `.index` object. Its cumulative
 maxima are computed from record timestamps, including compressed records.
 Producer-supplied timestamp-type flags and maxima are normalized to CreateTime
