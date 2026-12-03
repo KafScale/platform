@@ -16,8 +16,11 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -240,11 +243,11 @@ func TestRunJobAppliesTheKafscaleClusterCRDOnRequest(t *testing.T) {
 	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{Timeout: 10 * time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	failing := floorJobClient(t, interceptor.Funcs{Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+	failing := floorJobClient(t, interceptor.Funcs{Create: func(ctx context.Context, w client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 		if obj.GetName() == kafscaleClusterCRDName {
 			return errors.New("boom")
 		}
-		return nil
+		return w.Create(ctx, obj, opts...)
 	}})
 	if err := RunProxyTLSFloorJob(ctx, failing, FloorJobOptions{ApplyClusterCRD: true, Timeout: 10 * time.Second}); err == nil {
 		t.Fatal("a failure to apply the KafscaleCluster CRD must fail the job")
@@ -585,5 +588,19 @@ func TestParseFloorJobArgs(t *testing.T) {
 	_ = flags.Set("a")
 	if flags.String() != "a" {
 		t.Fatal(flags.String())
+	}
+}
+
+func TestEmbeddedCRDsEqualTheChartCopies(t *testing.T) {
+	for name, embedded := range map[string][]byte{
+		"kafscaleclusters.yaml": kafscaleClusterCRD,
+	} {
+		chart, err := os.ReadFile(filepath.Join("..", "..", "deploy", "helm", "kafscale", "crds", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(chart, embedded) {
+			t.Fatalf("pkg/operator/crds/%s differs from the chart copy; run python3 hack/update_affinity_schema.py", name)
+		}
 	}
 }

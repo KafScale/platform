@@ -277,12 +277,14 @@ chart installs ValidatingAdmissionPolicies and a cluster scoped
 `ClusterProxyTLSFloor` named `<proxy namespace>.<release>`. A pre-install and
 pre-upgrade hook Job installs the CRD and writes the floor, so there is nothing
 to apply by hand. A downgrade is one `helm upgrade` with
-`proxy.tls.pq.allowDowngrade=true` followed by one without it. An image change,
-including a chart version bump, needs the floor annotation first, and the Job
-prints the exact `kubectl annotate` command when it is missing. The chart guards
+`proxy.tls.pq.allowDowngrade=true` followed by one without it. The chart
+image, including a chart version bump, and `proxy.guard.allowedImages` are not a
+downgrade. The hook Job also checks that the proxy namespace is isolated, and
+`proxy.guard.trustedSubjects`, `proxy.guard.trustedControllers` and
+`proxy.guard.allowSharedNamespace` tune that check. The chart guards
 the operator proxy the same way with `operator.proxyTLSFloorGuard.enabled`, and
 `proxy.namespace` or `spec.lfsProxy.namespace` moves the proxy into a dedicated
-namespace, which the guard requires unless `allowSharedNamespace` is set. See
+namespace that the administrator annotated with `kafscale.io/proxy-for`, which the guard requires unless `allowSharedNamespace` is set. See
 [Post-quantum key exchange](../../../docs/kafka-authentication.md#post-quantum-key-exchange)
 for the profiles, the limits, the exact `helm uninstall` and disable commands and
 [Upgrading to 2.3.0](../../../docs/kafka-authentication.md#upgrading-to-230).

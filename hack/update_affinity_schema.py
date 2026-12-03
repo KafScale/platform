@@ -27,6 +27,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CRD = ROOT / "deploy/helm/kafscale/crds/kafscaleclusters.yaml"
+EMBEDDED = ROOT / "pkg/operator/crds/kafscaleclusters.yaml"
 GENERATOR = "sigs.k8s.io/controller-tools/cmd/controller-gen@v0.20.1"
 
 
@@ -56,10 +57,11 @@ def main():
             insert_affinity(lines, section, schema)
         updated = "".join(lines)
     if args.check:
-        if updated != original:
+        if updated != original or EMBEDDED.read_text() != original:
             raise SystemExit("Affinity CRD schema is stale; run python3 hack/update_affinity_schema.py")
     else:
         CRD.write_text(updated)
+        EMBEDDED.write_text(updated)
 
 
 def insert_affinity(lines, section, schema):
