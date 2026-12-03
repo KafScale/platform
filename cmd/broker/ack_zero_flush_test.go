@@ -17,7 +17,9 @@ package main
 
 import (
 	"context"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -210,7 +212,9 @@ func TestFlushAllLogsMakesBufferedRecordsDurable(t *testing.T) {
 	if s3.uploads["orders"].Load() != 0 {
 		t.Fatal("record flushed before shutdown")
 	}
-	h.flushAllLogs(context.Background())
+	if failed := h.flushAllLogs(context.Background()); failed != 0 {
+		t.Fatalf("%d logs failed to flush", failed)
+	}
 	if s3.uploads["orders"].Load() != 1 {
 		t.Fatal("buffered record was not flushed on shutdown")
 	}
@@ -225,7 +229,9 @@ func TestFlushAllLogsReportsFailures(t *testing.T) {
 	h.logConfig.Buffer.FlushInterval = time.Hour
 	produceAcksZero(t, h, "orders")
 	s3.conflict.Store(true)
-	h.flushAllLogs(context.Background())
+	if failed := h.flushAllLogs(context.Background()); failed != 1 {
+		t.Fatalf("expected one failed log, got %d", failed)
+	}
 	if s3.uploads["orders"].Load() != 0 {
 		t.Fatal("failed flush uploaded a segment")
 	}
@@ -238,5 +244,147 @@ func TestFlushIntervalFromEnv(t *testing.T) {
 		if got := flushIntervalFromEnv(testLogger()); got != want {
 			t.Fatalf("value %q gave %v, want %v", value, got, want)
 		}
+	}
+}
+
+func TestShutdownFlushTimeoutFromEnv(t *testing.T) {
+	cases := map[string]time.Duration{"": 20 * time.Second, "45": 45 * time.Second, "0": 20 * time.Second, "-1": 20 * time.Second}
+	for value, want := range cases {
+		t.Setenv("KAFSCALE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS", value)
+		if got := shutdownFlushTimeoutFromEnv(testLogger()); got != want {
+			t.Fatalf("value %q gave %v, want %v", value, got, want)
+		}
+	}
+}
+
+func TestShutdownFlushRunsAfterInFlightRequestsFinish(t *testing.T) {
+	s3 := newCountingS3("orders")
+	h := newTestHandler(metadata.NewInMemoryStore(defaultMetadata()))
+	t.Cleanup(h.coordinator.Stop)
+	h.s3 = s3
+	h.logConfig.Buffer.MaxBytes = 1 << 20
+	h.logConfig.Buffer.FlushInterval = time.Hour
+	produceAcksZero(t, h, "orders")
+	var uploadsWhenDrained int32 = -1
+	wait := func() {
+		produceAcksZero(t, h, "orders")
+		uploadsWhenDrained = s3.uploads["orders"].Load()
+	}
+	drained, failed := h.shutdownFlush(wait, 10*time.Second, 10*time.Second)
+	if !drained || failed != 0 {
+		t.Fatalf("drained %v, failed %d", drained, failed)
+	}
+	if uploadsWhenDrained != 0 {
+		t.Fatalf("flushed %d segments before the drain finished", uploadsWhenDrained)
+	}
+	if got := h.logs["orders"][0].BufferedHighWatermark(); got != 2 {
+		t.Fatalf("high watermark %d, want both records", got)
+	}
+	if s3.uploads["orders"].Load() != 1 {
+		t.Fatalf("expected one flush covering both records, got %d", s3.uploads["orders"].Load())
+	}
+}
+
+func TestShutdownFlushStillFlushesWhenTheDrainTimesOut(t *testing.T) {
+	s3 := newCountingS3("orders")
+	h := newTestHandler(metadata.NewInMemoryStore(defaultMetadata()))
+	t.Cleanup(h.coordinator.Stop)
+	h.s3 = s3
+	h.logConfig.Buffer.MaxBytes = 1 << 20
+	h.logConfig.Buffer.FlushInterval = time.Hour
+	produceAcksZero(t, h, "orders")
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	drained, failed := h.shutdownFlush(func() { <-release }, time.Millisecond, 10*time.Second)
+	if drained || failed != 0 {
+		t.Fatalf("drained %v, failed %d", drained, failed)
+	}
+	if s3.uploads["orders"].Load() != 1 {
+		t.Fatal("buffered record was not flushed after the drain timed out")
+	}
+}
+
+type barrierS3 struct {
+	*storage.MemoryS3Client
+	need    int32
+	current atomic.Int32
+	peak    atomic.Int32
+	reached chan struct{}
+	once    sync.Once
+}
+
+func (s *barrierS3) UploadSegment(ctx context.Context, key string, body []byte) error {
+	now := s.current.Add(1)
+	defer s.current.Add(-1)
+	for {
+		peak := s.peak.Load()
+		if now <= peak || s.peak.CompareAndSwap(peak, now) {
+			break
+		}
+	}
+	if now >= s.need {
+		s.once.Do(func() { close(s.reached) })
+	}
+	select {
+	case <-s.reached:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.MemoryS3Client.UploadSegment(ctx, key, body)
+}
+
+func TestFlushAllLogsFlushesInParallelWithABound(t *testing.T) {
+	original := shutdownFlushParallelism
+	shutdownFlushParallelism = 3
+	t.Cleanup(func() { shutdownFlushParallelism = original })
+	s3 := &barrierS3{MemoryS3Client: storage.NewMemoryS3Client(), need: 3, reached: make(chan struct{})}
+	h := newTestHandler(metadata.NewInMemoryStore(defaultMetadata()))
+	t.Cleanup(h.coordinator.Stop)
+	cfg := storage.PartitionLogConfig{
+		Buffer:  storage.WriteBufferConfig{MaxBytes: 1 << 20, FlushInterval: time.Hour},
+		Segment: storage.SegmentWriterConfig{IndexIntervalMessages: 1},
+	}
+	h.logs = map[string]map[int32]*storage.PartitionLog{}
+	for i := 0; i < 6; i++ {
+		topic := string(rune('a' + i))
+		plog := storage.NewPartitionLog("default", topic, 0, 0, s3, nil, cfg, nil, nil, nil)
+		batch, err := storage.NewRecordBatchFromBytes(testBatchBytes(0, 0, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := plog.AppendBatches(context.Background(), []storage.RecordBatch{batch}, false); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(plog.Close)
+		h.logs[topic] = map[int32]*storage.PartitionLog{0: plog}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if failed := h.flushAllLogs(ctx); failed != 0 {
+		t.Fatalf("%d logs failed to flush", failed)
+	}
+	if s3.peak.Load() != 3 {
+		t.Fatalf("peak concurrency %d, want exactly the bound of 3", s3.peak.Load())
+	}
+}
+
+func TestHandoverFlushFailureIsCounted(t *testing.T) {
+	s3 := newCountingS3("orders")
+	h := newTestHandler(metadata.NewInMemoryStore(defaultMetadata()))
+	t.Cleanup(h.coordinator.Stop)
+	h.s3 = s3
+	h.logConfig.Buffer.MaxBytes = 1 << 20
+	h.logConfig.Buffer.FlushInterval = time.Hour
+	produceAcksZero(t, h, "orders")
+	s3.conflict.Store(true)
+	released := 0
+	cachedLog(h, "orders").DrainAndRelease(func() { released++ })
+	if released != 1 || h.handoverFlushFailures.Load() != 1 {
+		t.Fatalf("released %d times, failures %d", released, h.handoverFlushFailures.Load())
+	}
+	rec := httptest.NewRecorder()
+	h.metricsHandler(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), "kafscale_broker_handover_flush_failures_total 1\n") {
+		t.Fatal("handover failure counter missing from the metrics output")
 	}
 }

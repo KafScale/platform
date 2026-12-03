@@ -18,15 +18,20 @@ package main
 import (
 	"context"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/storage"
 )
 
 const (
-	defaultFlushIntervalMs = 500
-	shutdownFlushTimeout   = 10 * time.Second
+	defaultFlushIntervalMs      = 500
+	defaultShutdownFlushSeconds = 20
+	shutdownDrainTimeout        = 5 * time.Second
 )
+
+var shutdownFlushParallelism = 8
 
 func flushIntervalFromEnv(logger *slog.Logger) time.Duration {
 	ms := parseEnvInt("KAFSCALE_FLUSH_INTERVAL_MS", defaultFlushIntervalMs)
@@ -37,18 +42,70 @@ func flushIntervalFromEnv(logger *slog.Logger) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-func (h *handler) flushAllLogs(ctx context.Context) {
+func shutdownFlushTimeoutFromEnv(logger *slog.Logger) time.Duration {
+	seconds := parseEnvInt("KAFSCALE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS", defaultShutdownFlushSeconds)
+	if seconds <= 0 {
+		logger.Warn("KAFSCALE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS must be positive, using the default", "value", seconds, "default", defaultShutdownFlushSeconds)
+		seconds = defaultShutdownFlushSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func waitBounded(wait func(), timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (h *handler) shutdownFlush(wait func(), drainTimeout, flushTimeout time.Duration) (bool, int) {
+	drained := waitBounded(wait, drainTimeout)
+	if !drained {
+		h.logger.Warn("in-flight requests were still running when the drain time ran out", "timeout", drainTimeout)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+	defer cancel()
+	return drained, h.flushAllLogs(ctx)
+}
+
+func (h *handler) flushAllLogs(ctx context.Context) int {
 	h.logMu.Lock()
 	var logs []*storage.PartitionLog
 	for _, partitions := range h.logs {
 		for _, plog := range partitions {
-			logs = append(logs, plog)
+			if plog != nil {
+				logs = append(logs, plog)
+			}
 		}
 	}
 	h.logMu.Unlock()
+	var failed atomic.Int32
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, max(shutdownFlushParallelism, 1))
 	for _, plog := range logs {
-		if err := plog.Flush(ctx); err != nil {
-			h.logger.Warn("flush on shutdown failed", "error", err)
-		}
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			if err := plog.Flush(ctx); err != nil {
+				failed.Add(1)
+				h.logger.Warn("flush on shutdown failed", "error", err)
+			}
+		}()
 	}
+	wg.Wait()
+	if n := int(failed.Load()); n > 0 {
+		h.logger.Error("buffered records were not flushed on shutdown", "failed", n, "total", len(logs))
+	}
+	return int(failed.Load())
 }

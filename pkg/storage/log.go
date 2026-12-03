@@ -51,8 +51,9 @@ type PartitionLogOptions struct {
 	// CheckOwnership fences handles retained across a lease handoff.
 	CheckOwnership func() error
 	// CommitOffsets publishes durable offsets while readers wait. It must not call this log.
-	CommitOffsets func(context.Context, *SegmentArtifact) error
-	OnFenced      func()
+	CommitOffsets        func(context.Context, *SegmentArtifact) error
+	OnReleaseFlushFailed func(error)
+	OnFenced             func()
 }
 
 // PartitionLog coordinates buffering, segment serialization, S3 uploads, and caching.
@@ -78,7 +79,7 @@ type PartitionLog struct {
 	flushTimer   *time.Timer
 	timerGen     uint64
 	flushFails   int
-	closed       bool
+	closed       atomic.Bool
 
 	uploadConflict atomic.Pointer[partitionLogFailure]
 }
@@ -342,17 +343,40 @@ func (l *PartitionLog) DrainAndRelease(release func()) {
 	l.appendMu.Lock()
 	defer l.appendMu.Unlock()
 	if l.bufferedSize() > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), flushTimerTimeout)
-		_, _, err := l.appendLocked(ctx, nil, true, false)
-		cancel()
-		if err != nil {
-			l.logger().Warn("flush before release failed", "topic", l.topic, "partition", l.partition, "error", err)
-		}
+		l.flushBeforeRelease()
 	}
 	l.mu.Lock()
 	l.stopFlushTimerLocked()
 	l.mu.Unlock()
 	release()
+}
+
+var (
+	releaseFlushAttempts = 3
+	releaseFlushBackoff  = 2 * time.Second
+)
+
+func (l *PartitionLog) flushBeforeRelease() {
+	delay := releaseFlushBackoff
+	var err error
+	for attempt := 1; attempt <= releaseFlushAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), flushTimerTimeout)
+		_, _, err = l.appendLocked(ctx, nil, true, false)
+		cancel()
+		if err == nil {
+			return
+		}
+		l.logger().Warn("flush before release failed", "topic", l.topic, "partition", l.partition, "attempt", attempt, "error", err)
+		if attempt == releaseFlushAttempts || l.CheckOwnership() != nil {
+			break
+		}
+		time.Sleep(delay)
+		delay *= 2
+	}
+	l.logger().Error("buffered records were not flushed before releasing the partition", "topic", l.topic, "partition", l.partition, "error", err)
+	if l.cfg.OnReleaseFlushFailed != nil {
+		l.cfg.OnReleaseFlushFailed(err)
+	}
 }
 
 func (l *PartitionLog) bufferedSize() int {
@@ -362,10 +386,12 @@ func (l *PartitionLog) bufferedSize() int {
 }
 
 func (l *PartitionLog) Close() {
-	l.mu.Lock()
-	l.closed = true
-	l.stopFlushTimerLocked()
-	l.mu.Unlock()
+	l.closed.Store(true)
+	go func() {
+		l.mu.Lock()
+		l.stopFlushTimerLocked()
+		l.mu.Unlock()
+	}()
 }
 
 // appendBatches also accepts an empty set for an explicit Flush.
@@ -513,7 +539,7 @@ func (l *PartitionLog) flushDelayLocked() time.Duration {
 }
 
 func (l *PartitionLog) armFlushTimerLocked() {
-	if l.cfg.Buffer.FlushInterval <= 0 || l.flushTimer != nil || l.closed {
+	if l.cfg.Buffer.FlushInterval <= 0 || l.flushTimer != nil || l.closed.Load() {
 		return
 	}
 	gen := l.timerGen
@@ -530,7 +556,7 @@ func (l *PartitionLog) stopFlushTimerLocked() {
 
 func (l *PartitionLog) flushBuffered(gen uint64) {
 	l.mu.Lock()
-	if l.closed || gen != l.timerGen {
+	if l.closed.Load() || gen != l.timerGen {
 		l.mu.Unlock()
 		return
 	}

@@ -212,10 +212,22 @@ Buffered records are flushed to S3 after `KAFSCALE_FLUSH_INTERVAL_MS` (default
 one interval. When a flush fails, the retry waits twice as long each time, up to
 30 seconds. A value of zero or less for `KAFSCALE_FLUSH_INTERVAL_MS` is replaced
 by the default and logged as a warning, because without the interval a buffered
-tail would never be flushed. The broker also flushes the buffered tail of a
-partition before it hands the partition to another broker and flushes all
-partitions on a graceful shutdown. A crash or kill before the flush loses the
-buffered records.
+tail would never be flushed. Before a partition is handed to another broker, the broker flushes its buffered
+tail while it still holds the lease. A failed flush is retried up to 3 times with
+a growing delay. If every attempt fails, the broker logs an error, adds one to
+`kafscale_broker_handover_flush_failures_total`, and releases the partition.
+
+On a graceful shutdown the broker stops accepting connections, waits up to 5
+seconds for requests that are already running, flushes all buffered partitions in
+parallel (8 at a time), and then releases its leases. The flush has
+`KAFSCALE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS` (default 20) to finish, and one error
+line reports how many partitions failed. The operator sets
+`terminationGracePeriodSeconds` on the broker StatefulSet to 60 by default, so
+Kubernetes does not kill the pod mid-flush, and passes the grace period minus 30
+seconds to brokers as the flush budget. Change it with the chart value
+`operator.brokerTerminationGracePeriodSeconds` or the operator variable
+`KAFSCALE_OPERATOR_BROKER_TERMINATION_GRACE_SECONDS`. A crash or kill before the
+flush loses the buffered records.
 
 A sparse time index is persisted in each S3 `.index` object. Its cumulative
 maxima are computed from record timestamps, including compressed records.

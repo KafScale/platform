@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,45 +65,46 @@ const (
 )
 
 type handler struct {
-	apiVersions          []kmsg.ApiVersionsResponseApiKey
-	store                metadata.Store
-	s3                   storage.S3Client
-	cache                *cache.SegmentCache
-	logs                 map[string]map[int32]*storage.PartitionLog
-	logTokens            map[metadata.PartitionID]uint64
-	logMu                sync.RWMutex
-	logInit              singleflight.Group
-	logConfig            storage.PartitionLogConfig
-	timeIndexBatches     int32
-	coordinator          *broker.GroupCoordinator
-	leaseManager         *metadata.PartitionLeaseManager
-	groupLeaseManager    *metadata.GroupLeaseManager
-	retentionSweepLease  *metadata.LeaseManager
-	s3Health             *broker.S3HealthMonitor
-	s3Namespace          string
-	brokerInfo           protocol.MetadataBroker
-	logger               *slog.Logger
-	autoCreateTopics     bool
-	autoCreatePartitions int32
-	allowAdminAPIs       bool
-	traceKafka           bool
-	produceRate          *throughputTracker
-	fetchRate            *throughputTracker
-	produceLatency       *histogram
-	consumerLag          *lagMetrics
-	startTime            time.Time
-	cpuTracker           *cpuTracker
-	cacheSize            int
-	readAhead            int
-	segmentBytes         int
-	flushInterval        time.Duration
-	flushOnAck           bool
-	adminMetrics         *adminMetrics
-	authorizer           *acl.Authorizer
-	authMetrics          *authMetrics
-	authLogMu            sync.Mutex
-	authLogLast          map[string]time.Time
-	s3sem                *semaphore.Weighted
+	apiVersions           []kmsg.ApiVersionsResponseApiKey
+	store                 metadata.Store
+	s3                    storage.S3Client
+	cache                 *cache.SegmentCache
+	logs                  map[string]map[int32]*storage.PartitionLog
+	logTokens             map[metadata.PartitionID]uint64
+	logMu                 sync.RWMutex
+	logInit               singleflight.Group
+	logConfig             storage.PartitionLogConfig
+	timeIndexBatches      int32
+	coordinator           *broker.GroupCoordinator
+	leaseManager          *metadata.PartitionLeaseManager
+	groupLeaseManager     *metadata.GroupLeaseManager
+	retentionSweepLease   *metadata.LeaseManager
+	s3Health              *broker.S3HealthMonitor
+	s3Namespace           string
+	brokerInfo            protocol.MetadataBroker
+	logger                *slog.Logger
+	autoCreateTopics      bool
+	autoCreatePartitions  int32
+	allowAdminAPIs        bool
+	traceKafka            bool
+	produceRate           *throughputTracker
+	fetchRate             *throughputTracker
+	produceLatency        *histogram
+	consumerLag           *lagMetrics
+	startTime             time.Time
+	cpuTracker            *cpuTracker
+	cacheSize             int
+	readAhead             int
+	segmentBytes          int
+	flushInterval         time.Duration
+	handoverFlushFailures atomic.Int64
+	flushOnAck            bool
+	adminMetrics          *adminMetrics
+	authorizer            *acl.Authorizer
+	authMetrics           *authMetrics
+	authLogMu             sync.Mutex
+	authLogLast           map[string]time.Time
+	s3sem                 *semaphore.Weighted
 }
 
 type etcdAvailability interface {
@@ -749,6 +751,9 @@ func (h *handler) metricsHandler(w http.ResponseWriter, r *http.Request) {
 	if h.consumerLag != nil {
 		h.consumerLag.WritePrometheus(&buf)
 	}
+	fmt.Fprintln(&buf, "# HELP kafscale_broker_handover_flush_failures_total Partition handovers that released a partition with buffered records still unflushed.")
+	fmt.Fprintln(&buf, "# TYPE kafscale_broker_handover_flush_failures_total counter")
+	fmt.Fprintf(&buf, "kafscale_broker_handover_flush_failures_total %d\n", h.handoverFlushFailures.Load())
 	h.writeRuntimeMetrics(&buf)
 	h.adminMetrics.writePrometheus(&buf)
 	h.authMetrics.writePrometheus(&buf)
@@ -2331,6 +2336,7 @@ func (h *handler) loadPartitionLog(ctx context.Context, topic string, partition 
 			var plog *storage.PartitionLog
 			cfg := storage.PartitionLogOptions{PartitionLogConfig: h.logConfig, TimeIndexIntervalBatches: h.timeIndexBatches}
 			cfg.OnFenced = func() { h.dropConflictingPartitionLog(topic, partition, plog) }
+			cfg.OnReleaseFlushFailed = func(error) { h.handoverFlushFailures.Add(1) }
 			if h.leaseManager != nil {
 				cfg.CheckOwnership = func() error {
 					if h.leaseManager.OwnershipToken(topic, partition) != token {
@@ -2660,9 +2666,7 @@ func main() {
 	// this broker drains. Clearing ownership tokens fences in-flight appends,
 	// even on cached logs. Fenced produces return NOT_LEADER_OR_FOLLOWER so
 	// clients retry on the new owner.
-	flushCtx, flushCancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
-	handler.flushAllLogs(flushCtx)
-	flushCancel()
+	handler.shutdownFlush(srv.Wait, shutdownDrainTimeout, shutdownFlushTimeoutFromEnv(logger))
 	if handler.leaseManager != nil {
 		handler.leaseManager.ReleaseAll()
 	}

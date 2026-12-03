@@ -230,10 +230,10 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 const (
-	operatorBrokerTerminationGraceEnv   = "KAFSCALE_OPERATOR_BROKER_TERMINATION_GRACE_SECONDS"
+	operatorBrokerTerminationGraceEnv    = "KAFSCALE_OPERATOR_BROKER_TERMINATION_GRACE_SECONDS"
 	defaultBrokerTerminationGraceSeconds = 60
-	brokerShutdownReserveSeconds        = 30
-	brokerShutdownFlushEnv              = "KAFSCALE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS"
+	brokerShutdownReserveSeconds         = 30
+	brokerShutdownFlushEnv               = "KAFSCALE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS"
 )
 
 func brokerTerminationGraceSeconds() int64 {

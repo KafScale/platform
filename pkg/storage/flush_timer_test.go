@@ -26,11 +26,17 @@ import (
 
 type toggleUploadS3 struct {
 	*MemoryS3Client
-	fail     atomic.Bool
-	conflict atomic.Bool
+	fail      atomic.Bool
+	conflict  atomic.Bool
+	failFirst atomic.Int32
+	attempts  atomic.Int32
 }
 
 func (s *toggleUploadS3) UploadSegment(ctx context.Context, key string, body []byte) error {
+	s.attempts.Add(1)
+	if s.failFirst.Add(-1) >= 0 {
+		return errors.New("simulated S3 upload failure")
+	}
 	if s.conflict.Load() {
 		return ErrPreconditionFailed
 	}
@@ -208,6 +214,27 @@ func TestPartitionLogFlushTimerOnEmptyBufferIsNoop(t *testing.T) {
 	}
 }
 
+func waitTimerStopped(t *testing.T, log *PartitionLog) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for timerArmed(log) {
+		select {
+		case <-deadline:
+			t.Fatal("timer still armed after Close")
+		case <-tick.C:
+		}
+	}
+}
+
+func fastReleaseRetries(t *testing.T) {
+	t.Helper()
+	original := releaseFlushBackoff
+	releaseFlushBackoff = time.Millisecond
+	t.Cleanup(func() { releaseFlushBackoff = original })
+}
+
 func timerGeneration(log *PartitionLog) uint64 {
 	log.mu.Lock()
 	defer log.mu.Unlock()
@@ -249,9 +276,7 @@ func TestPartitionLogCloseStopsTimerAndDisablesFlush(t *testing.T) {
 	appendUnflushed(t, log, 1)
 	gen := timerGeneration(log)
 	log.Close()
-	if timerArmed(log) {
-		t.Fatal("timer still armed after Close")
-	}
+	waitTimerStopped(t, log)
 	log.flushBuffered(gen)
 	if log.buffer.Size() == 0 {
 		t.Fatal("closed log flushed its buffer")
@@ -366,7 +391,30 @@ func TestDrainAndReleaseFlushesBufferedTailBeforeRelease(t *testing.T) {
 	}
 }
 
-func TestDrainAndReleaseReleasesWhenFlushFails(t *testing.T) {
+func TestDrainAndReleaseRetriesThenReleasesAndReportsFailure(t *testing.T) {
+	fastReleaseRetries(t)
+	s3 := &toggleUploadS3{MemoryS3Client: NewMemoryS3Client()}
+	log := flushTimerLog(t, s3, time.Hour, nil, nil)
+	var reported []error
+	log.cfg.OnReleaseFlushFailed = func(err error) { reported = append(reported, err) }
+	appendUnflushed(t, log, 1)
+	s3.fail.Store(true)
+	s3.attempts.Store(0)
+	released := 0
+	log.DrainAndRelease(func() { released++ })
+	if released != 1 {
+		t.Fatalf("release ran %d times", released)
+	}
+	if s3.attempts.Load() != int32(releaseFlushAttempts) {
+		t.Fatalf("expected %d flush attempts, got %d", releaseFlushAttempts, s3.attempts.Load())
+	}
+	if len(reported) != 1 || reported[0] == nil {
+		t.Fatalf("expected one failure report, got %v", reported)
+	}
+}
+
+func TestDrainAndReleaseWithoutFailureCallback(t *testing.T) {
+	fastReleaseRetries(t)
 	s3 := &toggleUploadS3{MemoryS3Client: NewMemoryS3Client()}
 	log := flushTimerLog(t, s3, time.Hour, nil, nil)
 	appendUnflushed(t, log, 1)
@@ -376,6 +424,67 @@ func TestDrainAndReleaseReleasesWhenFlushFails(t *testing.T) {
 	if released != 1 {
 		t.Fatalf("release ran %d times", released)
 	}
+}
+
+func TestDrainAndReleaseSucceedsWhenALaterAttemptWorks(t *testing.T) {
+	fastReleaseRetries(t)
+	s3 := &toggleUploadS3{MemoryS3Client: NewMemoryS3Client()}
+	log := flushTimerLog(t, s3, time.Hour, nil, nil)
+	failures := 0
+	log.cfg.OnReleaseFlushFailed = func(error) { failures++ }
+	appendUnflushed(t, log, 2)
+	s3.failFirst.Store(2)
+	s3.attempts.Store(0)
+	released := 0
+	log.DrainAndRelease(func() { released++ })
+	if released != 1 || failures != 0 {
+		t.Fatalf("released %d times with %d reported failures", released, failures)
+	}
+	if s3.attempts.Load() != 3 || log.buffer.Size() != 0 {
+		t.Fatalf("attempts %d, buffered %d", s3.attempts.Load(), log.buffer.Size())
+	}
+}
+
+func TestDrainAndReleaseStopsRetryingOnceOwnershipIsLost(t *testing.T) {
+	fastReleaseRetries(t)
+	s3 := &toggleUploadS3{MemoryS3Client: NewMemoryS3Client()}
+	var calls atomic.Int32
+	check := func() error {
+		if calls.Add(1) > 1 {
+			return errors.New("not the owner")
+		}
+		return nil
+	}
+	log := flushTimerLog(t, s3, time.Hour, nil, check)
+	reported := 0
+	log.cfg.OnReleaseFlushFailed = func(error) { reported++ }
+	appendUnflushed(t, log, 1)
+	s3.fail.Store(true)
+	calls.Store(0)
+	s3.attempts.Store(0)
+	log.DrainAndRelease(func() {})
+	if s3.attempts.Load() != 1 || reported != 1 {
+		t.Fatalf("attempts %d, reports %d", s3.attempts.Load(), reported)
+	}
+}
+
+func TestCloseDoesNotWaitForTheLogLock(t *testing.T) {
+	log := flushTimerLog(t, NewMemoryS3Client(), time.Hour, nil, nil)
+	appendUnflushed(t, log, 1)
+	log.mu.Lock()
+	returned := make(chan struct{})
+	go func() {
+		log.Close()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		log.mu.Unlock()
+		t.Fatal("Close waited for the log lock")
+	}
+	log.mu.Unlock()
+	waitTimerStopped(t, log)
 }
 
 func TestDrainAndReleaseWithEmptyBufferJustReleases(t *testing.T) {
