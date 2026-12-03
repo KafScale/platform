@@ -152,10 +152,10 @@ func (k *proxyTLSKind) expectState(label, floor, floorAllow, deployProfile, depl
 }
 
 func (k *proxyTLSKind) cleanup(ctx context.Context) {
-	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), "--ignore-not-found")
-	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicy", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), "--ignore-not-found")
+	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), k.policy("operator-proxy-pod"), k.policy("operator-proxy-eph"), k.policy("operator-proxy-svc"), "--ignore-not-found")
+	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicy", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), k.policy("operator-proxy-pod"), k.policy("operator-proxy-eph"), k.policy("operator-proxy-svc"), "--ignore-not-found")
 	_ = execCommand(ctx, "helm", "uninstall", k.release, "--namespace", k.ns, "--ignore-not-found")
-	_ = execCommand(ctx, "kubectl", "delete", "configmap", "-l", "app=kafscale-proxy-tls-floor", "-A", "--ignore-not-found")
+	_ = execCommand(ctx, "kubectl", "delete", "proxytlsfloors.kafscale.io", "-l", "app=kafscale-proxy-tls-floor", "-A", "--ignore-not-found")
 	_ = execCommand(ctx, "kubectl", "delete", "namespace", k.ns, "--ignore-not-found", "--wait=true", "--timeout=120s")
 	_ = execCommand(ctx, "kubectl", "delete", "crd", "proxytlsfloors.kafscale.io", "--ignore-not-found")
 }
@@ -327,34 +327,36 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 		k.must("kubectl", "-n", k.ns, "apply", "-f", same)
 	})
 
-	t.Run("operator floor config maps", func(t *testing.T) {
+	t.Run("operator floor objects", func(t *testing.T) {
 		k.t = t
 		name := "kafscale-demo-proxy-tls-floor"
-		manifest := `apiVersion: v1
-kind: ConfigMap
+		manifest := `apiVersion: kafscale.io/v1
+kind: ProxyTLSFloor
 metadata:
   name: ` + name + `
   namespace: ` + k.ns + `
   labels:
     app: kafscale-proxy-tls-floor
-data:
+    cluster: demo
+spec:
   profile: ` + authn.TLSProfileStrict + `
-  requirePQ: "false"
+  requirePQ: false
+  image: ghcr.io/kafscale/kafscale-lfs-proxy:test
+  ports:
+    - "9092"
 `
 		path := filepath.Join(t.TempDir(), "operator-floor.yaml")
 		if err := os.WriteFile(path, []byte(manifest), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		lower := `{"spec":{"profile":"` + authn.TLSProfileHybridCNSA + `"}}`
 		k.must("kubectl", "apply", "-f", path)
-		k.deniedByPolicy("operator floor edit", "kubectl", "-n", k.ns, "patch", "configmap", name, "--type", "merge", "-p", `{"data":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
-		k.deniedByPolicy("operator floor label removal", "kubectl", "-n", k.ns, "label", "configmap", name, "app-")
-		k.deniedByPolicy("operator floor delete", "kubectl", "-n", k.ns, "delete", "configmap", name)
-		k.must("kubectl", "-n", k.ns, "annotate", "configmap", name, "kafscale.io/pq-allow-downgrade=true")
-		k.deniedByPolicy("annotated operator floor edit by an editor", "kubectl", "-n", k.ns, "patch", "configmap", name, "--type", "merge", "-p", `{"data":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
-		k.deniedByPolicy("annotated operator floor delete by an editor", "kubectl", "-n", k.ns, "delete", "configmap", name)
-		operator := "--as=system:serviceaccount:" + k.ns + ":" + k.release + "-kafscale"
-		k.must("kubectl", operator, "--as-group=system:masters", "-n", k.ns, "patch", "configmap", name, "--type", "merge", "-p", `{"data":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
-		k.must("kubectl", operator, "--as-group=system:masters", "-n", k.ns, "delete", "configmap", name)
+		k.deniedByPolicy("operator floor edit", "kubectl", "-n", k.ns, "patch", "proxytlsfloor", name, "--type", "merge", "-p", lower)
+		k.deniedByPolicy("operator floor label removal", "kubectl", "-n", k.ns, "label", "proxytlsfloor", name, "app-")
+		k.deniedByPolicy("operator floor delete", "kubectl", "-n", k.ns, "delete", "proxytlsfloor", name)
+		k.must("kubectl", "-n", k.ns, "annotate", "proxytlsfloor", name, "kafscale.io/pq-allow-downgrade=true")
+		k.must("kubectl", "-n", k.ns, "patch", "proxytlsfloor", name, "--type", "merge", "-p", lower)
+		k.must("kubectl", "-n", k.ns, "delete", "proxytlsfloor", name)
 	})
 }
 

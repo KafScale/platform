@@ -18,7 +18,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
@@ -478,6 +477,84 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	unstructured.RemoveNestedField(second.Object, "metadata", "uid")
 	denied("creating a second floor for the release", c.Create(ctx, second))
 
+	proxyLabels := map[string]string{"app.kubernetes.io/name": "kafscale-proxy", "app.kubernetes.io/instance": admissionRelease, "app.kubernetes.io/component": "proxy"}
+	podBase := podFromTemplate(t, deployment, "proxy-legit", proxyLabels)
+	if err := c.Create(ctx, podBase.DeepCopy()); err != nil {
+		t.Fatal("a Pod with the chart's pod template must pass its own policy", err)
+	}
+	for name, pod := range podVariants(t, podBase, originalImage) {
+		denied(name, c.Create(ctx, pod))
+	}
+	unlabelled := podBase.DeepCopy()
+	unlabelled.SetName("unrelated")
+	unlabelled.SetLabels(map[string]string{"app": "other"})
+	mutateProxyContainer(unlabelled, func(container map[string]any) { container["image"] = "busybox:1.36" })
+	if err := c.Create(ctx, unlabelled); err != nil {
+		t.Fatal("a Pod without the proxy labels must not be matched", err)
+	}
+	livePod := func() *unstructured.Unstructured {
+		live := &unstructured.Unstructured{}
+		live.SetGroupVersionKind(podBase.GroupVersionKind())
+		if err := c.Get(ctx, client.ObjectKeyFromObject(podBase), live); err != nil {
+			t.Fatal(err)
+		}
+		return live
+	}
+	labelled := livePod()
+	labelled.SetLabels(map[string]string{"app.kubernetes.io/name": "kafscale-proxy", "app.kubernetes.io/instance": admissionRelease, "app.kubernetes.io/component": "proxy", "extra": "label"})
+	if err := c.Update(ctx, labelled); err != nil {
+		t.Fatal("a metadata update of a conforming Pod must be admitted", err)
+	}
+	denied("a Pod image update", func() error {
+		live := livePod()
+		mutateProxyContainer(live, func(container map[string]any) { container["image"] = "ghcr.io/kafscale/kafscale-proxy:v1.0.0" })
+		return c.Update(ctx, live)
+	}())
+	denied("an ephemeral container (kubectl debug)", requestEphemeral(ctx, c, client.ObjectKeyFromObject(podBase)))
+
+	rogueService := serviceObject(admissionNamespace, "pq-kafscale-proxy", map[string]string{"app": "elsewhere"}, "kafka")
+	denied("a Service with the proxy name and another selector", c.Create(ctx, rogueService))
+	secondService := serviceObject(admissionNamespace, "second-proxy", proxyLabels, "kafka")
+	denied("a second Service selecting the proxy pods", c.Create(ctx, secondService))
+	chartService := renderDocs(t, "templates/proxy-service.yaml", strict...)[0]
+	chartService.SetNamespace(admissionNamespace)
+	if err := c.Create(ctx, chartService.DeepCopy()); err != nil {
+		t.Fatal("the chart Service must pass its own policy", err)
+	}
+	liveService := func() *unstructured.Unstructured {
+		live := &unstructured.Unstructured{}
+		live.SetGroupVersionKind(chartService.GroupVersionKind())
+		if err := c.Get(ctx, client.ObjectKeyFromObject(chartService), live); err != nil {
+			t.Fatal(err)
+		}
+		return live
+	}
+	denied("a proxy Service selector change", func() error {
+		live := liveService()
+		_ = unstructured.SetNestedField(live.Object, map[string]any{"app": "elsewhere"}, "spec", "selector")
+		return c.Update(ctx, live)
+	}())
+	denied("a proxy Service with no selector", func() error {
+		live := liveService()
+		unstructured.RemoveNestedField(live.Object, "spec", "selector")
+		return c.Update(ctx, live)
+	}())
+	for _, target := range []any{int64(9092), "other"} {
+		denied("a proxy Service target port change", func() error {
+			live := liveService()
+			ports, _, _ := unstructured.NestedSlice(live.Object, "spec", "ports")
+			ports[0].(map[string]any)["targetPort"] = target
+			_ = unstructured.SetNestedSlice(live.Object, ports, "spec", "ports")
+			return c.Update(ctx, live)
+		}())
+	}
+	relabelled := liveService()
+	relabelled.SetLabels(map[string]string{"extra": "label"})
+	if err := c.Update(ctx, relabelled); err != nil {
+		t.Fatal("a metadata update of the proxy Service must be admitted", err)
+	}
+	denied("deleting the proxy Service", c.Delete(ctx, liveService()))
+
 	weakerValues := renderDocs(t, "templates/proxy-tls-admission.yaml", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA)
 	var weakerFloor *unstructured.Unstructured
 	for _, doc := range weakerValues {
@@ -496,6 +573,30 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	if err := c.Update(ctx, floor); err != nil {
 		t.Fatal("a floor writer must be able to annotate the floor", err)
 	}
+	weakPod := podVariants(t, podBase, originalImage)["a weaker bare Pod"]
+	if err := c.Create(ctx, weakPod); err != nil {
+		t.Fatal("a weaker Pod must be admitted while the floor carries the annotation", err)
+	}
+	denied("an ephemeral container with only the floor annotation", requestEphemeral(ctx, c, client.ObjectKeyFromObject(podBase)))
+	if err := annotateObject(ctx, c, podBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := requestEphemeral(ctx, c, client.ObjectKeyFromObject(podBase)); err != nil {
+		t.Fatal("an ephemeral container must be admitted with both annotations", err)
+	}
+	denied("deleting the proxy Service with only the floor annotation", c.Delete(ctx, liveService()))
+	if err := annotateObject(ctx, c, chartService); err != nil {
+		t.Fatal(err)
+	}
+	moved := liveService()
+	_ = unstructured.SetNestedField(moved.Object, map[string]any{"app": "elsewhere"}, "spec", "selector")
+	if err := c.Update(ctx, moved); err != nil {
+		t.Fatal("a selector change must be admitted with both annotations", err)
+	}
+	if err := c.Delete(ctx, liveService()); err != nil {
+		t.Fatal("deleting the proxy Service must be admitted with both annotations", err)
+	}
+
 	allowed := renderDocs(t, "templates/proxy-tls-admission.yaml", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "proxy.tls.pq.allowDowngrade=true")
 	if err := applyDocs(ctx, c, allowed); err != nil {
 		t.Fatal("the annotated downgrade must be admitted", err)
@@ -516,93 +617,11 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 		t.Fatal("after a full disable the plain chart Deployment must not be stuck", err)
 	}
 
-	guard := renderDocs(t, "templates/operator-tls-floor-guard.yaml")
-	if err := applyDocs(ctx, c, guard); err != nil {
-		t.Fatal(err)
-	}
-	configMap := func(profile string, annotations map[string]string) *unstructured.Unstructured {
-		cm := &unstructured.Unstructured{}
-		cm.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"})
-		cm.SetNamespace(admissionNamespace)
-		cm.SetName("kafscale-demo-proxy-tls-floor")
-		cm.SetLabels(map[string]string{"app": "kafscale-proxy-tls-floor"})
-		cm.SetAnnotations(annotations)
-		_ = unstructured.SetNestedStringMap(cm.Object, map[string]string{"profile": profile, "requirePQ": "false"}, "data")
-		return cm
-	}
-	operatorFloor := configMap(authn.TLSProfileHybridCNSA, nil)
-	if err := c.Create(ctx, operatorFloor); err != nil {
-		t.Fatal(err)
-	}
-	liveFloor := func() *unstructured.Unstructured {
-		live := &unstructured.Unstructured{}
-		live.SetGroupVersionKind(operatorFloor.GroupVersionKind())
-		if err := c.Get(ctx, client.ObjectKeyFromObject(operatorFloor), live); err != nil {
-			t.Fatal(err)
-		}
-		return live
-	}
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		live := liveFloor()
-		_ = unstructured.SetNestedField(live.Object, "", "data", "profile")
-		err = c.Update(ctx, live)
-		if err != nil || time.Now().After(deadline) {
-			break
-		}
-		live = liveFloor()
-		_ = unstructured.SetNestedField(live.Object, authn.TLSProfileHybridCNSA, "data", "profile")
-		_ = c.Update(ctx, live)
-	}
-	denied("lowering an operator floor ConfigMap", err)
-	live := liveFloor()
-	live.SetLabels(map[string]string{})
-	denied("unlabelling an operator floor ConfigMap", c.Update(ctx, live))
-	live = liveFloor()
-	unstructured.RemoveNestedField(live.Object, "data")
-	denied("emptying an operator floor ConfigMap", c.Update(ctx, live))
-	denied("deleting an operator floor ConfigMap", c.Delete(ctx, liveFloor()))
-	live = liveFloor()
-	_ = unstructured.SetNestedField(live.Object, authn.TLSProfileStrict, "data", "profile")
-	if err := c.Update(ctx, live); err != nil {
-		t.Fatal("raising an operator floor must be admitted", err)
-	}
-	live = liveFloor()
-	_ = unstructured.SetNestedField(live.Object, "", "data", "profile")
-	live.SetAnnotations(map[string]string{"kafscale.io/pq-allow-downgrade": "true"})
-	denied("an annotated lowering by a namespace editor", c.Update(ctx, live))
-	live = liveFloor()
-	live.SetAnnotations(map[string]string{"kafscale.io/pq-allow-downgrade": "true"})
-	if err := c.Update(ctx, live); err != nil {
-		t.Fatal("annotating the operator floor must be admitted", err)
-	}
-	denied("deleting an annotated operator floor as an editor", c.Delete(ctx, liveFloor()))
-	live = liveFloor()
-	_ = unstructured.SetNestedField(live.Object, "", "data", "profile")
-	denied("lowering an annotated operator floor as an editor", c.Update(ctx, live))
-	operatorCfg := rest.CopyConfig(cfg)
-	operatorCfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + admissionNamespace + ":pq-kafscale", Groups: []string{"system:masters"}}
-	operatorClient, err := client.New(operatorCfg, client.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	live = liveFloor()
-	_ = unstructured.SetNestedField(live.Object, "", "data", "profile")
-	if err := operatorClient.Update(ctx, live); err != nil {
-		t.Fatal("an annotated lowering by the operator must be admitted", err)
-	}
-	if err := operatorClient.Delete(ctx, liveFloor()); err != nil {
-		t.Fatal("deleting an annotated operator floor as the operator must be admitted", err)
-	}
-
 	restored := renderDocs(t, "templates/proxy-tls-admission.yaml", strict...)
 	if err := applyDocs(ctx, c, restored); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Create(ctx, configMap(authn.TLSProfileHybridCNSA, nil)); err != nil {
-		t.Fatal(err)
-	}
 	denied("deleting the unannotated floor in a live namespace", c.Delete(ctx, floorObject()))
-	denied("deleting an unannotated operator floor in a live namespace", c.Delete(ctx, liveFloor()))
 	if err := c.Delete(ctx, namespace); err != nil {
 		t.Fatal(err)
 	}
@@ -616,9 +635,6 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	}
 	if err := c.Delete(ctx, floorObject()); err != nil {
 		t.Fatal("deleting the floor must be admitted once its namespace is terminating", err)
-	}
-	if err := c.Delete(ctx, liveFloor()); err != nil {
-		t.Fatal("deleting an operator floor must be admitted once its namespace is terminating", err)
 	}
 	out, err = liveRender(strict...)
 	if err == nil || !strings.Contains(out, "exists but the ProxyTLSFloor pq-proxy-tls-floor does not") || strings.Contains(out, "delete the bindings") {

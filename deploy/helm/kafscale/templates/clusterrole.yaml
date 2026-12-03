@@ -28,7 +28,7 @@ rules:
     resources: ["events"]
     verbs: ["create", "patch", "update"]
   - apiGroups: ["kafscale.io"]
-    resources: ["kafscaleclusters", "kafscaleclusters/status", "kafscaletopics", "kafscaletopics/status"]
+    resources: ["kafscaleclusters", "kafscaleclusters/status", "kafscaletopics", "kafscaletopics/status", "proxytlsfloors"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]

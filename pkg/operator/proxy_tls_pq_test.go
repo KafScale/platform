@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -71,14 +72,16 @@ func pqReconciler(t *testing.T, cluster *kafscalev1.KafscaleCluster) (client.Cli
 
 func floorPolicy(t *testing.T, c client.Client, cluster *kafscalev1.KafscaleCluster) authn.PQPolicy {
 	t.Helper()
-	cm := &corev1.ConfigMap{}
-	assertFound(t, c, cm, cluster.Namespace, proxyTLSFloorName(cluster))
-	policy, err := authn.ParsePQPolicy(cm.Data["profile"], cm.Data["requirePQ"])
+	floor := newProxyTLSFloor(cluster)
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(floor), floor); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := proxyTLSFloorSpecPolicy(floor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cm.OwnerReferences != nil {
-		t.Fatal("floor ConfigMap must not be owned by the cluster")
+	if floor.GetOwnerReferences() != nil {
+		t.Fatal("the floor must not be owned by the cluster")
 	}
 	return policy
 }
@@ -143,16 +146,26 @@ func TestProxyTLSPolicyReconcileRestoresManualEdits(t *testing.T) {
 	if floorPolicy(t, c, cluster).Profile != authn.TLSProfileHybridCNSA {
 		t.Fatal("floor not lowered after an allowed downgrade")
 	}
-	floor := &corev1.ConfigMap{}
-	assertFound(t, c, floor, cluster.Namespace, proxyTLSFloorName(cluster))
-	if floor.Annotations[proxyTLSAllowDowngradeAnnotation] != "true" || floor.Labels["app"] != proxyTLSFloorApp {
-		t.Fatal("lowered floor missing the allow annotation or label", floor.Annotations, floor.Labels)
+	floor := newProxyTLSFloor(cluster)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(floor), floor); err != nil {
+		t.Fatal(err)
+	}
+	if floor.GetAnnotations()[proxyTLSAllowDowngradeAnnotation] != "true" || floor.GetLabels()["app"] != proxyTLSFloorApp {
+		t.Fatal("lowered floor missing the allow annotation or label", floor.GetAnnotations(), floor.GetLabels())
+	}
+	if image, _, _ := unstructured.NestedString(floor.Object, "spec", "image"); image != lfsProxyImage {
+		t.Fatal("floor image missing", image)
+	}
+	if ports, _, _ := unstructured.NestedStringSlice(floor.Object, "spec", "ports"); len(ports) == 0 {
+		t.Fatal("floor ports missing")
 	}
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
 		t.Fatal(err)
 	}
-	assertFound(t, c, floor, cluster.Namespace, proxyTLSFloorName(cluster))
-	if _, ok := floor.Annotations[proxyTLSAllowDowngradeAnnotation]; ok {
+	if err := c.Get(ctx, client.ObjectKeyFromObject(floor), floor); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := floor.GetAnnotations()[proxyTLSAllowDowngradeAnnotation]; ok {
 		t.Fatal("allow annotation kept after the floor was lowered")
 	}
 }
@@ -306,7 +319,9 @@ func TestProxyTLSPolicyHelpers(t *testing.T) {
 		t.Fatal("resolve ignored floor get error")
 	}
 
-	broken := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: proxyTLSFloorName(cluster), Namespace: cluster.Namespace}, Data: map[string]string{"profile": "cnsa2", "requirePQ": "true"}}
+	broken := newProxyTLSFloor(cluster)
+	_ = unstructured.SetNestedField(broken.Object, "cnsa2", "spec", "profile")
+	_ = unstructured.SetNestedField(broken.Object, true, "spec", "requirePQ")
 	c = fake.NewClientBuilder().WithScheme(scheme).WithObjects(broken).Build()
 	r = &ClusterReconciler{Client: c, Scheme: scheme}
 	if _, err := r.proxyTLSFloorPolicy(ctx, cluster); err == nil {
@@ -362,5 +377,143 @@ func TestProxyTLSLiveAndSettleHelpers(t *testing.T) {
 	r = &ClusterReconciler{Client: c, Scheme: scheme}
 	if _, _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
 		t.Fatal("settle ignored floor write error")
+	}
+}
+
+func TestProxyTLSFloorTwoStepLowering(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	cluster := pqCluster(authn.TLSProfileStrict, true)
+	var writes []string
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			profile, _, _ := unstructured.NestedString(obj.(*unstructured.Unstructured).Object, "spec", "profile")
+			writes = append(writes, profile+"/"+obj.GetAnnotations()[proxyTLSAllowDowngradeAnnotation])
+			return cl.Update(ctx, obj, opts...)
+		},
+	}).Build()
+	r := &ClusterReconciler{Client: c, Scheme: scheme}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 0 {
+		t.Fatal("create must not update", writes)
+	}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}); err != nil || len(writes) != 0 {
+		t.Fatal("an unchanged floor must not be written", err, writes)
+	}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 2 || writes[0] != "pq-strict/true" || writes[1] != "hybrid-cnsa/true" {
+		t.Fatal("lowering must annotate first and lower second", writes)
+	}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 3 || writes[2] != "hybrid-cnsa/" {
+		t.Fatal("the annotation must be cleared on the next apply", writes)
+	}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}); err != nil || len(writes) != 4 {
+		t.Fatal("raising must be a single write", err, writes)
+	}
+}
+
+func TestProxyTLSFloorEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	cluster := pqCluster("", false)
+
+	r := &ClusterReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).Build(), Scheme: scheme}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	if floor, err := r.loadProxyTLSFloor(ctx, cluster); err != nil || floor != nil {
+		t.Fatal("an empty policy must not create a floor", floor, err)
+	}
+
+	noKind := &meta.NoKindMatchError{GroupKind: proxyTLSFloorGVK.GroupKind()}
+	missing := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return noKind
+		},
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return noKind
+		},
+	}).Build()
+	r = &ClusterReconciler{Client: missing, Scheme: scheme}
+	if policy, err := r.proxyTLSFloorPolicy(ctx, cluster); err != nil || policy.Enforced() {
+		t.Fatal("a missing CRD must read as no floor", policy, err)
+	}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err != nil {
+		t.Fatal("an empty policy needs no CRD", err)
+	}
+	if err := r.applyProxyTLSFloor(ctx, pqCluster(authn.TLSProfileStrict, true), authn.PQPolicy{Profile: authn.TLSProfileStrict}); err == nil || !strings.Contains(err.Error(), "proxytlsfloors.yaml") {
+		t.Fatal("a policy without the CRD must say how to fix it", err)
+	}
+
+	failing := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("get failed")
+		},
+	}).Build()
+	r = &ClusterReconciler{Client: failing, Scheme: scheme}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err == nil {
+		t.Fatal("floor get error ignored")
+	}
+
+	stored := newProxyTLSFloor(cluster)
+	_ = unstructured.SetNestedField(stored.Object, "cnsa2", "spec", "profile")
+	_ = unstructured.SetNestedField(stored.Object, false, "spec", "requirePQ")
+	r = &ClusterReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build(), Scheme: scheme}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err == nil {
+		t.Fatal("an invalid stored floor must be refused")
+	}
+
+	strong := newProxyTLSFloor(cluster)
+	_ = unstructured.SetNestedField(strong.Object, authn.TLSProfileStrict, "spec", "profile")
+	_ = unstructured.SetNestedField(strong.Object, true, "spec", "requirePQ")
+	updateFails := func(failAt int) *ClusterReconciler {
+		calls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(strong.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				calls++
+				if calls == failAt {
+					return errors.New("update failed")
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+		return &ClusterReconciler{Client: c, Scheme: scheme}
+	}
+	for _, failAt := range []int{1, 2} {
+		if err := updateFails(failAt).applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err == nil {
+			t.Fatal("update error ignored", failAt)
+		}
+	}
+}
+
+func TestLFSProxyFloorFields(t *testing.T) {
+	cluster := pqCluster(authn.TLSProfileStrict, true)
+	if got := lfsProxyImageFor(cluster); got != lfsProxyImage {
+		t.Fatal(got)
+	}
+	cluster.Spec.LfsProxy.Image = " ghcr.io/example/proxy:v1 "
+	if got := lfsProxyImageFor(cluster); got != "ghcr.io/example/proxy:v1" {
+		t.Fatal(got)
+	}
+	port, httpPort, metricsPort := int32(9192), int32(8181), int32(9199)
+	enabled, disabled := true, false
+	cluster.Spec.LfsProxy.Service.Port = &port
+	cluster.Spec.LfsProxy.HTTP.Enabled = &enabled
+	cluster.Spec.LfsProxy.HTTP.Port = &httpPort
+	cluster.Spec.LfsProxy.Metrics.Port = &metricsPort
+	if got := strings.Join(lfsProxyTargetPorts(cluster), ","); got != "9192,8181,9199" {
+		t.Fatal(got)
+	}
+	cluster.Spec.LfsProxy.HTTP.Enabled = &disabled
+	cluster.Spec.LfsProxy.Metrics.Enabled = &disabled
+	if got := strings.Join(lfsProxyTargetPorts(cluster), ","); got != "9192" {
+		t.Fatal(got)
 	}
 }

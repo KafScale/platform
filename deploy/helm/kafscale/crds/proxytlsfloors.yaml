@@ -50,3 +50,7 @@ spec:
                   type: boolean
                 image:
                   type: string
+                ports:
+                  type: array
+                  items:
+                    type: string

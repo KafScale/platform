@@ -51,6 +51,15 @@ spec:
   profile: {{ $pqProfile | quote }}
   requirePQ: {{ $pqRequire }}
   image: {{ $proxyImage | quote }}
+  ports:
+    - kafka
+{{- $selector := fromYaml (include "kafscale.componentSelectorLabels" (dict "root" . "component" "proxy")) }}
+{{- $selectorCEL := include "kafscale.pq.celMap" $selector }}
+{{- $deployMounts := `["/etc/kafscale/security/acl", "/etc/kafscale/security/tls", "/etc/kafscale/security/identity", "/tmp"]` }}
+{{- $podMounts := `["/etc/kafscale/security/acl", "/etc/kafscale/security/tls", "/etc/kafscale/security/identity", "/tmp", "/var/run/secrets/kubernetes.io/serviceaccount"]` }}
+{{- $deployAllowText := `the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"` }}
+{{- $podAllowText := `the ProxyTLSFloor carries the annotation kafscale.io/pq-allow-downgrade "true"` }}
+{{- $floorAllowExpr := include "kafscale.pq.annotationSet" "params" }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -75,59 +84,17 @@ spec:
     - name: proxy
       expression: 'object.metadata.name == {{ $deployName | quote }} || (has(object.metadata.labels) && ("app.kubernetes.io/instance" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/component"] == "proxy") || (has(object.spec.template.metadata.labels) && ("app.kubernetes.io/instance" in object.spec.template.metadata.labels) && object.spec.template.metadata.labels["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in object.spec.template.metadata.labels) && object.spec.template.metadata.labels["app.kubernetes.io/component"] == "proxy")'
   variables:
+    - name: mine
+      expression: 'true'
     - name: deployAllow
-      expression: 'has(object.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
+      expression: '{{ include "kafscale.pq.annotationSet" "object" }}'
     - name: floorAllow
-      expression: 'has(params.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in params.metadata.annotations) && params.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
+      expression: '{{ $floorAllowExpr }}'
     - name: allow
       expression: 'variables.deployAllow && variables.floorAllow'
-    - name: proxies
-      expression: 'object.spec.template.spec.containers.filter(c, c.name == "proxy")'
-    - name: env
-      expression: 'size(variables.proxies) == 1 && has(variables.proxies[0].env) ? variables.proxies[0].env : []'
-    - name: profiles
-      expression: 'variables.env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")'
-    - name: requires
-      expression: 'variables.env.filter(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ")'
-    - name: profile
-      expression: 'size(variables.profiles) == 1 && has(variables.profiles[0].value) ? variables.profiles[0].value : ""'
-    - name: requirePQ
-      expression: 'size(variables.requires) == 1 && has(variables.requires[0].value) && variables.requires[0].value == "true"'
-    - name: rank
-      expression: 'variables.profile == "pq-strict" ? 2 : (variables.profile == "hybrid-cnsa" ? 1 : 0)'
-    - name: floorRank
-      expression: 'params.spec.profile == "pq-strict" ? 2 : (params.spec.profile == "hybrid-cnsa" ? 1 : 0)'
-    - name: floorActive
-      expression: 'variables.floorRank > 0 || params.spec.requirePQ'
-    - name: image
-      expression: 'size(variables.proxies) == 1 ? variables.proxies[0].image : ""'
-    - name: floorImage
-      expression: 'has(params.spec.image) ? params.spec.image : ""'
-    - name: mounts
-      expression: 'size(variables.proxies) == 1 && has(variables.proxies[0].volumeMounts) ? variables.proxies[0].volumeMounts : []'
-    - name: overrides
-      expression: 'size(variables.proxies) == 1 && ((has(variables.proxies[0].command) && size(variables.proxies[0].command) > 0) || (has(variables.proxies[0].args) && size(variables.proxies[0].args) > 0))'
-    - name: oldProfile
-      expression: 'request.operation == "UPDATE" && oldObject.spec.template.spec.containers.exists(c, c.name == "proxy" && has(c.env) && c.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE" && has(e.value) && e.value == "pq-strict")) ? 2 : (request.operation == "UPDATE" && oldObject.spec.template.spec.containers.exists(c, c.name == "proxy" && has(c.env) && c.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE" && has(e.value) && e.value == "hybrid-cnsa")) ? 1 : 0)'
-    - name: oldRequire
-      expression: 'request.operation == "UPDATE" && oldObject.spec.template.spec.containers.exists(c, c.name == "proxy" && has(c.env) && c.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ" && has(e.value) && e.value == "true"))'
+{{ include "kafscale.pq.variables" (dict "spec" "object.spec.template.spec" "old" "oldObject.spec.template.spec" "container" "proxy") | indent 4 }}
   validations:
-    - expression: 'variables.allow || (size(variables.profiles) <= 1 && size(variables.requires) <= 1)'
-      message: 'the proxy container must define KAFSCALE_PROXY_TLS_PROFILE and KAFSCALE_PROXY_TLS_REQUIRE_PQ at most once unless the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
-    - expression: 'variables.allow || (variables.rank >= variables.floorRank && (variables.requirePQ || !params.spec.requirePQ))'
-      message: 'proxy TLS policy cannot be weaker than the ProxyTLSFloor unless the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
-    - expression: 'variables.allow || variables.rank >= variables.oldProfile && (variables.requirePQ || !variables.oldRequire)'
-      message: 'proxy TLS policy cannot be weaker than the previous Deployment unless the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
-    - expression: 'variables.allow || !variables.floorActive || (size(variables.proxies) == 1 && variables.image != "" && variables.image == variables.floorImage)'
-      message: 'the proxy image must equal the image in the ProxyTLSFloor unless the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
-    - expression: 'variables.allow || !variables.floorActive || !variables.overrides'
-      message: 'the proxy container must not set command or args while a ProxyTLSFloor is active unless the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
-    - expression: 'variables.allow || !variables.floorActive || !has(object.spec.template.spec.initContainers) || size(object.spec.template.spec.initContainers) == 0'
-      message: 'the proxy pod must not have init containers while a ProxyTLSFloor is active unless the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
-    - expression: 'variables.allow || !variables.floorActive || size(object.spec.template.spec.containers) == 1'
-      message: 'the proxy pod must run only the proxy container while a ProxyTLSFloor is active unless the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
-    - expression: 'variables.allow || !variables.floorActive || variables.mounts.all(m, m.mountPath in ["/etc/kafscale/security/acl", "/etc/kafscale/security/tls", "/etc/kafscale/security/identity", "/tmp"])'
-      message: 'the proxy container must not mount volumes outside the paths the chart renders while a ProxyTLSFloor is active unless the Deployment and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
+{{ include "kafscale.pq.validations" (dict "spec" "object.spec.template.spec" "kind" "Deployment" "allowText" $deployAllowText "mounts" $deployMounts "relax" false) | indent 4 }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -139,6 +106,179 @@ metadata:
     helm.sh/resource-policy: keep
 spec:
   policyName: {{ $vapName }}-dep
+  validationActions: ["Deny"]
+  paramRef:
+    name: {{ $floorName }}
+    namespace: {{ .Release.Namespace }}
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vapName }}-pod
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: kafscale.io/v1
+    kind: ProxyTLSFloor
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: proxy
+      expression: 'has(object.metadata.labels) && ("app.kubernetes.io/instance" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/component"] == "proxy"'
+  variables:
+    - name: mine
+      expression: 'true'
+    - name: floorAllow
+      expression: '{{ $floorAllowExpr }}'
+    - name: allow
+      expression: 'variables.floorAllow'
+{{ include "kafscale.pq.variables" (dict "spec" "object.spec" "old" "oldObject.spec" "container" "proxy") | indent 4 }}
+  validations:
+{{ include "kafscale.pq.validations" (dict "spec" "object.spec" "kind" "Pod" "allowText" $podAllowText "mounts" $podMounts "relax" true) | indent 4 }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vapName }}-pod
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $vapName }}-pod
+  validationActions: ["Deny"]
+  paramRef:
+    name: {{ $floorName }}
+    namespace: {{ .Release.Namespace }}
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vapName }}-eph
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: kafscale.io/v1
+    kind: ProxyTLSFloor
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/ephemeralcontainers"]
+  matchConditions:
+    - name: proxy
+      expression: 'has(object.metadata.labels) && ("app.kubernetes.io/instance" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/component"] == "proxy"'
+  variables:
+    - name: podAllow
+      expression: '{{ include "kafscale.pq.annotationSet" "object" }}'
+    - name: floorAllow
+      expression: '{{ $floorAllowExpr }}'
+    - name: floorRank
+      expression: 'params.spec.profile == "pq-strict" ? 2 : (params.spec.profile == "hybrid-cnsa" ? 1 : 0)'
+    - name: floorActive
+      expression: 'variables.floorRank > 0 || params.spec.requirePQ'
+  validations:
+    - expression: '!variables.floorActive || (variables.podAllow && variables.floorAllow)'
+      message: 'ephemeral containers (kubectl debug) are not allowed on proxy pods while a ProxyTLSFloor is active unless the Pod and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vapName }}-eph
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $vapName }}-eph
+  validationActions: ["Deny"]
+  paramRef:
+    name: {{ $floorName }}
+    namespace: {{ .Release.Namespace }}
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vapName }}-svc
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: kafscale.io/v1
+    kind: ProxyTLSFloor
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["services"]
+  matchConditions:
+    - name: proxy
+      expression: '(request.operation == "DELETE" ? oldObject.metadata.name : object.metadata.name) == {{ $deployName | quote }} || (request.operation != "DELETE" && has(object.spec.selector) && ("app.kubernetes.io/instance" in object.spec.selector) && object.spec.selector["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in object.spec.selector) && object.spec.selector["app.kubernetes.io/component"] == "proxy")'
+  variables:
+    - name: svcAllow
+      expression: 'request.operation == "DELETE" ? {{ include "kafscale.pq.annotationSet" "oldObject" }} : {{ include "kafscale.pq.annotationSet" "object" }}'
+    - name: floorAllow
+      expression: '{{ $floorAllowExpr }}'
+    - name: allow
+      expression: 'variables.svcAllow && variables.floorAllow'
+    - name: floorRank
+      expression: 'params.spec.profile == "pq-strict" ? 2 : (params.spec.profile == "hybrid-cnsa" ? 1 : 0)'
+    - name: floorActive
+      expression: 'variables.floorRank > 0 || params.spec.requirePQ'
+    - name: terminating
+      expression: 'has(namespaceObject.metadata.deletionTimestamp)'
+  validations:
+    - expression: 'request.operation != "DELETE" || !variables.floorActive || variables.allow || variables.terminating'
+      message: 'the proxy Service cannot be deleted while a ProxyTLSFloor is active unless the Service and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
+    - expression: 'request.operation == "DELETE" || !variables.floorActive || variables.allow || object.metadata.name == {{ $deployName | quote }}'
+      message: 'only the proxy Service {{ $deployName }} may select the proxy pods while a ProxyTLSFloor is active unless the Service and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
+    - expression: 'request.operation == "DELETE" || !variables.floorActive || variables.allow || object.metadata.name != {{ $deployName | quote }} || (has(object.spec.selector) && object.spec.selector == {{ $selectorCEL }})'
+      message: 'the proxy Service selector must stay the proxy pod labels while a ProxyTLSFloor is active unless the Service and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
+    - expression: 'request.operation == "DELETE" || !variables.floorActive || variables.allow || object.metadata.name != {{ $deployName | quote }} || !has(params.spec.ports) || !has(object.spec.ports) || object.spec.ports.all(p, string(p.targetPort) in params.spec.ports)'
+      message: 'the proxy Service target ports must stay the proxy container ports while a ProxyTLSFloor is active unless the Service and the ProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vapName }}-svc
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $vapName }}-svc
   validationActions: ["Deny"]
   paramRef:
     name: {{ $floorName }}
@@ -169,8 +309,6 @@ spec:
     - name: this-release
       expression: 'request.operation == "DELETE" ? (oldObject.metadata.name == {{ $floorName | quote }} || (has(oldObject.metadata.labels) && ("app.kubernetes.io/instance" in oldObject.metadata.labels) && oldObject.metadata.labels["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in oldObject.metadata.labels) && oldObject.metadata.labels["app.kubernetes.io/component"] == "proxy-tls-floor")) : (object.metadata.name == {{ $floorName | quote }} || (has(object.metadata.labels) && ("app.kubernetes.io/instance" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/instance"] == {{ .Release.Name | quote }} && ("app.kubernetes.io/component" in object.metadata.labels) && object.metadata.labels["app.kubernetes.io/component"] == "proxy-tls-floor"))'
   variables:
-    - name: allow
-      expression: 'has(object.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
     - name: oldAllow
       expression: 'has(oldObject.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in oldObject.metadata.annotations) && oldObject.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
     - name: terminating
@@ -184,8 +322,8 @@ spec:
       message: 'the release already has a ProxyTLSFloor named {{ $floorName }}; do not create another floor for this release'
     - expression: 'request.operation != "DELETE" || variables.oldAllow || variables.terminating'
       message: 'the ProxyTLSFloor cannot be deleted unless it carries the annotation kafscale.io/pq-allow-downgrade "true" or its namespace is being deleted'
-    - expression: 'request.operation != "UPDATE" || variables.allow || (variables.rank >= variables.oldRank && (object.spec.requirePQ || !oldObject.spec.requirePQ))'
-      message: 'the ProxyTLSFloor cannot be lowered unless it carries the annotation kafscale.io/pq-allow-downgrade "true"'
+    - expression: 'request.operation != "UPDATE" || variables.oldAllow || (variables.rank >= variables.oldRank && (object.spec.requirePQ || !oldObject.spec.requirePQ))'
+      message: 'the ProxyTLSFloor cannot be lowered unless it already carries the annotation kafscale.io/pq-allow-downgrade "true"'
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

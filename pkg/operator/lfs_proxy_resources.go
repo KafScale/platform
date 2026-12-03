@@ -189,10 +189,7 @@ func (r *ClusterReconciler) deleteLfsProxyMetricsService(ctx context.Context, cl
 }
 
 func (r *ClusterReconciler) lfsProxyContainer(cluster *kafscalev1.KafscaleCluster, endpoints []string) corev1.Container {
-	image := lfsProxyImage
-	if strings.TrimSpace(cluster.Spec.LfsProxy.Image) != "" {
-		image = strings.TrimSpace(cluster.Spec.LfsProxy.Image)
-	}
+	image := lfsProxyImageFor(cluster)
 	pullPolicy := parsePullPolicy(lfsProxyImagePullPolicy)
 	if strings.TrimSpace(cluster.Spec.LfsProxy.ImagePullPolicy) != "" {
 		pullPolicy = parsePullPolicy(cluster.Spec.LfsProxy.ImagePullPolicy)
