@@ -75,6 +75,10 @@ spec:
 {{- if dig "proxyTLSFloorGuard" "enabled" false .Values.operator }}
             - name: KAFSCALE_PROXY_TLS_GUARD
               value: "true"
+            - name: POD_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
             - name: KAFSCALE_PROXY_TLS_ALLOWED_IMAGES
               value: {{ join "," (dig "proxyTLSFloorGuard" "allowedProxyImages" (list) .Values.operator) | quote }}
 {{- end }}

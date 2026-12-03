@@ -255,8 +255,14 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if !strings.Contains(deploymentVAP, "kind: ClusterProxyTLSFloor") || !strings.Contains(out, "parameterNotFoundAction: Deny") || !strings.Contains(out, "paramRef:") {
 		t.Fatal("the Deployment policy must take the floor as a CRD parameter and deny when it is missing")
 	}
-	if !strings.Contains(deploymentVAP, "matchConditions:") || !strings.Contains(deploymentVAP, `object.metadata.name == "pq-kafscale-proxy" ||`) || !strings.Contains(deploymentVAP, `== "pq" &&`) || strings.Contains(deploymentVAP, "objectSelector") || strings.Contains(deploymentVAP, "resourceNames") {
-		t.Fatal("the Deployment policy must match by name or by the release labels")
+	if !strings.Contains(deploymentVAP, `resourceNames: ["pq-kafscale-proxy"]`) || !strings.Contains(deploymentVAP, `object.metadata.name == "pq-kafscale-proxy"`) || strings.Contains(deploymentVAP, "objectSelector") {
+		t.Fatal("the Deployment policy must match only the proxy Deployment by name, so that other Deployments never wait on the floor")
+	}
+	if strings.Count(out, "parameterNotFoundAction: Allow") != 2 || !strings.Contains(out, "proxy-tls-net") || !strings.Contains(out, "proxy-tls-eps") {
+		t.Fatal("only the Service wide guards and the endpoint guards may allow a missing floor")
+	}
+	if strings.Count(out, "objectSelector:") != 2 && !strings.Contains(out, `app.kubernetes.io/component: proxy`) {
+		t.Fatal("the Pod policies must select the proxy labels before they need the floor")
 	}
 	for _, want := range []string{"size(variables.profiles) <= 1", "size(variables.requires) <= 1", "oldObject", "params.spec.image", "command", "variables.deployAllow && variables.floorAllow", "initContainers", "size(object.spec.template.spec.containers) == 1", "mountPath in", "object.spec.template.metadata.labels"} {
 		if !strings.Contains(deploymentVAP, want) {
@@ -269,7 +275,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if strings.Contains(floorVAP, "namespaceObject") || !strings.Contains(floorVAP, "variables.oldAllow && variables.oldRank == 0") || strings.Contains(out, "delete the bindings") {
 		t.Fatal("the floor may be deleted only after it was lowered to no policy under the annotation", floorVAP)
 	}
-	for _, want := range []string{"pq-proxy-tls-pod", "pq-proxy-tls-eph", "pq-proxy-tls-svc", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `"/var/run/secrets/kubernetes.io/serviceaccount"`, `{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "pq", "app.kubernetes.io/name": "kafscale-proxy"}`, "string(p.targetPort) in params.spec.ports", "ports:\n    - kafka", "serviceType:", "pq-proxy-tls-eps", "pq-proxy-tls-sts", "pq-proxy-tls-xip", `resources: ["endpointslices"]`, `resources: ["endpoints"]`, `resources: ["services/status"]`, "externalIPs", "aws-load-balancer-ssl-", "oldOwners == variables.newOwners", "variables.oldMine", "namespace: \"default\"", "system:serviceaccount:kube-system:endpointslice-controller"} {
+	for _, want := range []string{"pq-proxy-tls-pod", "pq-proxy-tls-eph", "pq-proxy-tls-svc", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `"/var/run/secrets/kubernetes.io/serviceaccount"`, `{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "pq", "app.kubernetes.io/name": "kafscale-proxy"}`, "string(p.targetPort) in params.spec.ports", "ports:\n    - kafka", "serviceType:", "pq-proxy-tls-eps", "pq-proxy-tls-sts", "pq-proxy-tls-net", `resources: ["endpointslices"]`, `resources: ["endpoints"]`, `resources: ["services/status"]`, "externalIPs", "aws-load-balancer-ssl-", "oldOwners == variables.newOwners", "variables.oldMine", "namespace: \"default\"", "system:serviceaccount:kube-system:endpointslice-controller"} {
 		if !strings.Contains(out, want) {
 			t.Fatal("the Helm policies miss", want)
 		}
@@ -368,13 +374,13 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{"app: kafscale-proxy-tls-floor", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-xip", `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
+	for _, want := range []string{"app: kafscale-proxy-tls-floor", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
 		if !strings.Contains(out, want) {
 			t.Fatal("operator guards miss", want)
 		}
 	}
-	if strings.Contains(out, "parameterNotFoundAction: Allow\n") && strings.Count(out, "parameterNotFoundAction: Allow") != 1 {
-		t.Fatal("only the externalIPs guard may allow a missing floor")
+	if strings.Count(out, "parameterNotFoundAction: Allow") != 2 {
+		t.Fatal("only the Service wide and endpoint guards may allow a missing floor")
 	}
 	if !strings.Contains(out, "system:serviceaccount:kube-system:generic-garbage-collector") || !strings.Contains(out, `oldObject.metadata.ownerReferences.filter(o, has(o.controller) && o.controller)[0].kind == "KafscaleCluster"`) {
 		t.Fatal("the garbage collector exemption must need the cluster as the sole controller owner")

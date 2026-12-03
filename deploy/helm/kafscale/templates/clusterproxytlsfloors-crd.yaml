@@ -38,9 +38,6 @@ spec:
           properties:
             spec:
               type: object
-              x-kubernetes-validations:
-                - rule: "self.namespace == oldSelf.namespace"
-                  message: "spec.namespace is immutable"
               required:
                 - namespace
                 - profile
@@ -49,12 +46,19 @@ spec:
                 namespace:
                   type: string
                   minLength: 1
+                  maxLength: 63
+                  x-kubernetes-validations:
+                    - rule: "self == oldSelf"
+                      message: "spec.namespace is immutable"
                 serviceType:
                   type: string
+                  maxLength: 32
                 services:
                   type: array
+                  maxItems: 64
                   items:
                     type: string
+                    maxLength: 253
                 profile:
                   type: string
                   enum:
@@ -65,7 +69,10 @@ spec:
                   type: boolean
                 image:
                   type: string
+                  maxLength: 512
                 ports:
                   type: array
+                  maxItems: 64
                   items:
                     type: string
+                    maxLength: 63

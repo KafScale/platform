@@ -153,6 +153,7 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
+{{ .podSelector | indent 4 }}
   matchConditions:
     - name: proxy
       expression: '{{ $podMatch }}'
@@ -178,6 +179,7 @@ spec:
         apiVersions: ["v1"]
         operations: ["UPDATE"]
         resources: ["pods/ephemeralcontainers"]
+{{ .podSelector | indent 4 }}
   matchConditions:
     - name: proxy
       expression: '{{ $podLabel | replace "OBJ" "object" }}'
@@ -198,19 +200,19 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["services"]
+{{- if .svcNames }}
+        resourceNames: {{ .svcNames }}
+{{- end }}
+{{ .svcSelector | indent 4 }}
   matchConditions:
     - name: proxy
-      expression: '(request.operation != "DELETE" && ({{ .svcMatch | replace "OBJ" "object" }})) || (request.operation != "CREATE" && ({{ .svcMatch | replace "OBJ" "oldObject" }}))'
+      expression: '(request.operation != "DELETE" && ({{ .svcNameOnly | replace "NAMEREF" "object.metadata.name" }})) || (request.operation != "CREATE" && ({{ .svcNameOnly | replace "NAMEREF" "oldObject.metadata.name" }}))'
   variables:
 {{ .svcVars | indent 4 }}
     - name: name
       expression: 'request.operation == "DELETE" ? oldObject.metadata.name : object.metadata.name'
     - name: isProxy
       expression: 'variables.nsOK && variables.name in variables.names'
-    - name: selects
-      expression: 'variables.nsOK && request.operation != "DELETE" && has(object.spec.selector) && {{ .selectsCEL }}'
-    - name: mine
-      expression: 'variables.isProxy || variables.selects'
     - name: svcAllow
       expression: 'request.operation == "DELETE" ? {{ include "kafscale.pq.annotationSet" "oldObject" }} : {{ include "kafscale.pq.annotationSet" "object" }}'
     - name: floorAllow
@@ -229,13 +231,11 @@ spec:
   validations:
     - expression: '!variables.isProxy || request.operation != "DELETE" || !variables.floorActive || variables.allow || variables.terminating || variables.collector'
       message: 'the proxy Service cannot be deleted while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
-    - expression: '!variables.selects || !variables.floorActive || variables.allow || variables.name in variables.names'
-      message: 'only the proxy Service may select the proxy pods while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
     - expression: '!variables.isProxy || request.operation == "DELETE" || !variables.floorActive || variables.allow || (has(object.spec.selector) && object.spec.selector == {{ .selectorEq }})'
       message: 'the proxy Service selector must stay the proxy pod labels while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
     - expression: '!variables.isProxy || request.operation == "DELETE" || !variables.floorActive || variables.allow || (has(params.spec.ports) && size(params.spec.ports) > 0 && has(object.spec.ports) && object.spec.ports.all(p, string(p.targetPort) in params.spec.ports))'
       message: 'the proxy Service target ports must stay the proxy container ports listed in spec.ports of the ClusterProxyTLSFloor while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"; a ClusterProxyTLSFloor without spec.ports needs the chart upgrade'
-    - expression: '!variables.isProxy || request.operation == "DELETE" || !variables.floorActive || variables.allow || (has(params.spec.serviceType) && object.spec.type == params.spec.serviceType)'
+    - expression: '!variables.isProxy || request.operation == "DELETE" || !variables.floorActive || variables.allow || (variables.name.endsWith("-metrics") ? object.spec.type == "ClusterIP" : (has(params.spec.serviceType) && object.spec.type == params.spec.serviceType))'
       message: 'the proxy Service type must stay the type in spec.serviceType of the ClusterProxyTLSFloor while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
     - expression: '!variables.isProxy || request.operation == "DELETE" || !variables.floorActive || ((!has(object.spec.externalName) || object.spec.externalName == "") && (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0))'
       message: 'the proxy Service must not set externalName or externalIPs while a ClusterProxyTLSFloor is active'
@@ -246,7 +246,7 @@ spec:
 ---
 {{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-svc" $name) "paramRef" .paramRef "matchRes" .matchRes) }}
 ---
-{{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-xip" $name)) }}
+{{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-net" $name)) }}
   matchConstraints:
     resourceRules:
       - apiGroups: [""]
@@ -254,17 +254,28 @@ spec:
         operations: ["CREATE", "UPDATE"]
         resources: ["services"]
   matchConditions:
-    - name: external-ips
-      expression: 'has(object.spec.externalIPs) && size(object.spec.externalIPs) > 0'
+    - name: proxy-or-external-ips
+      expression: '(has(object.spec.externalIPs) && size(object.spec.externalIPs) > 0) || ({{ .svcMatch | replace "OBJ" "object" }})'
   variables:
-    - name: nsOK
-      expression: 'params.spec.namespace == request.namespace'
+{{ .svcVars | indent 4 }}
+    - name: name
+      expression: 'object.metadata.name'
+    - name: selects
+      expression: 'variables.nsOK && has(object.spec.selector) && {{ .selectsCEL }}'
+    - name: svcAllow
+      expression: '{{ include "kafscale.pq.annotationSet" "object" }}'
+    - name: floorAllow
+      expression: '{{ include "kafscale.pq.annotationSet" "params" }}'
+    - name: allow
+      expression: 'variables.svcAllow && variables.floorAllow'
 {{ include "kafscale.pq.floorVars" (dict "trusted" $trusted) | indent 4 }}
   validations:
-    - expression: '!variables.nsOK || !variables.floorActive'
+    - expression: '!variables.nsOK || !variables.floorActive || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0'
       message: 'no Service in the proxy namespace may set externalIPs while a ClusterProxyTLSFloor is active, because externalIPs can intercept the proxy address'
+    - expression: '!variables.selects || !variables.floorActive || variables.allow || variables.name in variables.names'
+      message: 'only the proxy Service may select the proxy pods while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
 ---
-{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-xip" $name) "paramRef" (.paramRef | replace "parameterNotFoundAction: Deny" "parameterNotFoundAction: Allow") "matchRes" .matchRes) }}
+{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-net" $name) "paramRef" (.paramRef | replace "parameterNotFoundAction: Deny" "parameterNotFoundAction: Allow") "matchRes" .matchRes) }}
 ---
 {{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-sts" $name)) }}
   matchConstraints:
@@ -273,6 +284,10 @@ spec:
         apiVersions: ["v1"]
         operations: ["UPDATE"]
         resources: ["services/status"]
+{{- if .svcNames }}
+        resourceNames: {{ .svcNames }}
+{{- end }}
+{{ .svcSelector | indent 4 }}
   matchConditions:
     - name: proxy
       expression: '{{ .svcNameOnly | replace "NAMEREF" "object.metadata.name" }}'
@@ -314,7 +329,7 @@ spec:
     - expression: '!variables.isProxy || !variables.floorActive || variables.trusted'
       message: 'only the Kubernetes endpoint controllers may write the EndpointSlices and Endpoints of the proxy Service while a ClusterProxyTLSFloor is active; a manual slice would redirect proxy traffic'
 ---
-{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-eps" $name) "paramRef" .paramRef "matchRes" .matchRes) }}
+{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-eps" $name) "paramRef" (.paramRef | replace "parameterNotFoundAction: Deny" "parameterNotFoundAction: Allow") "matchRes" .matchRes) }}
 {{- end -}}
 
 {{- define "kafscale.pq.epMatch" -}}
