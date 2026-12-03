@@ -352,6 +352,10 @@ Yes, at the proxy. Clients present a certificate with a URI SAN, and `principals
 
 Yes, with mTLS at the proxy. SASL is not supported, so set Kafka clients to `security.protocol=SSL` with a keystore and truststore. Without proxy mTLS, ACLs use `client.id` or network identity, which is not authentication.
 
+### Is KafScale quantum resistant?
+
+Not fully yet. Since v2.3.0 the proxy negotiates hybrid post-quantum key exchange with Go's crypto/tls and can require it with `KAFSCALE_PROXY_TLS_REQUIRE_PQ` or a profile (`hybrid-cnsa`, `pq-strict`), which protects Kafka and LFS traffic from harvest now, decrypt later attacks. Certificates are still classical, and traffic inside the cluster is not encrypted yet. See [Is KafScale quantum resistant?](/quantum-resistant/) and the [how-to](/howto/quantum-ready-encryption/).
+
 ### Is data encrypted at rest?
 
 Use S3 server-side encryption (SSE-S3 or SSE-KMS). KafScale writes standard S3 objects, so all S3 encryption options apply.
