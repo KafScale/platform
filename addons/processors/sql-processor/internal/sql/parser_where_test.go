@@ -279,3 +279,14 @@ func TestASCIILowerLeavesOtherRunesAlone(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestParseRejectsEmptyStatements(t *testing.T) {
+	for _, query := range []string{"", "   ", ";", " ; "} {
+		if _, err := Parse(query); err == nil {
+			t.Fatalf("%q: expected an error", query)
+		}
+	}
+	if source, column := parseColumnRef("  "); source != "" || column != "" {
+		t.Fatalf("got %q %q", source, column)
+	}
+}
