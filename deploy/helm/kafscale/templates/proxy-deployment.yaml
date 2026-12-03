@@ -53,7 +53,7 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- $floor := lookup "kafscale.io/v1alpha1" "ProxyTLSFloor" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "proxy-tls-floor")) }}
+{{- $floor := lookup "kafscale.io/v1" "ProxyTLSFloor" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "proxy-tls-floor")) }}
 {{- if $floor }}
 {{- if gt (int (default 0 (get $pqRank (toString $floor.spec.profile)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString $floor.spec.profile }}{{ end }}
 {{- if $floor.spec.requirePQ }}{{ $heldRequire = true }}{{ end }}

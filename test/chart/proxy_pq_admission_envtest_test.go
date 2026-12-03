@@ -261,7 +261,7 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	}
 
 	floor := &unstructured.Unstructured{}
-	floor.SetGroupVersionKind(schema.GroupVersionKind{Group: "kafscale.io", Version: "v1alpha1", Kind: "ProxyTLSFloor"})
+	floor.SetGroupVersionKind(schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"})
 	floorKey := client.ObjectKey{Namespace: admissionNamespace, Name: "pq-kafscale-proxy-tls-floor"}
 	if err := c.Get(ctx, floorKey, floor); err != nil {
 		t.Fatal(err)

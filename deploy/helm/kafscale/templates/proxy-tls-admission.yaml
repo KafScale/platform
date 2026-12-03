@@ -30,7 +30,7 @@
 {{- $floorName := include "kafscale.componentName" (dict "root" . "component" "proxy-tls-floor") }}
 {{- $deployName := include "kafscale.componentName" (dict "root" . "component" "proxy") }}
 {{- $vapName := printf "%s-%s-proxy-tls" .Release.Namespace .Release.Name | trunc 220 | trimSuffix "-" }}
-apiVersion: kafscale.io/v1alpha1
+apiVersion: kafscale.io/v1
 kind: ProxyTLSFloor
 metadata:
   name: {{ $floorName }}
@@ -57,7 +57,7 @@ metadata:
 spec:
   failurePolicy: Fail
   paramKind:
-    apiVersion: kafscale.io/v1alpha1
+    apiVersion: kafscale.io/v1
     kind: ProxyTLSFloor
   matchConstraints:
     resourceRules:
