@@ -934,6 +934,9 @@ func recordsToArrow(schema *arrow.Schema, columns []config.Column, records []Rec
 	columnBuilders := buildColumnBuilders(builder, columns)
 
 	for _, record := range records {
+		if name := MissingRequiredColumn(columns, record); name != "" {
+			return nil, fmt.Errorf("record %s:%d:%d has no value for required column %q", record.Topic, record.Partition, record.Offset, name)
+		}
 		recordIDBuilder.Append(fmt.Sprintf("%s:%d:%d", record.Topic, record.Partition, record.Offset))
 		topicBuilder.Append(record.Topic)
 		partitionBuilder.Append(record.Partition)
@@ -1162,25 +1165,63 @@ func extractJSONValues(payload []byte) map[string]interface{} {
 	return out
 }
 
+func columnInput(values map[string]interface{}, extras map[string]interface{}, name string) (interface{}, bool) {
+	if val, ok := extras[name]; ok {
+		return val, true
+	}
+	val, ok := values[name]
+	return val, ok
+}
+
 func appendColumnValues(builders []columnBuilder, values map[string]interface{}, extras map[string]interface{}) {
 	for _, col := range builders {
-		if extras != nil {
-			if val, ok := extras[col.name]; ok {
-				col.append(val)
-				continue
-			}
-		}
-		if values == nil {
-			col.appendNull()
-			continue
-		}
-		val, ok := values[col.name]
+		val, ok := columnInput(values, extras, col.name)
 		if !ok {
 			col.appendNull()
 			continue
 		}
 		col.append(val)
 	}
+}
+
+func MissingRequiredColumn(columns []config.Column, record Record) string {
+	var values map[string]interface{}
+	parsed := false
+	for _, col := range columns {
+		if !col.Required {
+			continue
+		}
+		if !parsed {
+			values = extractJSONValues(record.Value)
+			parsed = true
+		}
+		val, ok := columnInput(values, record.Columns, col.Name)
+		if !ok || !convertible(col.Type, val) {
+			return col.Name
+		}
+	}
+	return ""
+}
+
+func convertible(typ string, value interface{}) bool {
+	var ok bool
+	switch strings.ToLower(typ) {
+	case "boolean":
+		_, ok = asBool(value)
+	case "int", "long":
+		_, ok = asInt64(value)
+	case "float", "double":
+		_, ok = asFloat64(value)
+	case "string":
+		_, ok = asString(value)
+	case "binary":
+		_, ok = asBytes(value)
+	case "timestamp":
+		_, ok = asTimestamp(value)
+	case "date":
+		_, ok = asDate(value)
+	}
+	return ok
 }
 
 func asBool(value interface{}) (bool, bool) {

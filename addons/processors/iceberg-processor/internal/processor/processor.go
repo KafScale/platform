@@ -414,6 +414,10 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 		if invalid > 0 {
 			metrics.RecordsTotal.WithLabelValues(seg.Topic, "invalid").Add(float64(invalid))
 		}
+		records, missing := dropMissingRequired(records, p.mappingByTopic[seg.Topic].Schema.Columns)
+		if missing > 0 {
+			metrics.RecordsTotal.WithLabelValues(seg.Topic, "missing_required").Add(float64(missing))
+		}
 		if len(records) == 0 {
 			if !p.commit(ctx, lease, work, highest) {
 				return nil
@@ -499,6 +503,20 @@ func mapRecords(records []decoder.Record) []sink.Record {
 		})
 	}
 	return out
+}
+
+func dropMissingRequired(records []sink.Record, columns []config.Column) ([]sink.Record, int) {
+	kept := records[:0]
+	missing := 0
+	for _, record := range records {
+		if name := sink.MissingRequiredColumn(columns, record); name != "" {
+			log.Printf("skipping record topic=%s partition=%d offset=%d: no value for required column %q", record.Topic, record.Partition, record.Offset, name)
+			missing++
+			continue
+		}
+		kept = append(kept, record)
+	}
+	return kept, missing
 }
 
 func validateRecords(ctx context.Context, records []sink.Record, validator schema.Validator) ([]sink.Record, int, error) {

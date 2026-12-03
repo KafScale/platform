@@ -180,6 +180,15 @@ mappings:
       allow_type_widening: true
 ```
 
+A column with `required: true` is NOT NULL in the table. A record whose value is
+not JSON, or has no usable value for a required column, is not written. The
+processor skips it, logs its topic, partition and offset, counts it in
+`kafscale_processor_records_total{result="missing_required"}`, and commits past
+it. A required column that comes from the registry cannot be checked this way.
+With `schema.mode` off, a record without a value for it fails the write and the
+partition stops at that record, so set `schema.mode` to `lenient` to skip such
+records.
+
 Registry-driven columns:
 ```yaml
 schema:
@@ -369,7 +378,8 @@ Default metrics bind: `KAFSCALE_METRICS_ADDR` (default `:9093`).
 - `/healthz` returns `ok`.
 
 Key metrics:
-- `kafscale_processor_records_total{topic,result}`
+- `kafscale_processor_records_total{topic,result}` with `result` of `written`,
+  `invalid`, `missing_required` or `skipped_lfs`
 - `kafscale_processor_batches_total{topic}`
 - `kafscale_processor_write_latency_ms{topic}`
 - `kafscale_processor_errors_total{stage}`
