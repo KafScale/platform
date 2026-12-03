@@ -44,3 +44,39 @@ Cluster-admin edits of policies or bindings, an API server without the admission
 ## Default upgrade and scaling
 
 Nothing renders without an opt-in. Policies match only proxy names, so broker StatefulSets, their scale, HPAs and broker EndpointSlices are never matched. The existing scaling and default-install envtests stay and must stay green.
+
+## Tests per finding
+
+Unit tests are in `pkg/operator`, envtests (Kubernetes 1.35 API server) in `test/chart` and `pkg/operator`.
+
+| # | Bypass test that must stay blocked |
+|---|---|
+| C1 | `TestProxyNamespaceNeedsTheAdministratorOptIn`, `TestForeignProxyObjectsAreNeverAdopted`, `TestSameNameClustersNeverShareAFloorOrOverwriteEachOther`, envtest `TestOperatorProxyPQAdmission` |
+| C2 | `TestTrustedSubjectTable`, `TestRiskyRuleTable`, `TestIsolationEnv` |
+| H1 | envtest `TestOperatorProxyPQAdmission` (label-less Service), `TestForeignProxyObjectsAreNeverAdopted` |
+| H2 | `TestProtectedIPsFollowTheProxyServices`, `TestJobRecordsTheProtectedIPs`, envtests `TestProxyPQAdmissionPodsServicesAndFloor`, `TestOperatorProxyPQAdmission` (externalIPs, status write) |
+| H3 | `TestSweepDeletesEndpointSlicesTheControllersDoNotManage`, envtest `TestProxyPQAdmissionPodsServicesAndFloor` (manual EndpointSlice) |
+| H4 | envtest `TestProxyPQHookServiceAccountRights` (rendered RBAC, install, repeat, Forbidden for delete, Secrets, other CRDs and floors, a non-writer with floor RBAC), `TestOperatorGuardRendersCRDOnlyJob` |
+| H5 | `TestJobChecksTheProxyAndOperatorNamespaces`, `TestNamespaceRisksOfRoleBindings`, `TestNamespaceRisksOfPodsServicesAndSlices` |
+| H6 | `TestFinalizerLifecycle`, `TestMovingTheProxyRemovesTheOldOneUnderTheTwoStepRelease`, `TestMovingBackToTheClusterNamespaceKeepsForeignObjects`, `TestRemoveProxyOutsideSurfacesEveryFailure` |
+| M1 | `TestProxyTLSFloorTwoStepLowering`, `TestLowerAndDeleteFloorSteps`, envtest `TestProxyPQAdmissionPodsServicesAndFloor` |
+| M2 | `TestProxyGateHoldsTheProxyBackUnlessIsolated`, `TestProxyGateConditions`, `TestProxyNamespaceNotReadyTable` |
+| M3 | `TestFloorFieldsFollowTheClusterAndTheOperatorRelease`, envtest `TestProxyPQAdmissionPodsServicesAndFloor` (Service annotation changes) |
+| M4 | `TestApplyHelmFloorImageConsent`, `TestProxyImageDowngradeGate` |
+| M5 | `TestJobChecksTheProxyAndOperatorNamespaces`, `TestStartupChecksWarnAboutTheOperatorNamespace` |
+| M6 | envtests `TestProxyPQAdmissionPodsServicesAndFloor`, `TestOperatorProxyPQAdmission` (`-sec` and `-exec`) |
+| M7 | `TestInstallCRDNeverReplacesANewerSchema`, `TestEmbeddedCRDsEqualTheChartCopies`, `TestRunJobAppliesTheKafscaleClusterCRDOnRequest` |
+| L1 | `TestParseFloorJobArgs`, `TestProxyPQChart` (no legacy flags or ConfigMap RBAC) |
+| L2 | `TestReconcileHoldsTheClusterNotReadyInASharedProxyNamespace`, `TestProxyNamespaceNotReadyTable` |
+| L3 | `TestNamespaceRisksOfPodsServicesAndSlices` |
+| L4 | docs rewritten in `docs/kafka-authentication.md` and the chart README |
+| L5 | `TestFloorFieldsFollowTheClusterAndTheOperatorRelease`, envtest `TestOperatorProxyPQAdmission` (floor of a foreign release) |
+
+## Implementation notes
+
+- A stray Pod or Service in the proxy namespace is reported by `NamespaceRisks`, never deleted. Only EndpointSlices that the endpoint controllers do not manage are swept, and only with the guard on.
+- There is no status field for old namespaces. They are found through the cluster labels and the floors.
+- The Job is idempotent and repeats at the post hooks. A Helm load balancer address reaches `protectedIPs` at the next Job run.
+- M7 uses get and update with the `kafscale.io/crd-schema` annotation, not server side apply.
+- A refused or moved namespace removes the old proxy objects. Secrets are protected by `spec.secrets` only for a dedicated proxy namespace.
+- The Service `status` check applies to the `services/status` subresource only. The main resource carries the old status on every update, so judging it there would deny every unrelated update of a Service that has a load balancer address.
