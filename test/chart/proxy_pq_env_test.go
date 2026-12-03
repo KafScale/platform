@@ -240,7 +240,7 @@ func applyDocs(ctx context.Context, c client.Client, docs []*unstructured.Unstru
 
 func namespaceFor(doc *unstructured.Unstructured) string {
 	switch doc.GetKind() {
-	case "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "ClusterProxyTLSFloor", "CustomResourceDefinition":
+	case "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding", "ClusterProxyTLSFloor", "CustomResourceDefinition", "ClusterRole", "ClusterRoleBinding":
 		return ""
 	}
 	return admissionNamespace
