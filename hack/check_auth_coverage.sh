@@ -15,6 +15,7 @@ required = {
     'pkg/authn/forward.go',
     'pkg/authn/tls.go',
     'pkg/authn/pq.go',
+    'pkg/authn/pq_selftest.go',
     'pkg/acl/acl.go',
     'pkg/metadata/consumer_group_delete.go',
     'pkg/broker/conn_context.go',

@@ -23,10 +23,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
@@ -71,30 +69,13 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		Name:      lfsProxyName(cluster),
 		Namespace: cluster.Namespace,
 	}}
-	var liveEnv []corev1.EnvVar
-	var liveAnn string
-	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(deploy), deploy); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return err
-		}
-		deploy = &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
-			Name:      lfsProxyName(cluster),
-			Namespace: cluster.Namespace,
-		}}
-	} else if len(deploy.Spec.Template.Spec.Containers) > 0 {
-		liveEnv = append([]corev1.EnvVar(nil), deploy.Spec.Template.Spec.Containers[0].Env...)
-		if deploy.Annotations != nil {
-			liveAnn = deploy.Annotations[proxyTLSPolicyAnnotation]
-		}
-	}
-	applied, blocked, err := r.resolveProxyTLSPolicy(ctx, cluster, liveEnv, liveAnn)
+	liveEnv, liveAnn, err := r.loadLiveProxyTLS(ctx, deploy)
 	if err != nil {
 		return err
 	}
-	if !blocked {
-		if err := r.applyProxyTLSFloor(ctx, cluster, applied); err != nil {
-			return err
-		}
+	applied, blocked, err := r.settleProxyTLS(ctx, cluster, liveEnv, liveAnn)
+	if err != nil {
+		return err
 	}
 
 	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
@@ -119,23 +100,13 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
-		if deploy.Annotations == nil {
-			deploy.Annotations = map[string]string{}
-		}
-		deploy.Annotations[proxyTLSPolicyAnnotation] = proxyTLSPolicyAnnotationValue(applied)
-		applyProxyTLSPolicy(&deploy.Spec.Template.Spec.Containers[0], applied)
-		if lfsProxyHTTPEnabled(cluster.Spec.LfsProxy) {
-			applyLFSHTTPTLS(&deploy.Spec.Template.Spec.Containers[0], applied)
-		}
+		stampProxyTLS(deploy, applied, lfsProxyHTTPEnabled(cluster.Spec.LfsProxy))
 		return controllerutil.SetControllerReference(cluster, deploy, r.Scheme)
 	})
 	if err != nil {
 		return err
 	}
-	previous := meta.FindStatusCondition(cluster.Status.Conditions, proxyTLSDowngradeBlockedCondition)
-	newlyBlocked := blocked && (previous == nil || previous.Status != metav1.ConditionTrue)
-	r.reportProxyTLSEvents(ctx, cluster, liveEnv, liveAnn, applied, newlyBlocked, result)
-	r.setProxyTLSDowngradeCondition(cluster, blocked, applied)
+	r.recordProxyTLS(ctx, cluster, liveEnv, liveAnn, applied, blocked, result)
 	return nil
 }
 

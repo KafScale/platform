@@ -157,7 +157,7 @@ type lfsHashWriter interface {
 	Sum([]byte) []byte
 }
 
-func (m *lfsModule) startHTTPServer(ctx context.Context, addr string) error {
+func (m *lfsModule) startHTTPServer(ctx context.Context, addr string) {
 	if m.sharedUploadSessions {
 		go m.runUploadSessionSweeper(ctx)
 	}
@@ -184,9 +184,6 @@ func (m *lfsModule) startHTTPServer(ctx context.Context, addr string) error {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	if err := m.configureHTTPTLSObserver(); err != nil {
-		return err
-	}
 	go func() {
 		m.logger.Info("lfs http listening", "addr", addr, "tls", m.httpTLSConfig != nil)
 		var err error
@@ -200,7 +197,6 @@ func (m *lfsModule) startHTTPServer(ctx context.Context, addr string) error {
 			m.logger.Warn("lfs http server error", "error", err)
 		}
 	}()
-	return nil
 }
 
 func (m *lfsModule) startMetricsServer(ctx context.Context, addr string) {

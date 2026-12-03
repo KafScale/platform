@@ -32,6 +32,15 @@ import (
 
 const selfTestName = "kafscale-pq-self-test"
 
+var (
+	selfTestGenerateKey = func() (*ecdsa.PrivateKey, error) { return ecdsa.GenerateKey(elliptic.P384(), rand.Reader) }
+	selfTestSign        = func(template, parent *x509.Certificate, pub, priv any) ([]byte, error) {
+		return x509.CreateCertificate(rand.Reader, template, parent, pub, priv)
+	}
+	selfTestParse      = x509.ParseCertificate
+	selfTestHandshaker = selfTestHandshake
+)
+
 func (p PQPolicy) SelfTest(ctx context.Context) error {
 	if !p.Enforced() {
 		return nil
@@ -43,7 +52,7 @@ func (p PQPolicy) SelfTest(ctx context.Context) error {
 	server := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
 	p.Apply(server)
 	client := &tls.Config{RootCAs: roots, ServerName: selfTestName, MinVersion: tls.VersionTLS13, CurvePreferences: p.Groups()}
-	state, err := selfTestHandshake(ctx, server, client)
+	state, err := selfTestHandshaker(ctx, server, client)
 	if err != nil {
 		return fmt.Errorf("post-quantum TLS self test failed: %w", err)
 	}
@@ -54,16 +63,16 @@ func (p PQPolicy) SelfTest(ctx context.Context) error {
 }
 
 func selfTestCertificate() (tls.Certificate, *x509.CertPool, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	key, err := selfTestGenerateKey()
 	if err != nil {
 		return tls.Certificate{}, nil, err
 	}
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: selfTestName}, DNSNames: []string{selfTestName}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	der, err := selfTestSign(template, template, &key.PublicKey, key)
 	if err != nil {
 		return tls.Certificate{}, nil, err
 	}
-	leaf, err := x509.ParseCertificate(der)
+	leaf, err := selfTestParse(der)
 	if err != nil {
 		return tls.Certificate{}, nil, err
 	}

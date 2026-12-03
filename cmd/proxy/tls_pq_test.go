@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
 	"github.com/prometheus/client_golang/prometheus"
@@ -154,5 +155,64 @@ func TestLFSOnlyTLSMetricsReachTheSecurityRegistry(t *testing.T) {
 	security.metricsHandler().ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
 	if !strings.Contains(recorder.Body.String(), `kafscale_proxy_tls_handshakes_total{group="X25519MLKEM768"} 1`) {
 		t.Fatal("LFS only handshake missing from the security registry", recorder.Body.String())
+	}
+}
+
+func TestMustLoadProxyTLSObserver(t *testing.T) {
+	clearProxyTLSEnv(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var code int
+	exit := func(c int) { code = c }
+	if observer := mustLoadProxyTLSObserver(context.Background(), logger, nil, exit); observer == nil || code != 0 {
+		t.Fatal("valid configuration must load", code)
+	}
+	t.Setenv(authn.TLSProfileEnv, "unknown")
+	mustLoadProxyTLSObserver(context.Background(), logger, nil, exit)
+	if code != 1 {
+		t.Fatal("invalid policy must exit with 1", code)
+	}
+}
+
+func TestStartLFSHTTPServer(t *testing.T) {
+	p := newTestPKI(t)
+	logs := &strings.Builder{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, logger, tlsLogInterval)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var code int
+	broken := &lfsModule{logger: logger, httpTLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, httpTLSCertFile: "/missing", httpTLSKeyFile: "/missing"}
+	startLFSHTTPServer(ctx, broken, "127.0.0.1:0", observer, logger, func(c int) { code = c })
+	if code != 1 || broken.tlsObserver != observer || !strings.Contains(logs.String(), "lfs http server setup failed") {
+		t.Fatal("certificate failure must exit", code, logs.String())
+	}
+
+	code = 0
+	served := &lfsModule{logger: logger, httpShutdownTimeout: time.Second, httpTLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, httpTLSCertFile: p.options.CertFile, httpTLSKeyFile: p.options.KeyFile}
+	startLFSHTTPServer(ctx, served, "127.0.0.1:0", observer, logger, func(c int) { code = c })
+	if code != 0 || served.httpTLSConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatal("server must start with the observer configured", code)
+	}
+}
+
+func TestProxyMetricsHandler(t *testing.T) {
+	clearProxyTLSEnv(t)
+	if (&proxy{}).metricsHandler() != nil {
+		t.Fatal("no metrics without security or observer")
+	}
+	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, slog.New(slog.NewTextHandler(io.Discard, nil)), tlsLogInterval)
+	if (&proxy{tlsObserver: observer}).metricsHandler() != nil {
+		t.Fatal("observer without LFS TLS must not expose metrics")
+	}
+	t.Setenv("KAFSCALE_PROXY_LFS_ENABLED", "true")
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_ADDR", ":0")
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", "true")
+	if (&proxy{tlsObserver: observer}).metricsHandler() == nil {
+		t.Fatal("LFS only TLS must expose observer metrics")
+	}
+	security := &proxySecurity{registry: prometheus.NewRegistry()}
+	if (&proxy{security: security, tlsObserver: observer}).metricsHandler() == nil {
+		t.Fatal("security registry must serve metrics")
 	}
 }

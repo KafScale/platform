@@ -313,3 +313,54 @@ func TestProxyTLSPolicyHelpers(t *testing.T) {
 		t.Fatal("invalid floor accepted")
 	}
 }
+
+func TestProxyTLSLiveAndSettleHelpers(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	cluster := pqCluster(authn.TLSProfileStrict, true)
+	key := metav1.ObjectMeta{Name: "live", Namespace: cluster.Namespace}
+
+	failing := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+			return errors.New("get failed")
+		},
+	}).Build()
+	r := &ClusterReconciler{Client: failing, Scheme: scheme}
+	if _, _, err := r.loadLiveProxyTLS(ctx, &appsv1.Deployment{ObjectMeta: key}); err == nil {
+		t.Fatal("deployment get error ignored")
+	}
+	if _, _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
+		t.Fatal("settle ignored resolve error")
+	}
+
+	empty := &appsv1.Deployment{ObjectMeta: key}
+	r = &ClusterReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(empty.DeepCopy()).Build(), Scheme: scheme}
+	env, ann, err := r.loadLiveProxyTLS(ctx, &appsv1.Deployment{ObjectMeta: key})
+	if err != nil || env != nil || ann != "" {
+		t.Fatal(env, ann, err)
+	}
+
+	running := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Annotations: map[string]string{proxyTLSPolicyAnnotation: "profile=pq-strict,requirePQ=true"}}}
+	running.Spec.Template.Spec.Containers = []corev1.Container{{Name: "proxy", Env: []corev1.EnvVar{{Name: "A", Value: "1"}}}}
+	r = &ClusterReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(running).Build(), Scheme: scheme}
+	env, ann, err = r.loadLiveProxyTLS(ctx, &appsv1.Deployment{ObjectMeta: key})
+	if err != nil || len(env) != 1 || ann != "profile=pq-strict,requirePQ=true" {
+		t.Fatal(env, ann, err)
+	}
+
+	missing := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "gone", Namespace: key.Namespace, Labels: map[string]string{"x": "y"}}}
+	if _, _, err := r.loadLiveProxyTLS(ctx, missing); err != nil || missing.Name != "gone" || len(missing.Labels) != 0 {
+		t.Fatal("missing deployment must be reset to its key", missing, err)
+	}
+
+	cluster = pqCluster(authn.TLSProfileStrict, true)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
+			return errors.New("create failed")
+		},
+	}).Build()
+	r = &ClusterReconciler{Client: c, Scheme: scheme}
+	if _, _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
+		t.Fatal("settle ignored floor write error")
+	}
+}

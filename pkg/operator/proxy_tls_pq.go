@@ -26,6 +26,7 @@ import (
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	"github.com/KafScale/platform/v2/pkg/authn"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -291,4 +292,51 @@ func (r *ClusterReconciler) setProxyTLSDowngradeCondition(cluster *kafscalev1.Ka
 		condition.Message = fmt.Sprintf("proxy TLS policy is profile %q require_pq=%t", applied.Profile, applied.RequirePQ)
 	}
 	meta.SetStatusCondition(&cluster.Status.Conditions, condition)
+}
+
+func (r *ClusterReconciler) loadLiveProxyTLS(ctx context.Context, deploy *appsv1.Deployment) ([]corev1.EnvVar, string, error) {
+	key := client.ObjectKeyFromObject(deploy)
+	if err := r.Client.Get(ctx, key, deploy); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, "", err
+		}
+		*deploy = appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+		return nil, "", nil
+	}
+	if len(deploy.Spec.Template.Spec.Containers) == 0 {
+		return nil, "", nil
+	}
+	return append([]corev1.EnvVar(nil), deploy.Spec.Template.Spec.Containers[0].Env...), deploy.Annotations[proxyTLSPolicyAnnotation], nil
+}
+
+func (r *ClusterReconciler) settleProxyTLS(ctx context.Context, cluster *kafscalev1.KafscaleCluster, liveEnv []corev1.EnvVar, liveAnn string) (authn.PQPolicy, bool, error) {
+	applied, blocked, err := r.resolveProxyTLSPolicy(ctx, cluster, liveEnv, liveAnn)
+	if err != nil {
+		return authn.PQPolicy{}, false, err
+	}
+	if !blocked {
+		if err := r.applyProxyTLSFloor(ctx, cluster, applied); err != nil {
+			return authn.PQPolicy{}, false, err
+		}
+	}
+	return applied, blocked, nil
+}
+
+func stampProxyTLS(deploy *appsv1.Deployment, applied authn.PQPolicy, lfsHTTP bool) {
+	if deploy.Annotations == nil {
+		deploy.Annotations = map[string]string{}
+	}
+	deploy.Annotations[proxyTLSPolicyAnnotation] = proxyTLSPolicyAnnotationValue(applied)
+	container := &deploy.Spec.Template.Spec.Containers[0]
+	applyProxyTLSPolicy(container, applied)
+	if lfsHTTP {
+		applyLFSHTTPTLS(container, applied)
+	}
+}
+
+func (r *ClusterReconciler) recordProxyTLS(ctx context.Context, cluster *kafscalev1.KafscaleCluster, liveEnv []corev1.EnvVar, liveAnn string, applied authn.PQPolicy, blocked bool, result controllerutil.OperationResult) {
+	previous := meta.FindStatusCondition(cluster.Status.Conditions, proxyTLSDowngradeBlockedCondition)
+	newlyBlocked := blocked && (previous == nil || previous.Status != metav1.ConditionTrue)
+	r.reportProxyTLSEvents(ctx, cluster, liveEnv, liveAnn, applied, newlyBlocked, result)
+	r.setProxyTLSDowngradeCondition(cluster, blocked, applied)
 }

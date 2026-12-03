@@ -76,6 +76,35 @@ func loadProxyTLSObserver(ctx context.Context, logger *slog.Logger, security *pr
 	return observer, nil
 }
 
+func mustLoadProxyTLSObserver(ctx context.Context, logger *slog.Logger, security *proxySecurity, exit func(int)) *authn.TLSObserver {
+	observer, err := loadProxyTLSObserver(ctx, logger, security)
+	if err != nil {
+		logger.Error("proxy TLS post-quantum policy invalid", "error", err)
+		exit(1)
+	}
+	return observer
+}
+
+func startLFSHTTPServer(ctx context.Context, m *lfsModule, addr string, observer *authn.TLSObserver, logger *slog.Logger, exit func(int)) {
+	m.tlsObserver = observer
+	if err := m.configureHTTPTLSObserver(); err != nil {
+		logger.Error("lfs http server setup failed", "error", err)
+		exit(1)
+		return
+	}
+	m.startHTTPServer(ctx, addr)
+}
+
+func (p *proxy) metricsHandler() http.Handler {
+	if p.security != nil {
+		return p.security.metricsHandler()
+	}
+	if p.tlsObserver != nil && lfsHTTPTLSEnabled() {
+		return tlsObserverMetricsHandler(p.tlsObserver)
+	}
+	return nil
+}
+
 func tlsObserverMetricsHandler(observer *authn.TLSObserver) http.Handler {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(observer.Collectors()...)

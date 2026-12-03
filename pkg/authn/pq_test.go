@@ -25,6 +25,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -540,5 +541,54 @@ func TestRequirePQVerifyConnection(t *testing.T) {
 	unmapped, _, _ := p.certificate(t, "spiffe://test/unknown", false, false)
 	if _, err := p.authenticate(t, &unmapped, options, nil); err == nil {
 		t.Fatal("unmapped identity accepted with require PQ on")
+	}
+}
+
+func TestPQSelfTestFailures(t *testing.T) {
+	failure := errors.New("injected")
+	restore := func() {
+		generate, sign, parse, handshaker := selfTestGenerateKey, selfTestSign, selfTestParse, selfTestHandshaker
+		t.Cleanup(func() {
+			selfTestGenerateKey, selfTestSign, selfTestParse, selfTestHandshaker = generate, sign, parse, handshaker
+		})
+	}
+	restore()
+	policy := PQPolicy{Profile: TLSProfileStrict, RequirePQ: true}
+
+	selfTestGenerateKey = func() (*ecdsa.PrivateKey, error) { return nil, failure }
+	if err := policy.SelfTest(context.Background()); !errors.Is(err, failure) {
+		t.Fatal("key generation failure not reported", err)
+	}
+	selfTestGenerateKey = func() (*ecdsa.PrivateKey, error) { return ecdsa.GenerateKey(elliptic.P384(), rand.Reader) }
+
+	selfTestSign = func(_, _ *x509.Certificate, _, _ any) ([]byte, error) { return nil, failure }
+	if _, _, err := selfTestCertificate(); !errors.Is(err, failure) {
+		t.Fatal("certificate signing failure not reported", err)
+	}
+	selfTestSign = func(_, _ *x509.Certificate, _, _ any) ([]byte, error) { return []byte("not a certificate"), nil }
+	if _, _, err := selfTestCertificate(); err == nil {
+		t.Fatal("unparsable certificate accepted")
+	}
+	selfTestSign = func(template, parent *x509.Certificate, pub, priv any) ([]byte, error) {
+		return x509.CreateCertificate(rand.Reader, template, parent, pub, priv)
+	}
+
+	selfTestParse = func([]byte) (*x509.Certificate, error) { return nil, failure }
+	if _, _, err := selfTestCertificate(); !errors.Is(err, failure) {
+		t.Fatal("certificate parse failure not reported", err)
+	}
+	selfTestParse = x509.ParseCertificate
+
+	selfTestHandshaker = func(context.Context, *tls.Config, *tls.Config) (tls.ConnectionState, error) {
+		return tls.ConnectionState{}, failure
+	}
+	if err := policy.SelfTest(context.Background()); !errors.Is(err, failure) || !strings.Contains(err.Error(), "self test failed") {
+		t.Fatal("handshake failure not reported", err)
+	}
+	selfTestHandshaker = func(context.Context, *tls.Config, *tls.Config) (tls.ConnectionState, error) {
+		return tls.ConnectionState{CurveID: tls.X25519}, nil
+	}
+	if err := policy.SelfTest(context.Background()); err == nil || !strings.Contains(err.Error(), "does not accept") {
+		t.Fatal("classical negotiation accepted", err)
 	}
 }
