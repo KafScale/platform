@@ -22,6 +22,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -63,6 +64,7 @@ type ClusterReconciler struct {
 	Recorder  events.EventRecorder
 
 	snapshotAccess *snapshotAccessCache
+	addressPending sync.Map
 }
 
 func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *ClusterReconciler {
@@ -81,6 +83,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.snapshotAccess.forget(req.String())
+			r.addressPending.Delete(req.NamespacedName)
 			return ctrl.Result{}, r.cleanupProxyObjects(ctx, req.NamespacedName)
 		}
 		return ctrl.Result{}, err
@@ -90,6 +93,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, r.finalizeProxy(ctx, &cluster)
 	}
 
+	r.addressPending.Delete(req.NamespacedName)
 	initialConditions := append([]metav1.Condition(nil), cluster.Status.Conditions...)
 	r.populateS3CredentialsStatus(ctx, &cluster)
 	etcdResolution, err := r.reconcileClusterSetup(ctx, &cluster)
@@ -155,12 +159,12 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := r.updateStatus(ctx, &cluster, metav1.ConditionFalse, proxyNamespaceRiskReason, message); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: snapshotRecheck}, nil
+		return ctrl.Result{RequeueAfter: r.requeueDelay(req.NamespacedName, snapshotRecheck)}, nil
 	}
 	if err := r.updateStatus(ctx, &cluster, metav1.ConditionTrue, "Ready", "Reconciled"); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: snapshotRecheck}, nil
+	return ctrl.Result{RequeueAfter: r.requeueDelay(req.NamespacedName, snapshotRecheck)}, nil
 }
 
 func (r *ClusterReconciler) reconcileClusterSetup(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (EtcdResolution, error) {

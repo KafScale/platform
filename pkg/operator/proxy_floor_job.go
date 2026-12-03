@@ -22,13 +22,11 @@ import (
 	"flag"
 	"fmt"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -77,6 +75,7 @@ type FloorJobOptions struct {
 	OperatorNamespace            string
 	AllowSharedOperatorNamespace bool
 	Timeout                      time.Duration
+	WaitForAddresses             time.Duration
 }
 
 func RunProxyTLSFloorJob(ctx context.Context, c client.Client, opts FloorJobOptions) error {
@@ -105,7 +104,18 @@ func RunProxyTLSFloorJob(ctx context.Context, c client.Client, opts FloorJobOpti
 		}
 	}
 	if opts.FloorName == "" {
-		return nil
+		if opts.OperatorNamespace == "" {
+			return nil
+		}
+		return failOnExternalIPs(ctx, c, nil)
+	}
+	clusters, err := liveClusterNamespaces(ctx, c)
+	if err != nil {
+		return err
+	}
+	opts.BrokerNamespaces = append(opts.BrokerNamespaces, clusters...)
+	if contains(opts.BrokerNamespaces, opts.Namespace) {
+		opts.Secrets = nil
 	}
 	if err := checkProxyNamespace(ctx, c, opts); err != nil {
 		return err
@@ -113,7 +123,22 @@ func RunProxyTLSFloorJob(ctx context.Context, c client.Client, opts FloorJobOpti
 	if err := applyHelmFloor(ctx, c, opts); err != nil {
 		return err
 	}
-	return syncHelmProtectedIPs(ctx, c, opts)
+	ips, err := syncHelmProtectedIPs(ctx, c, opts)
+	if err != nil {
+		return err
+	}
+	return failOnExternalIPs(ctx, c, ips)
+}
+
+func failOnExternalIPs(ctx context.Context, c client.Client, protected []string) error {
+	risks, err := ExternalIPRisks(ctx, c, protected)
+	if err != nil {
+		return err
+	}
+	if len(risks) > 0 {
+		return fmt.Errorf("spec.externalIPs can intercept the proxy address and is denied while a floor is active: %s; remove them, or label the Namespace %s=true", strings.Join(risks, "; "), allowExternalIPsLabel)
+	}
+	return nil
 }
 
 func checkProxyNamespace(ctx context.Context, c client.Client, opts FloorJobOptions) error {
@@ -306,40 +331,29 @@ func floorProtected(floor *unstructured.Unstructured) map[string]any {
 	return out
 }
 
-func syncHelmProtectedIPs(ctx context.Context, c client.Client, opts FloorJobOptions) error {
+func syncHelmProtectedIPs(ctx context.Context, c client.Client, opts FloorJobOptions) ([]string, error) {
 	floor := &unstructured.Unstructured{}
 	floor.SetGroupVersionKind(proxyTLSFloorGVK)
 	if err := c.Get(ctx, client.ObjectKey{Name: opts.FloorName}, floor); err != nil {
-		return err
+		return nil, err
 	}
-	seen := map[string]bool{}
-	ips := []string{}
-	for _, name := range opts.Services {
-		svc := &corev1.Service{}
-		if err := c.Get(ctx, client.ObjectKey{Namespace: opts.Namespace, Name: name}, svc); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return err
-		}
-		found := append([]string(nil), svc.Spec.ClusterIPs...)
-		for _, ingress := range svc.Status.LoadBalancer.Ingress {
-			found = append(found, ingress.IP)
-		}
-		for _, ip := range found {
-			if ip != "" && ip != corev1.ClusterIPNone && !seen[ip] {
-				seen[ip] = true
-				ips = append(ips, ip)
-			}
-		}
+	found, err := waitForProxyAddresses(ctx, c, opts.Namespace, opts.Services, opts.WaitForAddresses)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(ips)
+	if found.Waiting {
+		ctrl.Log.WithName("proxy-tls-floor").Info("WARNING: a proxy Service has no address yet, so protectedIPs lacks it; spec.externalIPs stays denied by the Namespace label rule", "namespace", opts.Namespace)
+	}
+	ips := found.IPs
+	if ips == nil {
+		ips = []string{}
+	}
 	current, _, _ := unstructured.NestedStringSlice(floor.Object, "spec", "protectedIPs")
 	if strings.Join(current, ",") == strings.Join(ips, ",") {
-		return nil
+		return ips, nil
 	}
 	_ = unstructured.SetNestedStringSlice(floor.Object, ips, "spec", "protectedIPs")
-	return c.Update(ctx, floor)
+	return ips, c.Update(ctx, floor)
 }
 
 func parseKeyValues(value string) (map[string]string, error) {
@@ -392,6 +406,7 @@ func ParseFloorJobArgs(args []string) (FloorJobOptions, error) {
 	set.StringVar(&opts.OperatorNamespace, "operator-namespace", "", "operator namespace to check; empty skips the check")
 	set.BoolVar(&opts.AllowSharedOperatorNamespace, "allow-shared-operator-namespace", false, "accept an operator namespace that is not isolated")
 	set.DurationVar(&opts.Timeout, "timeout", 2*time.Minute, "time to wait for a CRD")
+	set.DurationVar(&opts.WaitForAddresses, "wait-addresses", 0, "time to wait for the proxy Services to get their addresses")
 	if err := set.Parse(args); err != nil {
 		return FloorJobOptions{}, err
 	}

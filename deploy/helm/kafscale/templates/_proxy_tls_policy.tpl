@@ -224,7 +224,7 @@ spec:
     - name: floorAllow
       expression: '{{ include "kafscale.pq.annotationSet" "params" }}'
     - name: allow
-      expression: 'variables.svcAllow && variables.floorAllow'
+      expression: 'variables.svcAllow && variables.floorAllow{{ if .createUser }} && request.userInfo.username == {{ .createUser | quote }}{{ end }}'
 {{ include "kafscale.pq.floorVars" (dict "trusted" $trusted) | indent 4 }}
     - name: terminating
       expression: 'has(namespaceObject.metadata.deletionTimestamp)'
@@ -285,9 +285,13 @@ spec:
     - name: floorAllow
       expression: '{{ include "kafscale.pq.annotationSet" "params" }}'
     - name: allow
-      expression: 'variables.svcAllow && variables.floorAllow'
+      expression: 'variables.svcAllow && variables.floorAllow{{ if .createUser }} && request.userInfo.username == {{ .createUser | quote }}{{ end }}'
 {{ include "kafscale.pq.floorVars" (dict "trusted" $trusted) | indent 4 }}
+    - name: externalIPsAllowed
+      expression: 'has(namespaceObject.metadata.labels) && "kafscale.io/allow-external-ips" in namespaceObject.metadata.labels && namespaceObject.metadata.labels["kafscale.io/allow-external-ips"] == "true"'
   validations:
+    - expression: '!variables.floorActive || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0 || variables.externalIPsAllowed || (request.operation == "UPDATE" && has(oldObject.spec.externalIPs) && object.spec.externalIPs.all(ip, ip in oldObject.spec.externalIPs))'
+      message: 'spec.externalIPs is denied on every Service while a ClusterProxyTLSFloor is active, unless an administrator labels the Namespace kafscale.io/allow-external-ips "true", because externalIPs can intercept the proxy address'
     - expression: '!variables.nsOK || !variables.floorActive || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0'
       message: 'no Service in the proxy namespace may set externalIPs while a ClusterProxyTLSFloor is active, because externalIPs can intercept the proxy address'
     - expression: '!variables.floorActive || !has(object.spec.externalIPs) || !object.spec.externalIPs.exists(ip, ip in variables.protected)'

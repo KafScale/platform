@@ -233,7 +233,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 			job = doc
 		}
 	}
-	for _, want := range []string{"helm.sh/hook: pre-install,pre-upgrade", "- proxy-tls-floor", "--floor-name=default.pq", "--namespace=default", "--profile=pq-strict", "--require-pq=false", "--ports=kafka", "--services=pq-kafscale-proxy", "--chart-image=", "--deployment=pq-kafscale-proxy", "--pod-labels=", "runAsNonRoot: true"} {
+	for _, want := range []string{"helm.sh/hook: pre-install,pre-upgrade,post-install,post-upgrade", "- proxy-tls-floor", "--floor-name=default.pq", "--namespace=default", "--profile=pq-strict", "--require-pq=false", "--ports=kafka", "--services=pq-kafscale-proxy", "--chart-image=", "--deployment=pq-kafscale-proxy", "--pod-labels=", "runAsNonRoot: true"} {
 		if !strings.Contains(job, want) {
 			t.Fatal("the floor Job misses", want, job)
 		}
@@ -452,7 +452,7 @@ func TestOperatorGuardRendersCRDOnlyJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	if !strings.Contains(out, "--apply-cluster-crd") || !strings.Contains(out, "--operator-namespace=default") || strings.Contains(out, "--floor-name=") || !strings.Contains(out, "helm.sh/hook: pre-install,pre-upgrade") {
+	if !strings.Contains(out, "--apply-cluster-crd") || !strings.Contains(out, "--operator-namespace=default") || strings.Contains(out, "--floor-name=") || !strings.Contains(out, "helm.sh/hook: pre-install,pre-upgrade,post-install,post-upgrade") {
 		t.Fatal("the operator guard needs the CRD from the hook Job and no Helm floor", out)
 	}
 }

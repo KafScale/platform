@@ -18,8 +18,8 @@ package operator
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
+	"time"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -415,6 +415,22 @@ func (r *ClusterReconciler) isolationCondition(ctx context.Context, cluster *kaf
 	if !current {
 		return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyCRDOutdatedReason, Message: "the served KafscaleCluster CRD has no spec.lfsProxy.namespace, so the field would be pruned; run the chart hook Job to apply the current CRD"}, true, false
 	}
+	floors, err := r.clusterFloors(ctx, cluster)
+	if err != nil {
+		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
+	}
+	var protected []string
+	for _, floor := range floors {
+		ips, _, _ := unstructured.NestedStringSlice(floor.Object, "spec", "protectedIPs")
+		protected = append(protected, ips...)
+	}
+	external, err := ExternalIPRisks(ctx, r.Client, protected)
+	switch {
+	case err != nil:
+		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
+	case len(external) > 0:
+		return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyExternalIPReason, Message: strings.Join(external, "; ") + "; remove spec.externalIPs, or label the Namespace " + allowExternalIPsLabel + "=true"}, true, false
+	}
 	risks, err := NamespaceRisks(ctx, r.Client, trustedProxyScope(cluster))
 	switch {
 	case err != nil:
@@ -464,40 +480,37 @@ func (r *ClusterReconciler) proxyNamespaceGate(ctx context.Context, cluster *kaf
 }
 
 func (r *ClusterReconciler) syncProxyProtectedIPs(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
+	key := client.ObjectKeyFromObject(cluster)
 	floor, err := r.loadProxyTLSFloor(ctx, cluster)
 	if err != nil || floor == nil {
 		return err
 	}
-	seen := map[string]bool{}
-	ips := []string{}
-	for _, name := range lfsProxyServiceNames(cluster) {
-		svc := &corev1.Service{}
-		if err := r.Client.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: name}, svc); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			return err
-		}
-		found := append([]string(nil), svc.Spec.ClusterIPs...)
-		for _, ingress := range svc.Status.LoadBalancer.Ingress {
-			if ingress.IP != "" {
-				found = append(found, ingress.IP)
-			}
-		}
-		for _, ip := range found {
-			if ip != "" && ip != corev1.ClusterIPNone && !seen[ip] {
-				seen[ip] = true
-				ips = append(ips, ip)
-			}
-		}
+	found, err := collectProxyAddresses(ctx, r.Client, proxyNamespace(cluster), lfsProxyServiceNames(cluster))
+	if err != nil {
+		return err
 	}
-	sort.Strings(ips)
+	if found.Missing || found.Waiting {
+		r.addressPending.Store(key, true)
+	} else {
+		r.addressPending.Delete(key)
+	}
+	ips := found.IPs
+	if ips == nil {
+		ips = []string{}
+	}
 	current, _, _ := unstructured.NestedStringSlice(floor.Object, "spec", "protectedIPs")
 	if len(current) == len(ips) && (len(ips) == 0 || strings.Join(current, ",") == strings.Join(ips, ",")) {
 		return nil
 	}
 	_ = unstructured.SetNestedStringSlice(floor.Object, ips, "spec", "protectedIPs")
 	return r.Client.Update(ctx, floor)
+}
+
+func (r *ClusterReconciler) requeueDelay(key client.ObjectKey, base time.Duration) time.Duration {
+	if _, pending := r.addressPending.Load(key); pending && (base <= 0 || base > proxyAddressRequeue) {
+		return proxyAddressRequeue
+	}
+	return base
 }
 
 func proxyNamespaceNotReady(cluster *kafscalev1.KafscaleCluster) (string, bool) {

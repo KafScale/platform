@@ -560,7 +560,7 @@ func TestJobRecordsTheProtectedIPs(t *testing.T) {
 		t.Fatal(err)
 	}
 	missing := FloorJobOptions{FloorName: "gone"}
-	if err := syncHelmProtectedIPs(ctx, floorJobClient(t, interceptor.Funcs{}), missing); err == nil {
+	if _, err := syncHelmProtectedIPs(ctx, floorJobClient(t, interceptor.Funcs{}), missing); err == nil {
 		t.Fatal("a missing floor must surface")
 	}
 }

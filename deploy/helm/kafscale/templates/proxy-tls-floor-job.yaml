@@ -30,7 +30,7 @@
 {{- $operatorGuard := and (dig "proxyTLSFloorGuard" "enabled" false .Values.operator) $vapOK }}
 {{- if or $helmFloor $operatorGuard }}
 {{- $name := include "kafscale.proxyFloorJobName" . }}
-{{- $hook := "pre-install,pre-upgrade" }}
+{{- $hook := "pre-install,pre-upgrade,post-install,post-upgrade" }}
 {{- $policy := "before-hook-creation,hook-succeeded,hook-failed" }}
 {{- $proxyNamespace := include "kafscale.proxyNamespace" . }}
 {{- $deployName := include "kafscale.componentName" (dict "root" . "component" "proxy") }}
@@ -101,6 +101,12 @@ rules:
   - apiGroups: [""]
     resources: ["pods", "services"]
     verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  - apiGroups: ["kafscale.io"]
+    resources: ["kafscaleclusters"]
+    verbs: ["list"]
   - apiGroups: ["apps"]
     resources: ["deployments", "replicasets"]
     verbs: ["get", "list"]
@@ -203,6 +209,7 @@ spec:
             - --service-type={{ .Values.proxy.service.type }}
             - --ports=kafka
             - --services={{ $deployName }}
+            - --wait-addresses=2m
 {{- if $secrets }}
             - --secrets={{ join "," $secrets }}
 {{- end }}
