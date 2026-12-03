@@ -155,7 +155,7 @@ In the default mode every produce request becomes one segment upload plus one in
 
 A quick calculation with the S3 Standard request price used on the [Operations](/operations/#s3-cost-estimation-example) page ($0.005 per 1,000 PUTs): one producer sending 100 small requests per second to one partition causes 200 PUTs per second. That is 17.28 million PUTs a day, or about $86 a day in request fees. The same data sent in 4 MB batches needs a tiny fraction of that.
 
-Start with these producer settings. The `linger.ms`, `batch.size` and compression values are the high-throughput settings from the [developer guide](https://github.com/KafScale/platform/tree/main/examples/101_kafscale-dev-guide) in the repo:
+Start with these producer settings. The `linger.ms`, `batch.size` and compression values are the high-throughput settings from the [developer guide](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/101_kafscale-dev-guide) in the repo:
 
 ```properties
 enable.idempotence=true

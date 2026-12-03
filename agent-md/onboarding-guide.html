@@ -29,6 +29,12 @@ limitations under the License.
 
 A progressive tutorial collection that takes you from basic Kafka client operations to full stream-processing pipelines on KafScale.
 
+**Where the code lives:** all examples and the written developer guide are in [github.com/KafScale/onboarding-tutorials](https://github.com/KafScale/onboarding-tutorials). Clone it next to the platform checkout.
+
+```bash
+git clone https://github.com/KafScale/onboarding-tutorials.git
+```
+
 ## Who this is for
 
 - Developers new to KafScale who already know the basics of Apache Kafka
@@ -37,10 +43,25 @@ A progressive tutorial collection that takes you from basic Kafka client operati
 
 ## Prerequisites
 
-- Docker 20.10+, Java 11+, Maven 3.6+
-- kubectl 1.28+, kind 0.20+, helm 3.12+
-- make, curl, git
+- Docker 20.10+ with Docker Compose v2.20+
+- JDK 17+ and Maven 3.6+
+- [kcat](https://github.com/edenhill/kcat#install), make, curl, lsof and git
+- Node.js 18+ for E50 only
+- Apache Spark 3.5.0 for E40 only
+- kubectl, kind and helm only for the Kubernetes chapter
 - Basic understanding of Kafka concepts (topics, producers, consumers, consumer groups)
+
+## Start KafScale
+
+Start with the [local quickstart](/local-quickstart/). It runs the whole platform in Docker Compose, and the proxy listens on `127.0.0.1:9093`.
+
+```bash
+git clone https://github.com/KafScale/platform.git
+cd platform/deploy/docker-compose
+docker compose up -d --wait
+```
+
+The bootstrap server for every example is `127.0.0.1:9093`. Use `127.0.0.1` rather than `localhost`, because on hosts where `localhost` resolves to `::1` first, clients try an address that nothing listens on. Product images default to the published `v2.2.0` tag.
 
 ## Learning path
 
@@ -60,32 +81,32 @@ Total time: ~2 hours for the full path, or ~35 minutes for the minimal path (E10
 
 ## E10: Java Kafka Client
 
-**Directory:** [`examples/E10_java-kafka-client-demo/`](https://github.com/KafScale/platform/tree/main/examples/E10_java-kafka-client-demo)
+**Directory:** [`tutorial/E10_java-kafka-client-demo/`](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E10_java-kafka-client-demo)
 
 The starting point. Uses the standard `kafka-clients` library to list topics, create a topic, produce 25 messages, and consume 5 messages.
 
 **Key KafScale configuration:**
 - The sample defaults to `acks=all` and nontransactional idempotence (`--idempotence=true`). From v2.1.0 that is supported. Leave `transactional.id` unset. Transactions remain unsupported.
-- Bootstrap server: `127.0.0.1:39092` (default local demo port)
+- Bootstrap server: `127.0.0.1:9093` (the Compose quickstart proxy)
 
 ```bash
-cd examples/E10_java-kafka-client-demo
+cd onboarding-tutorials/tutorial/E10_java-kafka-client-demo
 mvn clean package exec:java
 ```
 
 Or pass explicit flags:
 
 ```bash
-mvn clean package exec:java -Dexec.args="--bootstrap=127.0.0.1:39092 --topic=demo-topic-1 --produce-count=10 --consume-count=10 --acks=all --idempotence=true"
+mvn clean package exec:java -Dexec.args="--bootstrap=127.0.0.1:9093 --topic=demo-topic-1 --produce-count=10 --consume-count=10 --acks=all --idempotence=true"
 ```
 
 ---
 
 ## E20: Spring Boot
 
-**Directory:** [`examples/E20_spring-boot-kafscale-demo/`](https://github.com/KafScale/platform/tree/main/examples/E20_spring-boot-kafscale-demo)
+**Directory:** [`tutorial/E20_spring-boot-kafscale-demo/`](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E20_spring-boot-kafscale-demo)
 
-A REST API that produces and consumes orders through KafScale, with a Bootstrap 5 web UI.
+A REST API that produces and consumes orders through KafScale, with a Bootstrap 5 web UI on port 8093.
 
 **REST endpoints:**
 
@@ -100,44 +121,47 @@ A REST API that produces and consumes orders through KafScale, with a Bootstrap 
 **Deployment profiles:** see [Common configuration](#common-configuration) below.
 
 ```bash
-cd examples/E20_spring-boot-kafscale-demo
+cd onboarding-tutorials/tutorial/E20_spring-boot-kafscale-demo
 mvn clean package
-java -jar target/kafscale-demo-*.jar
-# Or with Docker:
-docker build -t kafscale-demo-e20 .
-docker run -p 8080:8080 kafscale-demo-e20
+java -jar target/spring-boot-kafscale-demo-1.0.0.jar
+# Or with Docker, joined to the Compose network:
+docker build -t kafscale-spring-demo:dev .
+docker run --rm -p 8093:8093 --network docker-compose_kafscale \
+  -e SPRING_KAFKA_BOOTSTRAP_SERVERS=broker:9092 \
+  -e SPRING_KAFKA_ADMIN_PROPERTIES_BOOTSTRAP_SERVERS=broker:9092 \
+  kafscale-spring-demo:dev
 ```
+
+The proxy advertises `127.0.0.1:9093`, which a container cannot reach, so the container uses the broker service on the Compose network. The network is named `<compose project>_kafscale`.
 
 ---
 
 ## E30: Apache Flink
 
-**Directory:** [`examples/E30_flink-kafscale-demo/`](https://github.com/KafScale/platform/tree/main/examples/E30_flink-kafscale-demo)
+**Directory:** [`tutorial/E30_flink-kafscale-demo/`](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E30_flink-kafscale-demo)
 
 A Flink streaming job that performs word counts across message headers, keys, and values separately, tracking statistics for missing fields.
 
 **Three deployment modes:**
 
 1. **Standalone Java**: runs locally with embedded Flink mini-cluster (Web UI at `localhost:8091`)
-2. **Docker standalone cluster**: Flink JobManager + TaskManager containers (Web UI at `localhost:8081`)
-3. **Kubernetes/kind cluster**: full K8s deployment
+2. **Docker standalone cluster**: Flink JobManager + TaskManager containers on the Compose network (Web UI at `localhost:8081`)
+3. **Kubernetes cluster**: deploy with the manifests in `deploy/demo` (see the repository README)
 
 ```bash
-cd examples/E30_flink-kafscale-demo
-mvn clean package
+cd onboarding-tutorials/tutorial/E30_flink-kafscale-demo
 # Standalone:
-make run-standalone
+make run-jar-standalone
 # Docker:
-make run-docker
-# Kubernetes:
-make run-k8s
+make up
+make submit-local
 ```
 
 ---
 
 ## E40: Apache Spark
 
-**Directory:** [`examples/E40_spark-kafscale-demo/`](https://github.com/KafScale/platform/tree/main/examples/E40_spark-kafscale-demo)
+**Directory:** [`tutorial/E40_spark-kafscale-demo/`](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E40_spark-kafscale-demo)
 
 Structured streaming with micro-batch execution. Groups word counts by field type (header, key, value) using the DataFrame API.
 
@@ -147,25 +171,27 @@ Structured streaming with micro-batch execution. Groups word counts by field typ
 - `failOnDataLoss` flag controls behavior on offset conflicts
 
 ```bash
-cd examples/E40_spark-kafscale-demo
-mvn clean package
-make run
+cd onboarding-tutorials/tutorial/E40_spark-kafscale-demo
+make run-jar-standalone
 ```
+
+`make run-jar-standalone` builds the jar and runs it with `spark-submit`, so set `SPARK_HOME` or put `spark-submit` on your `PATH`.
 
 ---
 
 ## E50: JavaScript / Node.js
 
-**Directory:** [`examples/E50_JS-kafscale-demo/`](https://github.com/KafScale/platform/tree/main/examples/E50_JS-kafscale-demo)
+**Directory:** [`tutorial/E50_JS-kafscale-demo/`](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E50_JS-kafscale-demo)
 
 A Node.js application using KafkaJS with an interactive Kanban board UI (drag-and-drop task management) and real-time WebSocket monitoring.
 
-**Agent architecture:** queue-driven with Kafka topics for orchestration. Requests flow through `agent.requests` to the agent service, and responses return on `agent.responses`.
+**Agent architecture:** queue-driven with Kafka topics for orchestration. Requests flow through `agent_requests` to the agent service, and responses return on `agent_responses`.
 
 ```bash
-cd examples/E50_JS-kafscale-demo
+cd onboarding-tutorials/tutorial/E50_JS-kafscale-demo
 npm install
-npm start
+make run-agent   # terminal 1
+npm start        # terminal 2, or make run-web
 # Open http://localhost:3000
 ```
 
@@ -177,40 +203,41 @@ The Spring Boot examples use deployment profiles. E10 is a plain Java client and
 
 | Profile | Bootstrap server | Use case |
 |---------|-----------------|----------|
-| `default` | `localhost:39092` | Local development (`make demo`) |
-| `cluster` | `kafscale-broker:39092` | The E20 in-cluster profile, as documented in that example |
-| `local-lb` | `localhost:59092` | Remote via load balancer |
+| `default` | `127.0.0.1:9093` | Local development against the Compose quickstart |
+| `cluster` | `kafscale-broker:9092` | The E20 in-cluster profile (the `application.yml` default) |
+| `local-lb` | `localhost:59092` | Remote cluster through a load balancer you provide. It is not part of the Compose path |
 
 Activate a Spring profile with `--spring.profiles.active=cluster` or the `SPRING_PROFILES_ACTIVE` environment variable.
 
-A cluster created with the operator exposes brokers on `<cluster>-broker.<namespace>.svc.cluster.local:9092`. For the quickstart `demo` cluster in namespace `kafscale`, that is `demo-broker.kafscale.svc.cluster.local:9092`.
+Broker pods of a cluster created with the operator advertise per-pod names, for example `demo-broker-0.demo-broker-headless.kafscale.svc.cluster.local:9092` for the quickstart `demo` cluster in namespace `kafscale`. These resolve only inside the cluster, so run clients as Pods there. `kubectl port-forward` to the broker cannot work. The `demo-broker.kafscale.svc.cluster.local:9092` Service name works as the bootstrap address from inside the cluster.
 
 Environment variables common across examples:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KAFKA_BOOTSTRAP_SERVERS` | `127.0.0.1:39092` | Kafka/KafScale broker address |
-| `KAFKA_TOPIC` | *(varies by example)* | Target topic name |
+| `KAFSCALE_BOOTSTRAP_SERVERS` | `127.0.0.1:9093` | KafScale bootstrap address (E10, E30, E40) |
+| `KAFSCALE_TOPIC` | *(varies by example)* | Target topic name |
 
 ---
 
 ## Developer guide
 
-The [`101_kafscale-dev-guide/`](https://github.com/KafScale/platform/tree/main/examples/101_kafscale-dev-guide) contains an 8-chapter written guide covering:
+The [`101_kafscale-dev-guide/`](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/101_kafscale-dev-guide) contains an 8-chapter written guide covering:
 
 1. **Introduction**: what KafScale is, architecture overview, limitations
-2. **Quick Start**: run the local demo with `make demo`
+2. **Quick Start**: run the Docker Compose stack and E10
 3. **Spring Boot Configuration**: configure your application for KafScale
-4. **Running Your Application**: platform demo walkthrough
+4. **Running Your Application**: E20 against the Compose stack, and how to run it in Kubernetes
 5. **Troubleshooting**: common issues and fixes
 6. **Next Steps**: production deployment guidance
 7. **Flink Word Count Demo**: stream processing with Flink (E30)
 8. **Spark Word Count Demo**: stream processing with Spark (E40)
 
-Core path (chapters 1–6): ~45–60 minutes. Each stream processing chapter adds 20–30 minutes.
+Core path (chapters 1 to 6): ~45 to 60 minutes. Each stream processing chapter adds 20 to 30 minutes.
 
 ## Next steps
 
-- [Quickstart](/quickstart/): install the KafScale operator and create your first topic
+- [Local quickstart](/local-quickstart/): the Docker Compose stack used throughout this guide
+- [Quickstart](/quickstart/): install the KafScale operator with Helm and create your first topic
 - [User Guide](/user-guide/): full reference for operating KafScale
 - [Architecture](/architecture/): how stateless brokers and S3 storage work together
