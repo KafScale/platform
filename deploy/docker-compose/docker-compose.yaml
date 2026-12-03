@@ -181,7 +181,7 @@ services:
     environment:
       KAFSCALE_CONSOLE_HTTP_ADDR: ":3080"
       KAFSCALE_CONSOLE_ETCD_ENDPOINTS: "http://etcd:2379"
-      KAFSCALE_CONSOLE_BROKER_METRICS_URL: "http://broker:8080/metrics"
+      KAFSCALE_CONSOLE_BROKER_METRICS_URL: "http://broker:19093/metrics"
       KAFSCALE_UI_USERNAME: "kafscaleadmin"
       KAFSCALE_UI_PASSWORD: "kafscale"
       # Traceability (LFS Console Dashboard)

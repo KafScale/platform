@@ -57,7 +57,6 @@ SKIP_PREFIXES = (
     "lfs-client-sdk/js/node_modules/",
     "lfs-client-sdk/java/target/",
     "lfs-client-sdk/python/kafscale_lfs_sdk.egg-info/",
-    "examples/",
     "deploy/demo/",
     "deploy/templates/",
 )
