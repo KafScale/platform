@@ -277,9 +277,10 @@ a:visited {
 }
 
 .content-inner {
-  max-width: 1400px;
+  max-width: 1200px;
   margin: 0 auto;
   width: 100%;
+  min-width: 0;
 }
 
 .hero {
@@ -466,11 +467,14 @@ pre.highlight {
   min-width: 0;
 }
 
-.content-inner,
 .doc-shell,
 .doc-content {
   max-width: 100%;
   min-width: 0;
+}
+
+.content-inner {
+  max-width: 1200px;
 }
 
 .doc-content {
