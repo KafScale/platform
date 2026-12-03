@@ -376,4 +376,3 @@ func wrapReconciler(t *testing.T, r *ClusterReconciler, funcs *interceptor.Funcs
 	t.Helper()
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), *funcs)
 }
-

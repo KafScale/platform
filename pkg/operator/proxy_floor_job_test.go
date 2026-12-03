@@ -211,7 +211,7 @@ func TestInstallCRDFailures(t *testing.T) {
 	retry := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == floorCRDGVK {
 			flaky++
-			if flaky == 3 {
+			if flaky == 2 {
 				return boom
 			}
 			if err := c.Get(ctx, key, obj, opts...); err != nil {
