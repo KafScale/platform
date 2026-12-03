@@ -73,8 +73,12 @@ func TestProxyPQHookServiceAccountRights(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.activate(func() error {
-		return hook.Create(ctx, floorOf(admissionNamespace+".probe", admissionNamespace, authn.TLSProfileStrict))
-	}, nil)
+		return p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(map[string]string{"probe": "x"}) })
+	}, func() {
+		if err := p.setFloor(func(f *unstructured.Unstructured) { f.SetLabels(nil) }); err != nil {
+			t.Fatal(err)
+		}
+	})
 	assertAdmitted(t, "the hook upgrade with the policies active", operator.RunProxyTLSFloorJob(ctx, hook, opts))
 
 	forbidden := func(name string, err error) {
