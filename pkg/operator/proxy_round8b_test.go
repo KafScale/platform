@@ -135,12 +135,14 @@ func TestProxyGateConditions(t *testing.T) {
 		reason string
 		writes bool
 	}{
-		"current CRD":        {objs: outdated(true), status: metav1.ConditionTrue, reason: "ProxyNamespaceIsolated", writes: true},
-		"outdated CRD":       {objs: outdated(false), status: metav1.ConditionFalse, reason: proxyCRDOutdatedReason},
-		"no CRD object":      {objs: []client.Object{ns}, status: metav1.ConditionTrue, reason: "ProxyNamespaceIsolated", writes: true},
-		"floor list fails":   {objs: []client.Object{ns}, funcs: &interceptor.Funcs{List: failList(boom, "UnstructuredList")}, status: metav1.ConditionUnknown, reason: proxyCheckFailedReason},
-		"slice list fails":   {objs: []client.Object{ns}, funcs: &interceptor.Funcs{List: failList(boom, "EndpointSliceList")}, status: metav1.ConditionUnknown, reason: proxyCheckFailedReason},
-		"binding list fails": {objs: []client.Object{ns}, funcs: &interceptor.Funcs{List: failList(boom, "RoleBindingList")}, status: metav1.ConditionUnknown, reason: proxyCheckFailedReason},
+		"current CRD":   {objs: outdated(true), status: metav1.ConditionTrue, reason: "ProxyNamespaceIsolated", writes: true},
+		"outdated CRD":  {objs: outdated(false), status: metav1.ConditionFalse, reason: proxyCRDOutdatedReason},
+		"no CRD object": {objs: []client.Object{ns}, status: metav1.ConditionTrue, reason: "ProxyNamespaceIsolated", writes: true},
+		"external IPs in an unlabelled namespace": {objs: []client.Object{ns, externalService("other", "x", "198.51.100.9")}, status: metav1.ConditionFalse, reason: proxyExternalIPReason},
+		"external IPs in a labelled namespace":    {objs: []client.Object{ns, labelledNamespace("other"), externalService("other", "x", "198.51.100.9")}, status: metav1.ConditionTrue, reason: "ProxyNamespaceIsolated", writes: true},
+		"floor list fails":                        {objs: []client.Object{ns}, funcs: &interceptor.Funcs{List: failList(boom, "UnstructuredList")}, status: metav1.ConditionUnknown, reason: proxyCheckFailedReason},
+		"slice list fails":                        {objs: []client.Object{ns}, funcs: &interceptor.Funcs{List: failList(boom, "EndpointSliceList")}, status: metav1.ConditionUnknown, reason: proxyCheckFailedReason},
+		"binding list fails":                      {objs: []client.Object{ns}, funcs: &interceptor.Funcs{List: failList(boom, "RoleBindingList")}, status: metav1.ConditionUnknown, reason: proxyCheckFailedReason},
 		"CRD read fails": {objs: []client.Object{ns}, funcs: &interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == floorCRDGVK {
 				return boom

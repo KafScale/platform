@@ -30,6 +30,7 @@ required = {
     'pkg/operator/kafka_security.go',
     'pkg/operator/proxy_tls_pq.go',
     'pkg/operator/proxy_isolation.go',
+    'pkg/operator/proxy_addresses.go',
     'pkg/operator/proxy_namespace.go',
     'pkg/operator/proxy_startup.go',
     'pkg/operator/proxy_floor_job.go',

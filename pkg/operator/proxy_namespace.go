@@ -415,10 +415,7 @@ func (r *ClusterReconciler) isolationCondition(ctx context.Context, cluster *kaf
 	if !current {
 		return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyCRDOutdatedReason, Message: "the served KafscaleCluster CRD has no spec.lfsProxy.namespace, so the field would be pruned; run the chart hook Job to apply the current CRD"}, true, false
 	}
-	floors, err := r.clusterFloors(ctx, cluster)
-	if err != nil {
-		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
-	}
+	floors, _ := r.clusterFloors(ctx, cluster)
 	var protected []string
 	for _, floor := range floors {
 		ips, _, _ := unstructured.NestedStringSlice(floor.Object, "spec", "protectedIPs")
