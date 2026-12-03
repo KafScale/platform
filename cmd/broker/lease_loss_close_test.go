@@ -62,10 +62,10 @@ func TestLeaseLossDoesNotWaitForAFlushInFlight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	flushed := make(chan error, 1)
+	flushed := make(chan struct{})
 	go func() {
-		_, err := plog.AppendBatches(ctx, []storage.RecordBatch{batch}, true)
-		flushed <- err
+		_, _ = plog.AppendBatches(ctx, []storage.RecordBatch{batch}, true)
+		close(flushed)
 	}()
 	select {
 	case <-blocking.entered:
