@@ -77,7 +77,9 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	runCmdGetOutput(t, ctx, "kubectl", "apply", "-n", ns, "-f", deploymentPath)
 
 	deploy := release + "-kafscale-proxy"
-	out, err := exec.CommandContext(ctx, "kubectl", "-n", ns, "set", "env", "deployment/"+deploy, authn.TLSProfileEnv+"="+authn.TLSProfileHybridCNSA).CombinedOutput()
+	cmd := exec.CommandContext(ctx, "kubectl", "-n", ns, "set", "env", "deployment/"+deploy, authn.TLSProfileEnv+"="+authn.TLSProfileHybridCNSA)
+	applyKubeconfigEnv(cmd)
+	out, err := cmd.CombinedOutput()
 	message := string(out)
 	if err != nil {
 		message += err.Error()

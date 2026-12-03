@@ -53,9 +53,6 @@ metadata:
     helm.sh/resource-policy: keep
 spec:
   failurePolicy: Fail
-  paramKind:
-    apiVersion: v1
-    kind: ConfigMap
   matchConstraints:
     resourceRules:
       - apiGroups: ["apps"]
@@ -78,9 +75,9 @@ spec:
     - name: rank
       expression: 'variables.profile == "pq-strict" ? 2 : (variables.profile == "hybrid-cnsa" ? 1 : 0)'
     - name: floorProfile
-      expression: 'has(params.data) && ("profile" in params.data) ? params.data["profile"] : ""'
+      expression: {{ $pqProfile | quote | quote }}
     - name: floorRequire
-      expression: 'has(params.data) && ("requirePQ" in params.data) && params.data["requirePQ"] == "true"'
+      expression: '{{ ternary "true" "false" $pqRequire }}'
     - name: floorRank
       expression: 'variables.floorProfile == "pq-strict" ? 2 : (variables.floorProfile == "hybrid-cnsa" ? 1 : 0)'
   validations:
@@ -100,10 +97,6 @@ metadata:
 spec:
   policyName: {{ $vapName }}-dep
   validationActions: ["Deny"]
-  paramRef:
-    name: {{ $floorName }}
-    namespace: {{ .Release.Namespace }}
-    parameterNotFoundAction: Deny
   matchResources:
     namespaceSelector:
       matchLabels:

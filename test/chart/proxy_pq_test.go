@@ -236,8 +236,11 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if !seenFloor || floor.Data["profile"] != authn.TLSProfileStrict || floor.Data["requirePQ"] != "false" {
 		t.Fatal("floor ConfigMap not rendered", floor.Data)
 	}
-	if !strings.Contains(out, "paramKind") || !strings.Contains(out, "oldObject") {
-		t.Fatal("VAP missing paramRef floor comparison or oldObject check")
+	if strings.Contains(out, "paramKind") || strings.Contains(out, "paramRef") {
+		t.Fatal("VAP should not use ConfigMap parameters")
+	}
+	if !strings.Contains(out, `"pq-strict"`) || !strings.Contains(out, "oldObject") {
+		t.Fatal("VAP missing rendered floor comparison or oldObject check")
 	}
 	allowed, err := helmTemplate(t, "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "proxy.tls.pq.allowDowngrade=true", "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
 	if err != nil {
