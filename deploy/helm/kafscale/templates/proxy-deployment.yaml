@@ -53,7 +53,14 @@
 {{- $liveFloor = lookup "kafscale.io/v1" "ProxyTLSFloor" .Release.Namespace $floorName }}
 {{- end }}
 {{- if and $binding (not $liveFloor) }}
-{{- fail (printf "the admission binding %s-dep exists but the ProxyTLSFloor %s does not, so every proxy Deployment write would be denied; delete the bindings %s-dep and %s-floor, or restore the floor from a backup" $policyName $floorName $policyName $policyName) }}
+{{- fail (printf "the admission binding %s-dep exists but the ProxyTLSFloor %s does not, so every proxy Deployment write would be denied; restore the floor from a backup, or create a ProxyTLSFloor named %s in this namespace with the profile, requirePQ and image of the running proxy" $policyName $floorName $floorName) }}
+{{- end }}
+{{- if and $liveFloor (not $pqAllowDowngrade) }}
+{{- $floorSpec := default dict (get $liveFloor "spec") }}
+{{- $floorHolds := or (ne (toString (get $floorSpec "profile")) "") (eq (toString (get $floorSpec "requirePQ")) "true") }}
+{{- if and $floorHolds (ne (toString (get $floorSpec "image")) $proxyImage) }}
+{{- fail (printf "the proxy image %s differs from the image %q held by the ProxyTLSFloor %s, so the Deployment update would be denied; a floor writer must first run: kubectl -n %s patch proxytlsfloor %s --type merge -p '{\"spec\":{\"image\":\"%s\"}}'" $proxyImage (toString (get $floorSpec "image")) $floorName .Release.Namespace $floorName $proxyImage) }}
+{{- end }}
 {{- end }}
 {{- if not $pqAllowDowngrade }}
 {{- $heldProfile := "" }}

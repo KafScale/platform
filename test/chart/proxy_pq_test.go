@@ -258,13 +258,16 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if !strings.Contains(deploymentVAP, "matchConditions:") || !strings.Contains(deploymentVAP, `object.metadata.name == "pq-kafscale-proxy" ||`) || !strings.Contains(deploymentVAP, `== "pq" &&`) || strings.Contains(deploymentVAP, "objectSelector") || strings.Contains(deploymentVAP, "resourceNames") {
 		t.Fatal("the Deployment policy must match by name or by the release labels")
 	}
-	for _, want := range []string{"size(variables.profiles) <= 1", "size(variables.requires) <= 1", "oldObject", "params.spec.image", "command", "variables.deployAllow && variables.floorAllow"} {
+	for _, want := range []string{"size(variables.profiles) <= 1", "size(variables.requires) <= 1", "oldObject", "params.spec.image", "command", "variables.deployAllow && variables.floorAllow", "initContainers", "size(object.spec.template.spec.containers) == 1", "mountPath in", "object.spec.template.metadata.labels"} {
 		if !strings.Contains(deploymentVAP, want) {
 			t.Fatal("Deployment policy misses", want)
 		}
 	}
 	if !strings.Contains(floorVAP, `operations: ["CREATE", "UPDATE", "DELETE"]`) || !strings.Contains(floorVAP, `object.metadata.name == "pq-proxy-tls-floor"`) || strings.Contains(floorVAP, "resourceNames") {
 		t.Fatal("floor policy must guard UPDATE and DELETE of the named floor", floorVAP)
+	}
+	if !strings.Contains(floorVAP, "namespaceObject.metadata.deletionTimestamp") || !strings.Contains(floorVAP, "variables.terminating") || strings.Contains(out, "delete the bindings") {
+		t.Fatal("the floor may be deleted with its namespace and the recovery must not remove bindings", floorVAP)
 	}
 	var deployment appsv1.Deployment
 	for _, doc := range strings.Split(out, "\n---\n") {
@@ -371,6 +374,41 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 	out, err = helmTemplate(t, "--kube-version", "1.29.0")
 	if err != nil || strings.Contains(out, "app: kafscale-proxy-tls-floor") {
 		t.Fatal("the guard must be skipped before Kubernetes 1.30", err)
+	}
+	if !strings.Contains(mustTemplate(t, api...), "namespaceObject.metadata.deletionTimestamp") {
+		t.Fatal("the guard must allow deleting the floor with its namespace")
+	}
+}
+
+func mustTemplate(t *testing.T, extra ...string) string {
+	t.Helper()
+	out, err := helmTemplate(t, extra...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	return out
+}
+
+func TestOperatorTLSFloorGuardRejectsDefaultServiceAccount(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	api := []string{"--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy"}
+	out, err := helmTemplate(t, append(append([]string{}, api...), "--set", "serviceAccount.create=false")...)
+	if err == nil || !strings.Contains(out, "resolves to default") {
+		t.Fatal("the guard must fail when the operator account is default", err, out)
+	}
+	out, err = helmTemplate(t, append(append([]string{}, api...), "--set", "serviceAccount.create=false", "--set", "serviceAccount.name=kafscale-operator")...)
+	if err != nil || !strings.Contains(out, "system:serviceaccount:default:kafscale-operator") {
+		t.Fatal("an explicit account must be accepted", err, out)
+	}
+	out, err = helmTemplate(t, append(append([]string{}, api...), "--set", "serviceAccount.create=false", "--set", "operator.proxyTLSFloorGuard.enabled=false")...)
+	if err != nil || strings.Contains(out, "app: kafscale-proxy-tls-floor") {
+		t.Fatal("a disabled guard must not care about the account", err, out)
+	}
+	out, err = helmTemplate(t, "--kube-version", "1.29.0", "--set", "serviceAccount.create=false")
+	if err != nil {
+		t.Fatal("no guard is rendered without the VAP API", err, out)
 	}
 }
 

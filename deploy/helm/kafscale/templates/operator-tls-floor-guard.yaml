@@ -18,6 +18,9 @@
 {{- $kubeMinor := regexReplaceAll "[^0-9].*" (toString .Capabilities.KubeVersion.Minor) "" }}
 {{- $kubeAtLeast130 := and (ge (.Capabilities.KubeVersion.Major | int) 1) (ge ($kubeMinor | int) 30) }}
 {{- if and $guard (or $hasVAP $kubeAtLeast130) }}
+{{- if eq (include "kafscale.operatorServiceAccountName" .) "default" }}
+{{- fail "the operator service account resolves to default, so any Pod in the namespace without serviceAccountName would count as the operator for the proxy TLS floor guard; set serviceAccount.name, or set operator.proxyTLSFloorGuard.enabled=false" }}
+{{- end }}
 {{- $operatorUser := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.operatorServiceAccountName" .) }}
 {{- $vapName := printf "%s-%s-operator-tls-floor" .Release.Namespace .Release.Name | trunc 220 | trimSuffix "-" }}
 apiVersion: admissionregistration.k8s.io/v1
@@ -44,6 +47,8 @@ spec:
       expression: 'request.userInfo.username == {{ $operatorUser | quote }}'
     - name: allow
       expression: 'variables.operator && (request.operation == "DELETE" ? (has(oldObject.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in oldObject.metadata.annotations) && oldObject.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true") : (has(object.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"))'
+    - name: terminating
+      expression: 'has(namespaceObject.metadata.deletionTimestamp)'
     - name: oldProfile
       expression: 'has(oldObject.data) && ("profile" in oldObject.data) ? oldObject.data["profile"] : ""'
     - name: oldRequire
@@ -57,8 +62,8 @@ spec:
     - name: newRank
       expression: 'variables.newProfile == "pq-strict" ? 2 : (variables.newProfile == "hybrid-cnsa" ? 1 : 0)'
   validations:
-    - expression: 'variables.allow || (request.operation == "UPDATE" && variables.newRank >= variables.oldRank && (variables.newRequire || !variables.oldRequire) && has(object.metadata.labels) && ("app" in object.metadata.labels) && object.metadata.labels["app"] == "kafscale-proxy-tls-floor")'
-      message: 'a proxy TLS floor ConfigMap cannot be deleted, lowered or unlabelled unless the operator applies it with the annotation kafscale.io/pq-allow-downgrade "true"'
+    - expression: 'variables.allow || (request.operation == "DELETE" && variables.terminating) || (request.operation == "UPDATE" && variables.newRank >= variables.oldRank && (variables.newRequire || !variables.oldRequire) && has(object.metadata.labels) && ("app" in object.metadata.labels) && object.metadata.labels["app"] == "kafscale-proxy-tls-floor")'
+      message: 'a proxy TLS floor ConfigMap cannot be deleted, lowered or unlabelled unless the operator applies it with the annotation kafscale.io/pq-allow-downgrade "true", or its namespace is being deleted'
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

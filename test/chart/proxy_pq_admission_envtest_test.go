@@ -291,9 +291,138 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 		})
 	}))
 
+	spec := func(d *unstructured.Unstructured) map[string]any {
+		return d.Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	}
+	denied("an init container", update(func(d *unstructured.Unstructured) {
+		spec(d)["initContainers"] = []any{map[string]any{"name": "copy", "image": "ghcr.io/kafscale/kafscale-proxy:v2.2.0", "command": []any{"cp", "/usr/local/bin/kafscale-proxy", "/bin-copy/"}}}
+	}))
+	denied("an extra container", update(func(d *unstructured.Unstructured) {
+		spec(d)["containers"] = append(spec(d)["containers"].([]any), map[string]any{"name": "side", "image": "busybox:1.36"})
+	}))
+	denied("a mount over the binary path", update(func(d *unstructured.Unstructured) {
+		spec(d)["volumes"] = append(spec(d)["volumes"].([]any), map[string]any{"name": "bin", "emptyDir": map[string]any{}})
+		setContainerField(t, d, func(container map[string]any) {
+			mounts, _, _ := unstructured.NestedSlice(container, "volumeMounts")
+			container["volumeMounts"] = append(mounts, map[string]any{"name": "bin", "mountPath": "/usr/local/bin"})
+		})
+	}))
+	denied("an init container with only the Deployment allow annotation", update(func(d *unstructured.Unstructured) {
+		d.SetAnnotations(map[string]string{"kafscale.io/pq-allow-downgrade": "true"})
+		spec(d)["initContainers"] = []any{map[string]any{"name": "copy", "image": "busybox:1.36"}}
+	}))
+
+	floorGVK := schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"}
+	floorObject := func() *unstructured.Unstructured {
+		live := &unstructured.Unstructured{}
+		live.SetGroupVersionKind(floorGVK)
+		if err := c.Get(ctx, client.ObjectKey{Namespace: admissionNamespace, Name: "pq-proxy-tls-floor"}, live); err != nil {
+			t.Fatal(err)
+		}
+		return live
+	}
+	setFloorImage := func(image string) {
+		t.Helper()
+		live := floorObject()
+		if err := unstructured.SetNestedField(live.Object, image, "spec", "image"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Update(ctx, live); err != nil {
+			t.Fatal("a floor writer must be able to patch only the image", err)
+		}
+	}
+	originalImage, _, _ := unstructured.NestedString(floorObject().Object, "spec", "image")
+	upgraded := renderDocs(t, "templates/proxy-deployment.yaml", append(strict, "--set", "proxy.image.tag=v9.9.9")...)[0]
+	upgraded.SetNamespace(admissionNamespace)
+	upgradedContainers, _, _ := unstructured.NestedSlice(upgraded.Object, "spec", "template", "spec", "containers")
+	upgradedImage := upgradedContainers[0].(map[string]any)["image"].(string)
+	if upgradedImage == originalImage || !strings.HasSuffix(upgradedImage, ":v9.9.9") {
+		t.Fatal("the upgrade render must carry a new image", upgradedImage, originalImage)
+	}
+	denied("a chart image upgrade before the floor image is patched", applyDocs(ctx, c, []*unstructured.Unstructured{upgraded}))
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfig, env.KubeConfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, gvk := range []schema.GroupVersionKind{
+		{Group: "apps", Version: "v1", Kind: "DeploymentList"},
+		{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloorList"},
+		{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "ValidatingAdmissionPolicyList"},
+		{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "ValidatingAdmissionPolicyBindingList"},
+	} {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(gvk)
+		if err := c.List(ctx, list); err != nil {
+			t.Fatal(err)
+		}
+		for i := range list.Items {
+			item := &list.Items[i]
+			labels := item.GetLabels()
+			if labels == nil {
+				labels = map[string]string{}
+			}
+			labels["app.kubernetes.io/managed-by"] = "Helm"
+			item.SetLabels(labels)
+			annotations := item.GetAnnotations()
+			if annotations == nil {
+				annotations = map[string]string{}
+			}
+			annotations["meta.helm.sh/release-name"] = admissionRelease
+			annotations["meta.helm.sh/release-namespace"] = admissionNamespace
+			item.SetAnnotations(annotations)
+			if err := c.Update(ctx, item); err != nil {
+				t.Fatal("adopting", item.GetName(), err)
+			}
+		}
+	}
+	liveRender := func(extra ...string) (string, error) {
+		chart := filepath.Join("..", "..", "deploy", "helm", "kafscale")
+		args := append([]string{"template", admissionRelease, chart, "--namespace", admissionNamespace, "--dry-run=server", "--kubeconfig", kubeconfig, "--show-only", "templates/proxy-deployment.yaml",
+			"--set", "proxy.enabled=true", "--set", "proxy.replicaCount=0",
+			"--set", "proxy.security.tlsSecretRef=tls", "--set", "proxy.security.identitySecretRef=identity"}, extra...)
+		out, err := exec.Command("helm", args...).CombinedOutput()
+		return string(out), err
+	}
+	if out, err := liveRender(strict...); err != nil {
+		t.Fatal("the unchanged image must render against the live floor", err, out)
+	}
+	wantPatch := "kubectl -n " + admissionNamespace + " patch proxytlsfloor pq-proxy-tls-floor --type merge -p '{\"spec\":{\"image\":\"" + upgradedImage + "\"}}'"
+	out, err := liveRender(append(strict, "--set", "proxy.image.tag=v9.9.9")...)
+	if err == nil || !strings.Contains(out, wantPatch) {
+		t.Fatal("an image change before the floor patch must fail early and print the patch command", err, out)
+	}
+	if out, err := liveRender(append(strict, "--set", "proxy.image.tag=v9.9.9", "--set", "proxy.tls.pq.allowDowngrade=true")...); err != nil {
+		t.Fatal("the downgrade bypass must skip the image check", err, out)
+	}
+	setFloorImage(upgradedImage)
+	if out, err := liveRender(append(strict, "--set", "proxy.image.tag=v9.9.9")...); err != nil {
+		t.Fatal("the patched floor image must render", err, out)
+	}
+	if err := applyDocs(ctx, c, []*unstructured.Unstructured{upgraded}); err != nil {
+		t.Fatal("a chart image upgrade after the floor image is patched must be admitted with every check on", err)
+	}
+	denied("a weaker env after the image upgrade", update(func(d *unstructured.Unstructured) {
+		setContainerField(t, d, func(container map[string]any) {
+			env, _, _ := unstructured.NestedSlice(container, "env")
+			container["env"] = envWith(env, authn.TLSProfileEnv, "")
+		})
+	}))
+	denied("a command override after the image upgrade", update(func(d *unstructured.Unstructured) {
+		setContainerField(t, d, func(container map[string]any) {
+			container["command"] = []any{"/bin/sh"}
+		})
+	}))
+	setFloorImage(originalImage)
+	if err := applyDocs(ctx, c, []*unstructured.Unstructured{deployment.DeepCopy()}); err != nil {
+		t.Fatal("a rollback to the original image after patching the floor image must be admitted", err)
+	}
+
 	renamed := renderDocs(t, "templates/proxy-deployment.yaml", append(strict, "--set", "fullnameOverride=other", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA)...)[0]
 	renamed.SetNamespace(admissionNamespace)
 	denied("a renamed weaker Deployment", c.Create(ctx, renamed))
+	templateOnly := renamed.DeepCopy()
+	templateOnly.SetLabels(map[string]string{})
+	denied("a renamed weaker Deployment with only pod template labels", c.Create(ctx, templateOnly))
 	renamedPlain := renderDocs(t, "templates/proxy-deployment.yaml", "--set", "fullnameOverride=other")[0]
 	renamedPlain.SetNamespace(admissionNamespace)
 	denied("a renamed Deployment with the policy off", c.Create(ctx, renamedPlain))
@@ -463,5 +592,36 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	}
 	if err := operatorClient.Delete(ctx, liveFloor()); err != nil {
 		t.Fatal("deleting an annotated operator floor as the operator must be admitted", err)
+	}
+
+	restored := renderDocs(t, "templates/proxy-tls-admission.yaml", strict...)
+	if err := applyDocs(ctx, c, restored); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, configMap(authn.TLSProfileHybridCNSA, nil)); err != nil {
+		t.Fatal(err)
+	}
+	denied("deleting the unannotated floor in a live namespace", c.Delete(ctx, floorObject()))
+	denied("deleting an unannotated operator floor in a live namespace", c.Delete(ctx, liveFloor()))
+	if err := c.Delete(ctx, namespace); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(namespace), namespace); err != nil {
+			t.Fatal(err)
+		}
+		if namespace.GetDeletionTimestamp() != nil || time.Now().After(deadline) {
+			break
+		}
+	}
+	if err := c.Delete(ctx, floorObject()); err != nil {
+		t.Fatal("deleting the floor must be admitted once its namespace is terminating", err)
+	}
+	if err := c.Delete(ctx, liveFloor()); err != nil {
+		t.Fatal("deleting an operator floor must be admitted once its namespace is terminating", err)
+	}
+	out, err = liveRender(strict...)
+	if err == nil || !strings.Contains(out, "exists but the ProxyTLSFloor pq-proxy-tls-floor does not") || strings.Contains(out, "delete the bindings") {
+		t.Fatal("a binding without its floor must fail the render without advising to delete the bindings", err, out)
 	}
 }
