@@ -77,6 +77,7 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	runCmdGetOutput(t, ctx, "kubectl", "apply", "-n", ns, "-f", deploymentPath)
 
 	deploy := release + "-kafscale-proxy"
+	waitForProxyTLSDowngradeDeny(t, ctx, ns, deploy)
 	cmd := exec.CommandContext(ctx, "kubectl", "-n", ns, "set", "env", "deployment/"+deploy, authn.TLSProfileEnv+"="+authn.TLSProfileHybridCNSA)
 	applyKubeconfigEnv(cmd)
 	out, err := cmd.CombinedOutput()
@@ -90,6 +91,32 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	if !strings.Contains(message, "denied") && !strings.Contains(strings.ToLower(message), "validatingadmission") && !strings.Contains(message, "cannot be weaker") {
 		t.Fatalf("downgrade failed for an unexpected reason:\n%s", out)
 	}
+}
+
+func waitForProxyTLSDowngradeDeny(t *testing.T, ctx context.Context, ns, deploy string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	var last string
+	for time.Now().Before(deadline) {
+		cmd := exec.CommandContext(ctx, "kubectl", "-n", ns, "set", "env", "deployment/"+deploy, authn.TLSProfileEnv+"="+authn.TLSProfileHybridCNSA, "--dry-run=server")
+		applyKubeconfigEnv(cmd)
+		out, err := cmd.CombinedOutput()
+		last = string(out)
+		if err != nil {
+			last += err.Error()
+		}
+		if err != nil && (strings.Contains(last, "denied") || strings.Contains(last, "cannot be weaker")) {
+			if strings.Contains(last, "fails to evaluate") || strings.Contains(last, "resulted in error") {
+				t.Fatalf("admission policy expression failed:\n%s", last)
+			}
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for admission to deny a dry-run downgrade:\n%s", last)
 }
 
 func waitForValidatingAdmissionPolicy(t *testing.T, ctx context.Context, name string) {

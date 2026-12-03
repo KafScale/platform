@@ -65,7 +65,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
   variables:
     - name: allow
-      expression: 'has(object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
+      expression: 'has(object.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
     - name: env
       expression: 'object.spec.template.spec.containers.exists(c, c.name == "proxy" && has(c.env)) ? object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env : []'
     - name: profile
@@ -129,7 +129,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
   variables:
     - name: allow
-      expression: 'has(object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
+      expression: 'has(object.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
     - name: profile
       expression: 'has(object.data) && ("profile" in object.data) ? object.data["profile"] : ""'
     - name: requirePQ
