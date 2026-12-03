@@ -201,7 +201,14 @@ System introspection:
 
 Supported SQL subset:
 - `SELECT` with projections and aliases.
-- `WHERE` on `_partition`, `_offset`, `_ts`, `_key`.
+- `WHERE` on `_partition`, `_offset`, `_ts`, `_key`, joined with `AND`:
+  - `_partition = <n>`.
+  - `_offset` and `_ts` with `=`, `<`, `<=`, `>`, `>=`, and `_ts BETWEEN <a> AND <b>`.
+  - `_ts` values are epoch milliseconds or a quoted timestamp such as `'2026-01-01 10:00:00'`, `'2026-01-01T10:00:00Z'` or `'2026-01-01'`. Use `LAST <duration>` for a window relative to now.
+  - `_key = '<text>'` compares the record key with the quoted text. Double a single quote to write one inside the text.
+  - Joins do not accept `WHERE` filters.
+- Topic names that contain a hyphen or keep their case can be quoted with double quotes, for example `FROM "c-zstd"`. Unquoted names are lowercased.
+- A query on a topic that has no segments and is not known to the metadata fails with `unknown topic`. A known topic without data returns zero rows.
 - `ORDER BY _ts` (ASC/DESC).
 - Aggregates: `COUNT`, `MIN`, `MAX`, `SUM`, `AVG`.
 - `GROUP BY` on explicit columns.
