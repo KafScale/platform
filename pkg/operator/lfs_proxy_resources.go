@@ -23,6 +23,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -123,12 +124,17 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		}
 		deploy.Annotations[proxyTLSPolicyAnnotation] = proxyTLSPolicyAnnotationValue(applied)
 		applyProxyTLSPolicy(&deploy.Spec.Template.Spec.Containers[0], applied)
+		if lfsProxyHTTPEnabled(cluster.Spec.LfsProxy) {
+			applyLFSHTTPTLS(&deploy.Spec.Template.Spec.Containers[0], applied)
+		}
 		return controllerutil.SetControllerReference(cluster, deploy, r.Scheme)
 	})
 	if err != nil {
 		return err
 	}
-	r.reportProxyTLSEvents(ctx, cluster, liveEnv, liveAnn, applied, blocked, result)
+	previous := meta.FindStatusCondition(cluster.Status.Conditions, proxyTLSDowngradeBlockedCondition)
+	newlyBlocked := blocked && (previous == nil || previous.Status != metav1.ConditionTrue)
+	r.reportProxyTLSEvents(ctx, cluster, liveEnv, liveAnn, applied, newlyBlocked, result)
 	r.setProxyTLSDowngradeCondition(cluster, blocked, applied)
 	return nil
 }
@@ -246,13 +252,6 @@ func (r *ClusterReconciler) lfsProxyContainer(cluster *kafscalev1.KafscaleCluste
 	}
 	if lfsProxyHTTPEnabled(cluster.Spec.LfsProxy) {
 		env = append(env, corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_ADDR", Value: fmt.Sprintf(":%d", portHTTP)})
-		if cluster.Spec.Proxy.TLS.PQ.RequirePQ || cluster.Spec.Proxy.TLS.PQ.Profile != "" {
-			env = append(env,
-				corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", Value: "true"},
-				corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_CERT_FILE", Value: kafkaSecurityPath + "/tls/tls.crt"},
-				corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_KEY_FILE", Value: kafkaSecurityPath + "/tls/tls.key"},
-			)
-		}
 		if cluster.Spec.LfsProxy.HTTP.APIKeySecretRef != "" {
 			key := strings.TrimSpace(cluster.Spec.LfsProxy.HTTP.APIKeySecretKey)
 			if key == "" {

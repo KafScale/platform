@@ -17,6 +17,8 @@ package operator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -39,6 +41,8 @@ const (
 	proxyTLSDowngradeBlockedReason    = "ProxyTLSPolicyDowngradeBlocked"
 	proxyTLSDowngradeBlockedCondition = "ProxyTLSPolicyDowngradeBlocked"
 	proxyTLSPolicyAnnotation          = "kafscale.io/proxy-tls-policy"
+	proxyTLSAllowDowngradeAnnotation  = "kafscale.io/pq-allow-downgrade"
+	proxyTLSFloorApp                  = "kafscale-proxy-tls-floor"
 )
 
 func proxyTLSPolicy(cluster *kafscalev1.KafscaleCluster) (authn.PQPolicy, error) {
@@ -114,12 +118,38 @@ func applyProxyTLSPolicy(container *corev1.Container, policy authn.PQPolicy) {
 	)
 }
 
-func proxyTLSFloorName(cluster *kafscalev1.KafscaleCluster) string {
-	name := "kafscale-" + cluster.Name + "-proxy-tls-floor"
-	if len(name) <= 63 {
-		return name
+func applyLFSHTTPTLS(container *corev1.Container, policy authn.PQPolicy) {
+	if !policy.Enforced() {
+		return
 	}
-	return strings.TrimSuffix(name[:63], "-")
+	container.Env = append(container.Env,
+		corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", Value: "true"},
+		corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_CERT_FILE", Value: kafkaSecurityPath + "/tls/tls.crt"},
+		corev1.EnvVar{Name: "KAFSCALE_LFS_PROXY_HTTP_TLS_KEY_FILE", Value: kafkaSecurityPath + "/tls/tls.key"},
+	)
+}
+
+func shortenWithHash(prefix, name, suffix string, limit int) string {
+	full := prefix + name + suffix
+	if len(full) <= limit {
+		return full
+	}
+	sum := sha256.Sum256([]byte(name))
+	tag := "-" + hex.EncodeToString(sum[:4])
+	keep := limit - len(suffix) - len(tag)
+	head := strings.TrimRight(prefix+name, "-.")
+	if len(head) > keep {
+		head = strings.TrimRight(head[:keep], "-.")
+	}
+	return head + tag + suffix
+}
+
+func proxyTLSFloorName(cluster *kafscalev1.KafscaleCluster) string {
+	return shortenWithHash("kafscale-", cluster.Name, "-proxy-tls-floor", 63)
+}
+
+func proxyTLSFloorLabel(cluster *kafscalev1.KafscaleCluster) string {
+	return shortenWithHash("", cluster.Name, "", 63)
 }
 
 func proxyTLSPolicyAnnotationValue(policy authn.PQPolicy) string {
@@ -177,8 +207,18 @@ func (r *ClusterReconciler) applyProxyTLSFloor(ctx context.Context, cluster *kaf
 		if cm.Labels == nil {
 			cm.Labels = map[string]string{}
 		}
-		cm.Labels["app"] = "kafscale-proxy-tls-floor"
-		cm.Labels["cluster"] = cluster.Name
+		cm.Labels["app"] = proxyTLSFloorApp
+		cm.Labels["cluster"] = proxyTLSFloorLabel(cluster)
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations["kafscale.io/cluster"] = cluster.Name
+		stored, _ := authn.ParsePQPolicy(cm.Data["profile"], cm.Data["requirePQ"])
+		if len(cm.Data) > 0 && proxyTLSWeaker(policy, stored) {
+			cm.Annotations[proxyTLSAllowDowngradeAnnotation] = "true"
+		} else {
+			delete(cm.Annotations, proxyTLSAllowDowngradeAnnotation)
+		}
 		if cm.Data == nil {
 			cm.Data = map[string]string{}
 		}

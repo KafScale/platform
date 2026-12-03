@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -142,6 +143,18 @@ func TestProxyTLSPolicyReconcileRestoresManualEdits(t *testing.T) {
 	if floorPolicy(t, c, cluster).Profile != authn.TLSProfileHybridCNSA {
 		t.Fatal("floor not lowered after an allowed downgrade")
 	}
+	floor := &corev1.ConfigMap{}
+	assertFound(t, c, floor, cluster.Namespace, proxyTLSFloorName(cluster))
+	if floor.Annotations[proxyTLSAllowDowngradeAnnotation] != "true" || floor.Labels["app"] != proxyTLSFloorApp {
+		t.Fatal("lowered floor missing the allow annotation or label", floor.Annotations, floor.Labels)
+	}
+	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertFound(t, c, floor, cluster.Namespace, proxyTLSFloorName(cluster))
+	if _, ok := floor.Annotations[proxyTLSAllowDowngradeAnnotation]; ok {
+		t.Fatal("allow annotation kept after the floor was lowered")
+	}
 }
 
 func TestProxyTLSPolicyRefusesDowngrade(t *testing.T) {
@@ -169,6 +182,14 @@ func TestProxyTLSPolicyRefusesDowngrade(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != proxyTLSDowngradeBlockedReason {
 		t.Fatal("blocked condition not set", cond)
 	}
+	for range 3 {
+		if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(recorder.Events) != 0 {
+		t.Fatal("blocked event repeated while the condition stayed true", len(recorder.Events))
+	}
 }
 
 func TestProxyTLSPolicyFloorSurvivesRecreate(t *testing.T) {
@@ -186,6 +207,8 @@ func TestProxyTLSPolicyFloorSurvivesRecreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	weaker := pqCluster("", false)
+	enabled := true
+	weaker.Spec.LfsProxy.HTTP.Enabled = &enabled
 	if err := c.Create(ctx, weaker); err != nil {
 		t.Fatal(err)
 	}
@@ -195,6 +218,9 @@ func TestProxyTLSPolicyFloorSurvivesRecreate(t *testing.T) {
 	_, env := proxyEnv(t, c, weaker)
 	if envValue(env, authn.TLSProfileEnv) != authn.TLSProfileStrict || envValue(env, authn.TLSRequirePQEnv) != "true" {
 		t.Fatal("recreate dropped the floor", env)
+	}
+	if envValue(env, "KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED") != "true" {
+		t.Fatal("held policy applied without LFS HTTP TLS, the proxy would refuse to start", env)
 	}
 	if event := nextEvent(t, recorder); !strings.Contains(event, "Warning "+proxyTLSDowngradeBlockedReason) {
 		t.Fatal(event)
@@ -242,8 +268,18 @@ func TestProxyTLSPolicyValidation(t *testing.T) {
 
 func TestProxyTLSPolicyHelpers(t *testing.T) {
 	ctx := context.Background()
-	if name := proxyTLSFloorName(&kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("n", 80)}}); len(name) > 63 || strings.HasSuffix(name, "-") {
-		t.Fatal("floor name not truncated", name)
+	long := func(tail string) *kafscalev1.KafscaleCluster {
+		return &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("n", 80) + tail}}
+	}
+	first, second := proxyTLSFloorName(long("a")), proxyTLSFloorName(long("b"))
+	if len(first) > 63 || strings.HasSuffix(first, "-") || first == second {
+		t.Fatal("long cluster names share or overflow the floor name", first, second)
+	}
+	if label := proxyTLSFloorLabel(long("a")); len(label) > 63 || label == proxyTLSFloorLabel(long("b")) || len(validation.IsValidLabelValue(label)) != 0 {
+		t.Fatal("invalid floor label", label)
+	}
+	if proxyTLSFloorName(pqCluster("", false)) != "kafscale-pq-proxy-tls-floor" {
+		t.Fatal("short floor names must not change")
 	}
 	for _, value := range []string{"", "no-equals", "profile=pq-strict,other=1", "profile=cnsa2,requirePQ=false"} {
 		if _, ok := parseProxyTLSPolicyAnnotation(value); ok {
