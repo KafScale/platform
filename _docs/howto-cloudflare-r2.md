@@ -24,6 +24,12 @@ schema:
 
 Run Kafka yourself and keep the data on Cloudflare R2. R2's free tier gives you **10 GB-month of storage every month**, and R2 charges **nothing for egress** for any storage class (source: [Cloudflare R2 pricing](https://developers.cloudflare.com/r2/pricing/)). KafScale brokers are stateless and keep every record in object storage, so R2 is the whole storage bill. Consumers in another cloud, region or office read segments from R2 without transfer fees.
 
+## Video
+
+Build a planet scale data lake with KafScale on Cloudflare.
+
+{% include youtube.html id="L26q8q1wZL8" title="Build a planet scale data lake with KafScale on Cloudflare" %}
+
 ## Stream your backend data straight to the apps you run on Cloudflare
 
 KafScale can feed the apps you already run on Cloudflare. The records live in R2, and a small consumer you run is the link: it reads a topic and writes an index, the latest state or embeddings to [R2](https://developers.cloudflare.com/r2/), [Workers KV](https://developers.cloudflare.com/kv/) or [Vectorize](https://developers.cloudflare.com/vectorize/). A [Worker](https://developers.cloudflare.com/workers/) or a [Pages](https://developers.cloudflare.com/pages/) app then serves that data at the edge. Workers cannot speak the Kafka protocol directly, so they cannot consume from the KafScale proxy themselves.

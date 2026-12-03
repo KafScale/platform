@@ -1,0 +1,30 @@
+{% assign yt_title = include.title | default: "YouTube video" %}
+<div class="yt-facade" data-youtube-id="{{ include.id }}" data-title="{{ yt_title | escape }}">
+  <button type="button" class="yt-facade-btn" aria-label="Play video: {{ yt_title | escape }}">
+    <img class="yt-facade-poster" src="{{ '/assets/img/youtube-' | append: include.id | append: '.jpg' | relative_url }}" alt="" width="1280" height="720">
+    <span class="yt-facade-icon" aria-hidden="true"></span>
+  </button>
+</div>
+<p class="yt-facade-link"><a href="https://www.youtube.com/watch?v={{ include.id }}">Watch "{{ yt_title | escape }}" on YouTube</a>.</p>
+<script>
+(function () {
+  if (window.__ytFacade) return;
+  window.__ytFacade = 1;
+  document.addEventListener("click", function (e) {
+    var btn = e.target.closest(".yt-facade-btn");
+    if (!btn) return;
+    var wrap = btn.closest(".yt-facade");
+    var id = wrap && wrap.getAttribute("data-youtube-id");
+    if (!id) return;
+    var title = wrap.getAttribute("data-title") || "YouTube video";
+    var iframe = document.createElement("iframe");
+    iframe.src = "https://www.youtube-nocookie.com/embed/" + encodeURIComponent(id) + "?autoplay=1";
+    iframe.title = title;
+    iframe.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+    iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+    iframe.allowFullscreen = true;
+    wrap.replaceChildren(iframe);
+    iframe.focus();
+  });
+})();
+</script>

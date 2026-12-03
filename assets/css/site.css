@@ -1412,3 +1412,77 @@ pre.highlight {
   margin-top: 0.75rem;
   font-size: 0.9rem;
 }
+
+.yt-facade {
+  position: relative;
+  height: 0;
+  margin: 1rem 0 0.5rem;
+  padding-bottom: 56.25%;
+  overflow: hidden;
+  background: #111;
+  border-radius: 16px;
+}
+
+.yt-facade:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.yt-facade-btn {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  background: #111;
+}
+
+.yt-facade-poster {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.yt-facade-icon {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4.25rem;
+  height: 4.25rem;
+  margin: -2.125rem 0 0 -2.125rem;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.72);
+  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.35);
+}
+
+.yt-facade-icon::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 54%;
+  transform: translate(-50%, -50%);
+  border-style: solid;
+  border-width: 0.7rem 0 0.7rem 1.15rem;
+  border-color: transparent transparent transparent #fff;
+}
+
+.yt-facade-btn:hover .yt-facade-icon,
+.yt-facade-btn:focus-visible .yt-facade-icon {
+  background: var(--accent);
+}
+
+.yt-facade iframe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.yt-facade-link {
+  margin: 0 0 1.25rem;
+}
