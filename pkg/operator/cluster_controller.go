@@ -157,7 +157,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := r.updateStatus(ctx, &cluster, metav1.ConditionFalse, proxyNamespaceRiskReason, message); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: r.requeueDelay(req.NamespacedName, snapshotRecheck)}, nil
+		return ctrl.Result{RequeueAfter: notReadyRequeueDelay(r.requeueDelay(req.NamespacedName, snapshotRecheck))}, nil
 	}
 	if err := r.updateStatus(ctx, &cluster, metav1.ConditionTrue, "Ready", "Reconciled"); err != nil {
 		return ctrl.Result{}, err

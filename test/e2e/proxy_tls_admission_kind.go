@@ -43,14 +43,31 @@ func (k *proxyTLSKind) deployment() string { return k.release + "-kafscale-proxy
 
 func (k *proxyTLSKind) floor() string { return k.ns + "." + k.release }
 
+func (k *proxyTLSKind) asMasters(args ...string) string {
+	k.t.Helper()
+	return k.must("kubectl", append([]string{"--as=kubernetes-admin", "--as-group=system:masters"}, args...)...)
+}
+
+func (k *proxyTLSKind) asOperator(args ...string) string {
+	k.t.Helper()
+	return k.must("kubectl", append([]string{"--as=system:serviceaccount:" + k.ns + ":" + k.release + "-kafscale"}, args...)...)
+}
+
 func (k *proxyTLSKind) clearFloorAllow() {
 	k.t.Helper()
-	k.must("kubectl", "-n", k.ns, "annotate", "clusterproxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade-")
+	k.asMasters("annotate", "clusterproxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade-")
 }
 
 func (k *proxyTLSKind) annotateFloor() {
 	k.t.Helper()
-	k.must("kubectl", "-n", k.ns, "annotate", "clusterproxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade=true", "--overwrite")
+	k.asMasters("annotate", "clusterproxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade=true", "--overwrite")
+}
+
+func (k *proxyTLSKind) lowerAndDeleteFloor() {
+	k.t.Helper()
+	k.annotateFloor()
+	k.asMasters("patch", "clusterproxytlsfloor", k.floor(), "--type", "merge", "-p", `{"spec":{"profile":""}}`)
+	k.asMasters("delete", "clusterproxytlsfloor", k.floor())
 }
 
 func (k *proxyTLSKind) policy(suffix string) string {
@@ -152,8 +169,9 @@ func (k *proxyTLSKind) expectState(label, floor, floorAllow, deployProfile, depl
 }
 
 func (k *proxyTLSKind) cleanup(ctx context.Context) {
-	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), k.policy("operator-proxy-pod"), k.policy("operator-proxy-eph"), k.policy("operator-proxy-svc"), "--ignore-not-found")
-	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicy", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), k.policy("operator-proxy-pod"), k.policy("operator-proxy-eph"), k.policy("operator-proxy-svc"), "--ignore-not-found")
+	selector := "app.kubernetes.io/instance=" + k.release
+	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicybinding", "-l", selector, "--ignore-not-found")
+	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicy", "-l", selector, "--ignore-not-found")
 	_ = execCommand(ctx, "helm", "uninstall", k.release, "--namespace", k.ns, "--ignore-not-found")
 	_ = execCommand(ctx, "kubectl", "delete", "clusterproxytlsfloors.kafscale.io", "-l", "app.kubernetes.io/component=proxy-tls-floor", "--ignore-not-found")
 	_ = execCommand(ctx, "kubectl", "delete", "namespace", k.ns, "--ignore-not-found", "--wait=true", "--timeout=120s")
@@ -300,8 +318,7 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context, operatorImage 
 		k.expectState("reinstall", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
 		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
 		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
-		k.annotateFloor()
-		k.must("kubectl", "-n", k.ns, "delete", "clusterproxytlsfloor", k.floor())
+		k.lowerAndDeleteFloor()
 		out, err = k.helm("install", strict)
 		k.denied("install with a binding and no floor", out, err, "exists but the ClusterProxyTLSFloor")
 		k.must("kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"))
@@ -333,34 +350,48 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context, operatorImage 
 
 	t.Run("operator floor objects", func(t *testing.T) {
 		k.t = t
-		name := "kafscale-demo-proxy-tls-floor"
+		name := k.ns + ".tenant.demo"
 		manifest := `apiVersion: kafscale.io/v1
 kind: ClusterProxyTLSFloor
 metadata:
   name: ` + name + `
-  namespace: ` + k.ns + `
   labels:
     app: kafscale-proxy-tls-floor
     cluster: demo
+    kafscale.io/cluster-namespace: tenant
+    kafscale.io/operator-release: ` + k.ns + "." + k.release + `
+  annotations:
+    kafscale.io/cluster: demo
+    kafscale.io/cluster-namespace: tenant
 spec:
+  namespace: ` + k.ns + `
   profile: ` + authn.TLSProfileStrict + `
   requirePQ: false
-  image: ghcr.io/kafscale/kafscale-lfs-proxy:test
+  image: ghcr.io/kafscale/kafscale-lfs-proxy:v2
   ports:
     - "9092"
+    - "8080"
+    - "9095"
+  services:
+    - demo-lfs-proxy
+    - demo-lfs-proxy-metrics
+  secrets:
+    - tls
+    - identity
+  serviceType: LoadBalancer
 `
 		path := filepath.Join(t.TempDir(), "operator-floor.yaml")
 		if err := os.WriteFile(path, []byte(manifest), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		lower := `{"spec":{"profile":"` + authn.TLSProfileHybridCNSA + `"}}`
-		k.must("kubectl", "apply", "-f", path)
-		k.deniedByPolicy("operator floor edit", "kubectl", "-n", k.ns, "patch", "clusterproxytlsfloor", name, "--type", "merge", "-p", lower)
-		k.deniedByPolicy("operator floor label removal", "kubectl", "-n", k.ns, "label", "clusterproxytlsfloor", name, "app-")
-		k.deniedByPolicy("operator floor delete", "kubectl", "-n", k.ns, "delete", "clusterproxytlsfloor", name)
-		k.must("kubectl", "-n", k.ns, "annotate", "clusterproxytlsfloor", name, "kafscale.io/pq-allow-downgrade=true")
-		k.must("kubectl", "-n", k.ns, "patch", "clusterproxytlsfloor", name, "--type", "merge", "-p", lower)
-		k.must("kubectl", "-n", k.ns, "delete", "clusterproxytlsfloor", name)
+		lower := `{"spec":{"profile":""}}`
+		k.asOperator("apply", "-f", path)
+		k.deniedByPolicy("operator floor edit", "kubectl", "patch", "clusterproxytlsfloor", name, "--type", "merge", "-p", `{"spec":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
+		k.deniedByPolicy("operator floor label removal", "kubectl", "label", "clusterproxytlsfloor", name, "app-")
+		k.deniedByPolicy("operator floor delete", "kubectl", "delete", "clusterproxytlsfloor", name)
+		k.asOperator("annotate", "clusterproxytlsfloor", name, "kafscale.io/pq-allow-downgrade=true")
+		k.asOperator("patch", "clusterproxytlsfloor", name, "--type", "merge", "-p", lower)
+		k.asOperator("delete", "clusterproxytlsfloor", name)
 	})
 }
 

@@ -411,3 +411,17 @@ func TestIsolationConditionSurfacesASecondFloorListError(t *testing.T) {
 		t.Fatal(condition, set, ok, calls)
 	}
 }
+
+func TestNotReadyRequeueDelay(t *testing.T) {
+	for _, tc := range []struct{ in, want time.Duration }{
+		{0, proxyNotReadyRequeue},
+		{-time.Second, proxyNotReadyRequeue},
+		{time.Hour, proxyNotReadyRequeue},
+		{proxyAddressRequeue, proxyAddressRequeue},
+		{proxyNotReadyRequeue, proxyNotReadyRequeue},
+	} {
+		if got := notReadyRequeueDelay(tc.in); got != tc.want {
+			t.Fatal(tc.in, got, tc.want)
+		}
+	}
+}

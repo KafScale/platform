@@ -507,6 +507,13 @@ func (r *ClusterReconciler) syncProxyProtectedIPs(ctx context.Context, cluster *
 	return r.Client.Update(ctx, floor)
 }
 
+func notReadyRequeueDelay(delay time.Duration) time.Duration {
+	if delay <= 0 || delay > proxyNotReadyRequeue {
+		return proxyNotReadyRequeue
+	}
+	return delay
+}
+
 func (r *ClusterReconciler) requeueDelay(key client.ObjectKey, base time.Duration) time.Duration {
 	if addressIsPending(r, key) && (base <= 0 || base > proxyAddressRequeue) {
 		return proxyAddressRequeue

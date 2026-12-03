@@ -52,8 +52,12 @@ func TestReconcileHoldsTheClusterNotReadyInASharedProxyNamespace(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(cluster).WithObjects(append(secrets, cluster)...).Build()
 	r := &ClusterReconciler{Client: c, Scheme: scheme, Publisher: NewSnapshotPublisher(c)}
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}}
-	if _, err := r.Reconcile(context.Background(), req); err != nil {
+	result, err := r.Reconcile(context.Background(), req)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if result.RequeueAfter <= 0 || result.RequeueAfter > proxyNotReadyRequeue {
+		t.Fatal("a cluster held not ready must be rechecked on a timer", result)
 	}
 	var live = cluster.DeepCopy()
 	if err := c.Get(context.Background(), req.NamespacedName, live); err != nil {

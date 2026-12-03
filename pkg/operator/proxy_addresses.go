@@ -32,6 +32,7 @@ import (
 const (
 	allowExternalIPsLabel = "kafscale.io/allow-external-ips"
 	proxyAddressRequeue   = 5 * time.Second
+	proxyNotReadyRequeue  = 30 * time.Second
 	proxyExternalIPReason = "ExternalIPsPresent"
 )
 
