@@ -184,7 +184,7 @@ func (m *lfsModule) startHTTPServer(ctx context.Context, addr string) error {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	if err := m.configureHTTPTLSObserver(srv); err != nil {
+	if err := m.configureHTTPTLSObserver(); err != nil {
 		return err
 	}
 	go func() {

@@ -453,12 +453,11 @@ func TestTLSObserverStartupLog(t *testing.T) {
 	}
 }
 
-func TestHTTPConnStateObservesEachConnectionOnce(t *testing.T) {
+func TestKeepAliveConnectionIsObservedOnce(t *testing.T) {
 	observer, _ := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
 	server.TLS = &tls.Config{}
 	observer.Configure(server.TLS, ListenerLFSHTTP)
-	server.Config.ConnState = observer.HTTPConnState(ListenerLFSHTTP)
 	server.StartTLS()
 	defer server.Close()
 	client := server.Client()
@@ -476,13 +475,6 @@ func TestHTTPConnStateObservesEachConnectionOnce(t *testing.T) {
 		t.Fatal("keep-alive connection observed more than once")
 	}
 	client.CloseIdleConnections()
-	plain, peer := net.Pipe()
-	defer func() { _ = peer.Close() }()
-	observer.HTTPConnState(ListenerLFSHTTP)(plain, http.StateActive)
-	observer.HTTPConnState(ListenerLFSHTTP)(plain, http.StateHijacked)
-	if testutil.ToFloat64(observer.handshakes.WithLabelValues("MLKEM1024")) != 1 {
-		t.Fatal("plain connection observed")
-	}
 }
 
 func TestHTTPHandshakeIsObservedWithoutARequest(t *testing.T) {

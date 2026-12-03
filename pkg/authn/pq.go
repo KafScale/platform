@@ -22,8 +22,6 @@ import (
 	"crypto/x509"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -144,7 +142,7 @@ func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration
 	return &TLSObserver{
 		policy:      policy,
 		logger:      logger,
-		handshakes:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Completed proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
+		handshakes:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
 		weak:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_weak_total", Help: "Accepted proxy TLS sessions or certificates with weaker cryptography, by reason."}, []string{"reason"}),
 		rejected:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_rejected_total", Help: "Proxy TLS handshakes rejected by the post-quantum policy, by reason."}, []string{"reason"}),
 		limiter:     &logLimiter{interval: interval, now: time.Now, last: map[string]time.Time{}, suppressed: map[string]int{}},
@@ -272,10 +270,6 @@ func (o *TLSObserver) log(level slog.Level, key, msg string, attrs ...any) {
 		attrs = append(attrs, "suppressed", suppressed)
 	}
 	o.logger.Log(context.Background(), level, msg, attrs...)
-}
-
-func (o *TLSObserver) HTTPConnState(string) func(net.Conn, http.ConnState) {
-	return func(net.Conn, http.ConnState) {}
 }
 
 type logLimiter struct {

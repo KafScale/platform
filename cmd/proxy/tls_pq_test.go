@@ -20,12 +20,12 @@ import (
 	"crypto/tls"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func clearProxyTLSEnv(t *testing.T) {
@@ -116,26 +116,43 @@ func TestLFSHTTPTLSObserver(t *testing.T) {
 	p := newTestPKI(t)
 	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, slog.New(slog.NewTextHandler(io.Discard, nil)), tlsLogInterval)
 	m := &lfsModule{}
-	srv := &http.Server{}
-	if err := m.configureHTTPTLSObserver(srv); err != nil || srv.ConnState != nil {
+	if err := m.configureHTTPTLSObserver(); err != nil {
 		t.Fatal("observer configured without TLS", err)
 	}
 	m.tlsObserver = observer
 	m.httpTLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	m.httpTLSCertFile, m.httpTLSKeyFile = "/missing", "/missing"
-	if err := m.configureHTTPTLSObserver(srv); err == nil {
+	if err := m.configureHTTPTLSObserver(); err == nil {
 		t.Fatal("missing LFS certificate accepted")
 	}
 	m.httpTLSCertFile, m.httpTLSKeyFile = p.options.CertFile, p.options.KeyFile
-	if err := m.configureHTTPTLSObserver(srv); err != nil {
+	if err := m.configureHTTPTLSObserver(); err != nil {
 		t.Fatal(err)
 	}
-	if srv.ConnState == nil || m.httpTLSConfig.MinVersion != tls.VersionTLS13 || len(m.httpTLSConfig.CurvePreferences) != 1 || m.httpTLSConfig.CurvePreferences[0] != tls.MLKEM1024 {
+	if m.httpTLSConfig.MinVersion != tls.VersionTLS13 || len(m.httpTLSConfig.CurvePreferences) != 1 || m.httpTLSConfig.CurvePreferences[0] != tls.MLKEM1024 {
 		t.Fatal("LFS HTTPS listener not configured", m.httpTLSConfig)
 	}
 	recorder := httptest.NewRecorder()
 	tlsObserverMetricsHandler(observer).ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
 	if !strings.Contains(recorder.Body.String(), `kafscale_proxy_tls_weak_total{reason="classical_cert"} 1`) {
 		t.Fatal("LFS certificate not checked", recorder.Body.String())
+	}
+}
+
+func TestLFSOnlyTLSMetricsReachTheSecurityRegistry(t *testing.T) {
+	clearProxyTLSEnv(t)
+	t.Setenv("KAFSCALE_PROXY_LFS_ENABLED", "true")
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_ADDR", ":0")
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", "true")
+	security := &proxySecurity{registry: prometheus.NewRegistry()}
+	observer, err := loadProxyTLSObserver(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), security)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer.Observe(tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.X25519MLKEM768, CipherSuite: tls.TLS_AES_256_GCM_SHA384}, authn.ListenerLFSHTTP)
+	recorder := httptest.NewRecorder()
+	security.metricsHandler().ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(recorder.Body.String(), `kafscale_proxy_tls_handshakes_total{group="X25519MLKEM768"} 1`) {
+		t.Fatal("LFS only handshake missing from the security registry", recorder.Body.String())
 	}
 }

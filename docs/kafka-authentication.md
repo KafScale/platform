@@ -248,7 +248,7 @@ The proxy health port serves these counters on `/metrics` when the Kafka listene
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
-| `kafscale_proxy_tls_handshakes_total` | `group` | Completed handshakes by negotiated key exchange group |
+| `kafscale_proxy_tls_handshakes_total` | `group` | Handshakes by negotiated key exchange group, counted when the group is negotiated and before the client Finished message is read |
 | `kafscale_proxy_tls_weak_total` | `reason` | Accepted sessions or certificates with weaker cryptography |
 | `kafscale_proxy_tls_rejected_total` | `reason` | Handshakes rejected by `requirePQ` or a profile |
 

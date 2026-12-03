@@ -69,6 +69,8 @@ func loadProxyTLSObserver(ctx context.Context, logger *slog.Logger, security *pr
 		}
 		observer.CheckServerCertificates(config.Certificates, authn.ListenerKafka)
 		security.tls.Observer = observer
+	}
+	if security != nil {
 		security.registry.MustRegister(observer.Collectors()...)
 	}
 	return observer, nil
@@ -80,7 +82,7 @@ func tlsObserverMetricsHandler(observer *authn.TLSObserver) http.Handler {
 	return promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
 }
 
-func (m *lfsModule) configureHTTPTLSObserver(srv *http.Server) error {
+func (m *lfsModule) configureHTTPTLSObserver() error {
 	if m.tlsObserver == nil || m.httpTLSConfig == nil {
 		return nil
 	}
@@ -90,6 +92,5 @@ func (m *lfsModule) configureHTTPTLSObserver(srv *http.Server) error {
 	}
 	m.tlsObserver.CheckServerCertificates([]tls.Certificate{cert}, authn.ListenerLFSHTTP)
 	m.tlsObserver.Configure(m.httpTLSConfig, authn.ListenerLFSHTTP)
-	srv.ConnState = m.tlsObserver.HTTPConnState(authn.ListenerLFSHTTP)
 	return nil
 }
