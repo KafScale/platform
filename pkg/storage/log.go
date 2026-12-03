@@ -74,6 +74,7 @@ type PartitionLog struct {
 	producers    producerStates
 	mu           sync.Mutex
 	s3sem        *semaphore.Weighted
+	flushTimer   *time.Timer
 
 	uploadConflict atomic.Pointer[partitionLogFailure]
 }
@@ -156,6 +157,8 @@ func (l *PartitionLog) releaseS3() {
 		l.s3sem.Release(1)
 	}
 }
+
+const flushTimerTimeout = 30 * time.Second
 
 const (
 	restoreConcurrency      = 16
@@ -376,6 +379,7 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 	if !forceFlush && !staged.ShouldFlush(time.Now()) {
 		l.mu.Lock()
 		l.buffer, l.nextOffset = staged, nextOffset
+		l.armFlushTimerLocked()
 		l.mu.Unlock()
 		return result, false, nil
 	}
@@ -461,6 +465,35 @@ func (l *PartitionLog) EarliestOffset() int64 {
 		return 0
 	}
 	return l.segments[0].baseOffset
+}
+
+func (l *PartitionLog) armFlushTimerLocked() {
+	interval := l.cfg.Buffer.FlushInterval
+	if interval <= 0 || l.flushTimer != nil {
+		return
+	}
+	l.flushTimer = time.AfterFunc(interval, l.flushBuffered)
+}
+
+func (l *PartitionLog) flushBuffered() {
+	l.mu.Lock()
+	l.flushTimer = nil
+	l.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimerTimeout)
+	defer cancel()
+	err := l.Flush(ctx)
+	if err == nil {
+		return
+	}
+	l.logger().Warn("scheduled flush failed", "topic", l.topic, "partition", l.partition, "error", err)
+	if l.CheckOwnership() != nil {
+		return
+	}
+	l.mu.Lock()
+	if l.buffer.Size() > 0 {
+		l.armFlushTimerLocked()
+	}
+	l.mu.Unlock()
 }
 
 // Flush persists the current buffer through the atomic record-set path.
