@@ -224,3 +224,15 @@ func TestRecordMatches(t *testing.T) {
 }
 
 func ptr64(v int64) *int64 { return &v }
+
+func TestSelectOnUnquotedMixedCaseTopicSuggestsQuoting(t *testing.T) {
+	srv := newTestServer(&mockLister{}, &mockDecoder{})
+	srv.resolver, srv.resolverInit = &mockResolver{topics: []string{"Orders"}}, true
+	err := selectError(t, srv, `SELECT _offset FROM Orders LAST 24h;`)
+	if err == nil || !strings.Contains(err.Error(), `unknown topic "orders"`) || !strings.Contains(err.Error(), "quote the name to keep its case") {
+		t.Fatalf("got %v", err)
+	}
+	if got := selectOffsets(t, filterTestServer("Orders"), `SELECT _offset FROM "Orders" LAST 24h;`); !equalStrings(got, "1", "2", "3") {
+		t.Fatalf("got %v", got)
+	}
+}

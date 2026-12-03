@@ -30,7 +30,7 @@ func TestParseQuotedIdentifiers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.Topic != "MyTopic" || q.TopicAlias != "t" || q.JoinTopic != "Other-Topic" || q.JoinAlias != "j" || q.JoinType != "left" {
+	if q.Topic != "MyTopic" || q.TopicAlias != "T" || q.JoinTopic != "Other-Topic" || q.JoinAlias != "J" || q.JoinType != "left" {
 		t.Fatalf("unexpected query: %+v", q)
 	}
 	if q.JoinOn == nil || q.JoinOn.Left.Side != "left" || q.JoinOn.Right.Side != "right" {
@@ -207,5 +207,75 @@ func TestParseMissingTopicIsAnError(t *testing.T) {
 		if _, err := Parse(query); err == nil {
 			t.Fatalf("%q: expected an error", query)
 		}
+	}
+}
+
+func TestParseKeyLiteralDoesNotLeakIntoTokens(t *testing.T) {
+	cases := []struct {
+		query string
+		key   string
+	}{
+		{`SELECT * FROM orders WHERE _key = 'a join b'`, "a join b"},
+		{`SELECT * FROM orders WHERE _key = 'x scan full y'`, "x scan full y"},
+		{`SELECT * FROM orders WHERE _key = 'a from b' LIMIT 2`, "a from b"},
+		{`SELECT * FROM orders WHERE _key = 'left join c on d' AND _partition = 1`, "left join c on d"},
+		{`SELECT * FROM orders WHERE _key = 'two  spaces   inside'`, "two  spaces   inside"},
+	}
+	for _, tc := range cases {
+		q, err := Parse(tc.query)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.query, err)
+		}
+		if q.Topic != "orders" || q.JoinTopic != "" || q.ScanFull || q.Key == nil || *q.Key != tc.key {
+			t.Fatalf("%s: unexpected query %+v", tc.query, q)
+		}
+	}
+}
+
+func TestParseKeyLiteralWithNonASCIICharacters(t *testing.T) {
+	for _, key := range []string{"\u0130stanbul", "\u212Aelvin", "\u023Aaa", "plain \u00e9\u00e8 text", "\u0130\u0130\u0130\u0130\u0130\u0130"} {
+		q, err := Parse("SELECT * FROM orders WHERE _key = '" + key + "' AND _partition = 1 LIMIT 5")
+		if err != nil {
+			t.Fatalf("%q: %v", key, err)
+		}
+		if q.Key == nil || *q.Key != key || q.Partition == nil || *q.Partition != 1 || q.Limit != "5" {
+			t.Fatalf("%q: unexpected query %+v", key, q)
+		}
+	}
+	q, err := Parse("SELECT \u0130 FROM orders")
+	if err != nil || q.Topic != "orders" {
+		t.Fatalf("unexpected query %+v %v", q, err)
+	}
+}
+
+func TestParseQualifiedColumnsKeepQuotedCase(t *testing.T) {
+	q, err := Parse(`SELECT * FROM "MyTopic" JOIN "OtherTopic" ON "MyTopic"._key = "OtherTopic"._key WITHIN 1h LAST 1h`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.JoinOn == nil || q.JoinOn.Left.Side != "left" || q.JoinOn.Right.Side != "right" || q.JoinOn.Right.Source != "OtherTopic" {
+		t.Fatalf("unexpected join condition: %+v", q.JoinOn)
+	}
+	q, err = Parse(`SELECT "MyTopic"._KEY FROM "MyTopic"`)
+	if err != nil || q.Select[0].Source != "MyTopic" || q.Select[0].Column != "_key" {
+		t.Fatalf("unexpected select %+v %v", q.Select, err)
+	}
+}
+
+func TestSplitFieldsKeepsRawFieldsInStep(t *testing.T) {
+	masked := maskLiterals(asciiLower("SELECT  *  FROM \"T\" WHERE _key = 'A B'\u00a0LIMIT 1"))
+	raw := "SELECT  *  FROM \"T\" WHERE _key = 'A B'\u00a0LIMIT 1"
+	fields, rawFields := splitFields(masked, raw)
+	if len(fields) != len(rawFields) || len(fields) != 10 || rawFields[7] != "'A B'" || fields[7] != "'___'" || rawFields[3] != `"T"` {
+		t.Fatalf("fields %q raw %q", fields, rawFields)
+	}
+	if f, r := splitFields("", ""); len(f) != 0 || len(r) != 0 {
+		t.Fatal("expected no fields")
+	}
+}
+
+func TestASCIILowerLeavesOtherRunesAlone(t *testing.T) {
+	if got := asciiLower("AbC \u0130\u212A\u00c9"); got != "abc \u0130\u212A\u00c9" {
+		t.Fatalf("got %q", got)
 	}
 }

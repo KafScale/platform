@@ -95,7 +95,7 @@ func (s *Server) listCurrentSegments(ctx context.Context, lister discovery.Liste
 			out = append(out, segment)
 		}
 	}
-	if err := s.requireKnownTopics(ctx, segments, topics); err != nil {
+	if err := s.requireKnownTopics(ctx, out, topics); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -126,7 +126,7 @@ func (s *Server) requireKnownTopics(ctx context.Context, segments []discovery.Se
 			}
 		}
 		if !known[topic] {
-			return fmt.Errorf("unknown topic %q", topic)
+			return fmt.Errorf("unknown topic %q: unquoted names are lowercased, so quote the name to keep its case", topic)
 		}
 	}
 	return nil

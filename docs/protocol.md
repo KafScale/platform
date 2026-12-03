@@ -209,7 +209,13 @@ timestamp selectors return `INVALID_REQUEST`.
 
 Buffered records are flushed to S3 after `KAFSCALE_FLUSH_INTERVAL_MS` (default
 500) even when no later write arrives, so an acks=0 tail becomes readable within
-one interval. A broker restart before that flush loses the buffered records.
+one interval. When a flush fails, the retry waits twice as long each time, up to
+30 seconds. A value of zero or less for `KAFSCALE_FLUSH_INTERVAL_MS` is replaced
+by the default and logged as a warning, because without the interval a buffered
+tail would never be flushed. The broker also flushes the buffered tail of a
+partition before it hands the partition to another broker and flushes all
+partitions on a graceful shutdown. A crash or kill before the flush loses the
+buffered records.
 
 A sparse time index is persisted in each S3 `.index` object. Its cumulative
 maxima are computed from record timestamps, including compressed records.

@@ -52,7 +52,6 @@ type PartitionLogOptions struct {
 	CheckOwnership func() error
 	// CommitOffsets publishes durable offsets while readers wait. It must not call this log.
 	CommitOffsets func(context.Context, *SegmentArtifact) error
-	// OnFenced runs when a scheduled flush fences this handle so the owner can evict it.
 	OnFenced func()
 }
 
@@ -362,7 +361,6 @@ func (l *PartitionLog) bufferedSize() int {
 	return l.buffer.Size()
 }
 
-// Close discards the pending flush timer and makes scheduled flushes do nothing.
 func (l *PartitionLog) Close() {
 	l.mu.Lock()
 	l.closed = true

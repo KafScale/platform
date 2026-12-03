@@ -181,13 +181,13 @@ mappings:
 ```
 
 A column with `required: true` is NOT NULL in the table. A record whose value is
-not JSON, or has no usable value for a required column, is not written. The
-processor skips it, logs its topic, partition and offset, counts it in
-`kafscale_processor_records_total{result="missing_required"}`, and commits past
-it. A required column that comes from the registry cannot be checked this way.
-With `schema.mode` off, a record without a value for it fails the write and the
-partition stops at that record, so set `schema.mode` to `lenient` to skip such
-records.
+not JSON, or has no usable value for a required column, is not written. This
+holds for columns from the mapping and for columns from the registry, because
+the writer checks the columns it writes. The writer skips such a record, counts
+it in `kafscale_processor_records_total{result="missing_required"}`, and the
+processor commits past it. The writer logs one line per write with the number of
+skipped records, the column and the first offset. Skipped records are not kept
+anywhere, so a topic where every record is skipped points at a wrong mapping.
 
 Registry-driven columns:
 ```yaml
@@ -240,8 +240,11 @@ Validation fetches schemas from `schema.registry.base_url/<topic>.json`.
 Every mode lists only the topics named in `mappings`, so other topics in the
 bucket cost nothing on a poll. A segment whose footer has been verified is
 remembered while it stays in the listing, so a poll reads footers only for
-segments it has not seen before. A new mapped topic is picked up on the next
-poll.
+segments it has not seen before. The memory is keyed by object key, size and
+last-modified time, so an object that is replaced is checked again. It holds up
+to 500000 segments and then drops older entries to make room. A segment that
+leaves the listing is forgotten, which includes a topic that leaves the etcd
+snapshot for a while. A new mapped topic is picked up on the next poll.
 
 ## Offsets and Leases
 

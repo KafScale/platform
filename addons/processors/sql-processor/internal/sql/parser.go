@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 func Parse(query string) (Query, error) {
@@ -31,12 +32,11 @@ func Parse(query string) (Query, error) {
 	}
 
 	trimmed = strings.TrimSuffix(trimmed, ";")
-	lower := strings.ToLower(trimmed)
-	fields := strings.Fields(lower)
+	masked := maskLiterals(asciiLower(trimmed))
+	fields, rawFields := splitFields(masked, trimmed)
 	if len(fields) == 0 {
 		return Query{}, fmt.Errorf("empty query")
 	}
-	rawFields := strings.Fields(trimmed)
 
 	switch fields[0] {
 	case "show":
@@ -44,7 +44,7 @@ func Parse(query string) (Query, error) {
 	case "describe":
 		return parseDescribe(fields, rawFields)
 	case "select":
-		return parseSelect(trimmed, maskLiterals(lower), fields, rawFields)
+		return parseSelect(trimmed, masked, fields, rawFields)
 	case "explain":
 		return parseExplain(trimmed)
 	default:
@@ -52,15 +52,41 @@ func Parse(query string) (Query, error) {
 	}
 }
 
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
+}
+
+func splitFields(masked string, raw string) ([]string, []string) {
+	var fields, rawFields []string
+	start := -1
+	for i, r := range masked {
+		if unicode.IsSpace(r) {
+			if start >= 0 {
+				fields = append(fields, masked[start:i])
+				rawFields = append(rawFields, raw[start:i])
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		fields = append(fields, masked[start:])
+		rawFields = append(rawFields, raw[start:])
+	}
+	return fields, rawFields
+}
+
 func identifier(raw string) string {
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 		return raw[1 : len(raw)-1]
 	}
-	return strings.ToLower(raw)
-}
-
-func aliasName(lowerField string) string {
-	return strings.Trim(lowerField, `"`)
+	return asciiLower(raw)
 }
 
 func maskLiterals(lower string) string {
@@ -97,7 +123,7 @@ func parseDescribe(fields []string, rawFields []string) (Query, error) {
 
 func parseExplain(raw string) (Query, error) {
 	trimmed := strings.TrimSpace(raw)
-	lower := strings.ToLower(trimmed)
+	lower := asciiLower(trimmed)
 	if !strings.HasPrefix(lower, "explain") {
 		return Query{Type: QueryUnknown}, fmt.Errorf("invalid explain")
 	}
@@ -175,14 +201,14 @@ func parseJoin(fields []string, rawFields []string) (string, string, string) {
 		if field == "join" && i+1 < len(fields) {
 			joinAlias := ""
 			if i+2 < len(fields) && !isKeyword(fields[i+2]) {
-				joinAlias = aliasName(fields[i+2])
+				joinAlias = identifier(rawFields[i+2])
 			}
 			return "inner", identifier(rawFields[i+1]), joinAlias
 		}
 		if field == "left" && i+2 < len(fields) && fields[i+1] == "join" {
 			joinAlias := ""
 			if i+3 < len(fields) && !isKeyword(fields[i+3]) {
-				joinAlias = aliasName(fields[i+3])
+				joinAlias = identifier(rawFields[i+3])
 			}
 			return "left", identifier(rawFields[i+2]), joinAlias
 		}
@@ -197,7 +223,7 @@ func parseFromClause(fields []string, rawFields []string) (string, string, error
 		}
 		alias := ""
 		if i+2 < len(fields) && !isKeyword(fields[i+2]) {
-			alias = aliasName(fields[i+2])
+			alias = identifier(rawFields[i+2])
 		}
 		return identifier(rawFields[i+1]), alias, nil
 	}
@@ -262,7 +288,7 @@ func parseWhere(raw string, lower string) (whereFilters, error) {
 	}
 	for i := 0; i < len(tokens); {
 		if i > 0 {
-			if strings.ToLower(tokens[i]) != "and" {
+			if asciiLower(tokens[i]) != "and" {
 				return filters, errUnsupportedWhere
 			}
 			i++
@@ -280,8 +306,8 @@ func (f *whereFilters) apply(tokens []string) (int, error) {
 	if len(tokens) < 3 {
 		return 0, errUnsupportedWhere
 	}
-	op := strings.ToLower(tokens[1])
-	switch strings.ToLower(tokens[0]) {
+	op := asciiLower(tokens[1])
+	switch asciiLower(tokens[0]) {
 	case "_partition":
 		if op != "=" {
 			return 0, fmt.Errorf("unsupported partition filter")
@@ -317,7 +343,7 @@ func (f *whereFilters) apply(tokens []string) (int, error) {
 
 func (f *whereFilters) applyTimestamp(op string, tokens []string) (int, error) {
 	if op == "between" {
-		if len(tokens) < 5 || strings.ToLower(tokens[3]) != "and" {
+		if len(tokens) < 5 || asciiLower(tokens[3]) != "and" {
 			return 0, errUnsupportedWhere
 		}
 		low, err := timestampValue(tokens[2])
@@ -513,7 +539,7 @@ func parseOrderBy(raw string, lower string) string {
 	restLower := lower[orderIdx+len("order by"):]
 	end := clauseEnd(restLower, []string{"limit", "last", "tail", "within", "scan", "group by"})
 	list := strings.TrimSpace(rest[:end])
-	fields := strings.Fields(strings.ToLower(list))
+	fields := strings.Fields(asciiLower(list))
 	if len(fields) == 0 {
 		return ""
 	}
@@ -526,7 +552,7 @@ func parseOrderDesc(raw string, lower string) bool {
 		return false
 	}
 	rest := raw[orderIdx+len("order by"):]
-	restLower := strings.ToLower(rest)
+	restLower := asciiLower(rest)
 	end := clauseEnd(restLower, []string{"limit", "last", "tail", "within", "scan", "group by"})
 	fields := strings.Fields(restLower[:end])
 	if len(fields) < 2 {
@@ -584,10 +610,10 @@ func splitColumns(raw string) []string {
 
 func parseSelectColumn(raw string) (SelectColumn, error) {
 	expr, alias := splitAlias(raw)
-	exprLower := strings.ToLower(strings.TrimSpace(expr))
+	exprTrimmed := strings.TrimSpace(expr)
 	out := SelectColumn{Raw: raw, Alias: alias}
 
-	if exprLower == "*" {
+	if exprTrimmed == "*" {
 		out.Kind = SelectColumnStar
 		return out, nil
 	}
@@ -633,7 +659,7 @@ func parseSelectColumn(raw string) (SelectColumn, error) {
 		return out, nil
 	}
 
-	source, column := parseColumnRef(exprLower)
+	source, column := parseColumnRef(exprTrimmed)
 	out.Kind = SelectColumnField
 	out.Source = source
 	out.Column = column
@@ -658,7 +684,7 @@ func parseAggregate(expr string) *aggregateSpec {
 	if len(match) != 3 {
 		return nil
 	}
-	fn := strings.ToLower(match[1])
+	fn := asciiLower(match[1])
 	arg := strings.TrimSpace(match[2])
 	spec := &aggregateSpec{Func: fn, Name: fn}
 	if arg == "*" {
@@ -672,7 +698,7 @@ func parseAggregate(expr string) *aggregateSpec {
 		spec.Name = fn + "_json"
 		return spec
 	}
-	source, column := parseColumnRef(strings.ToLower(arg))
+	source, column := parseColumnRef(arg)
 	spec.Column = column
 	spec.Source = source
 	spec.Name = fn + "_" + column
@@ -702,7 +728,7 @@ func parseJSONFunc(expr string, name string) *jsonValueSpec {
 	if len(match) != 3 {
 		return nil
 	}
-	source, column := parseColumnRef(strings.ToLower(match[1]))
+	source, column := parseColumnRef(match[1])
 	if column != "_value" {
 		return nil
 	}
@@ -716,9 +742,9 @@ func parseColumnRef(expr string) (string, string) {
 	}
 	parts := strings.Split(expr, ".")
 	if len(parts) == 2 {
-		return aliasName(strings.TrimSpace(parts[0])), strings.TrimSpace(parts[1])
+		return identifier(strings.TrimSpace(parts[0])), asciiLower(strings.TrimSpace(parts[1]))
 	}
-	return "", expr
+	return "", asciiLower(expr)
 }
 
 func splitAlias(raw string) (string, string) {
@@ -761,7 +787,7 @@ func splitIdentifiers(raw string) []string {
 	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
-		name := strings.TrimSpace(strings.ToLower(part))
+		name := strings.TrimSpace(asciiLower(part))
 		if name == "" {
 			continue
 		}
@@ -807,7 +833,7 @@ func parseJoinExpr(raw string, topic string, alias string, joinTopic string, joi
 		side := resolveJoinSide(jsonValue.Source, topic, alias, joinTopic, joinAlias)
 		return JoinExpr{Kind: JoinExprJSON, Source: jsonValue.Source, Side: side, JSONPath: jsonValue.Path}, nil
 	}
-	source, column := parseColumnRef(strings.ToLower(raw))
+	source, column := parseColumnRef(raw)
 	if column != "_key" {
 		return JoinExpr{}, fmt.Errorf("join supports _key or json_value only")
 	}

@@ -50,7 +50,6 @@ func TestSelectReadsCurrentGenerationFromEtcd(t *testing.T) {
 	}{
 		{"never deleted", map[string]int64{}, []string{"0"}},
 		{"re-created", map[string]int64{"orders": 1}, []string{"1"}},
-		{"deleted", map[string]int64{"orders": 3}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,4 +264,21 @@ func TestListCurrentSegmentsIgnoresANewerGenerationWithNoFooter(t *testing.T) {
 			t.Fatalf("got %d ranged GETs, calls %v, want a miss and an error in the newer generation and no fallback download", client.rangedCalls(), client.calls)
 		}
 	})
+}
+
+func TestSelectOnDeletedTopicWithOldSegmentsFails(t *testing.T) {
+	srv := withGenerations(generationTestServer(), staticGenerations{generations: map[string]int64{"orders": 3}})
+	srv.resolver, srv.resolverInit = &mockResolver{}, true
+	err := selectError(t, srv, "SELECT _offset FROM orders SCAN FULL;")
+	if err == nil || !strings.Contains(err.Error(), `unknown topic "orders"`) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSelectOnRecreatedTopicWithoutNewDataReturnsNoRows(t *testing.T) {
+	srv := withGenerations(generationTestServer(), staticGenerations{generations: map[string]int64{"orders": 3}})
+	srv.resolver, srv.resolverInit = &mockResolver{topics: []string{"orders"}}, true
+	if values := selectValues(t, srv); len(values) != 0 {
+		t.Fatalf("got %v", values)
+	}
 }

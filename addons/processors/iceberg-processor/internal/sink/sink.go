@@ -34,7 +34,6 @@ type Record struct {
 }
 
 // Writer writes records to a downstream system (Iceberg, OLAP, etc).
-// Write returns how many records it left out because they had no value for a required column.
 type Writer interface {
 	Write(ctx context.Context, records []Record) (skipped int, err error)
 	Close(ctx context.Context) error
