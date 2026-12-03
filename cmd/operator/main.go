@@ -16,6 +16,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
 	"strings"
@@ -73,6 +74,8 @@ func main() {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
+
+	operator.RunProxyStartupChecks(context.Background(), mgr.GetAPIReader(), setupLog)
 
 	publisher := operator.NewSnapshotPublisher(mgr.GetClient())
 

@@ -85,6 +85,10 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 
+	if !cluster.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.finalizeProxy(ctx, &cluster)
+	}
+
 	initialConditions := append([]metav1.Condition(nil), cluster.Status.Conditions...)
 	r.populateS3CredentialsStatus(ctx, &cluster)
 	etcdResolution, err := r.reconcileClusterSetup(ctx, &cluster)

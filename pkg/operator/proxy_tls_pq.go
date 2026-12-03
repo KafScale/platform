@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -52,10 +53,14 @@ const (
 	proxyTLSAllowedImagesEnv          = "KAFSCALE_PROXY_TLS_ALLOWED_IMAGES"
 	proxyImageBlockedReason           = "ProxyImageDowngradeBlocked"
 	proxyImageDowngradeReason         = "ProxyImageDowngrade"
+	proxyOperatorReleaseEnv           = "KAFSCALE_OPERATOR_RELEASE"
+	proxyOperatorReleaseLabel         = "kafscale.io/operator-release"
+	proxyClusterAnnotation            = "kafscale.io/cluster"
+	proxyClusterNamespaceAnnotation   = "kafscale.io/cluster-namespace"
 )
 
 var proxyTLSFloorGVK = schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ClusterProxyTLSFloor"}
-var legacyProxyTLSFloorGVK = schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"}
+var proxyTLSFloorListGVK = schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ClusterProxyTLSFloorList"}
 
 func proxyTLSGuardEnabled() bool {
 	return os.Getenv(proxyTLSGuardEnv) == "true"
@@ -175,16 +180,25 @@ func shortenWithHash(prefix, name, suffix string, limit int) string {
 	return head + tag + suffix
 }
 
-func proxyTLSFloorName(cluster *kafscalev1.KafscaleCluster) string {
-	return shortenWithHash(proxyNamespace(cluster)+".kafscale-", cluster.Name, "-proxy-tls-floor", 253)
+func proxyTLSFloorNameIn(namespace string, cluster *kafscalev1.KafscaleCluster) string {
+	return shortenWithHash(namespace+"."+cluster.Namespace+".", cluster.Name, "", 253)
 }
 
-func legacyProxyTLSFloorName(cluster *kafscalev1.KafscaleCluster) string {
-	return shortenWithHash("kafscale-", cluster.Name, "-proxy-tls-floor", 63)
+func proxyTLSFloorName(cluster *kafscalev1.KafscaleCluster) string {
+	return proxyTLSFloorNameIn(proxyNamespace(cluster), cluster)
 }
 
 func proxyTLSFloorLabel(cluster *kafscalev1.KafscaleCluster) string {
 	return shortenWithHash("", cluster.Name, "", 63)
+}
+
+func proxyTLSFloorNamespaceLabel(cluster *kafscalev1.KafscaleCluster) string {
+	return shortenWithHash("", cluster.Namespace, "", 63)
+}
+
+func floorBelongsTo(floor *unstructured.Unstructured, cluster *kafscalev1.KafscaleCluster) bool {
+	annotations := floor.GetAnnotations()
+	return annotations[proxyClusterAnnotation] == cluster.Name && annotations[proxyClusterNamespaceAnnotation] == cluster.Namespace
 }
 
 func proxyTLSPolicyAnnotationValue(policy authn.PQPolicy) string {
@@ -217,15 +231,19 @@ func parseProxyTLSPolicyAnnotation(value string) (authn.PQPolicy, bool) {
 	return policy, true
 }
 
-func newProxyTLSFloor(cluster *kafscalev1.KafscaleCluster) *unstructured.Unstructured {
+func newProxyTLSFloorIn(namespace string, cluster *kafscalev1.KafscaleCluster) *unstructured.Unstructured {
 	floor := &unstructured.Unstructured{}
 	floor.SetGroupVersionKind(proxyTLSFloorGVK)
-	floor.SetName(proxyTLSFloorName(cluster))
+	floor.SetName(proxyTLSFloorNameIn(namespace, cluster))
 	return floor
 }
 
-func (r *ClusterReconciler) loadProxyTLSFloor(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (*unstructured.Unstructured, error) {
-	floor := newProxyTLSFloor(cluster)
+func newProxyTLSFloor(cluster *kafscalev1.KafscaleCluster) *unstructured.Unstructured {
+	return newProxyTLSFloorIn(proxyNamespace(cluster), cluster)
+}
+
+func (r *ClusterReconciler) loadProxyTLSFloorIn(ctx context.Context, namespace string, cluster *kafscalev1.KafscaleCluster) (*unstructured.Unstructured, error) {
+	floor := newProxyTLSFloorIn(namespace, cluster)
 	err := r.Client.Get(ctx, client.ObjectKeyFromObject(floor), floor)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return nil, nil
@@ -236,6 +254,29 @@ func (r *ClusterReconciler) loadProxyTLSFloor(ctx context.Context, cluster *kafs
 	return floor, nil
 }
 
+func (r *ClusterReconciler) loadProxyTLSFloor(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (*unstructured.Unstructured, error) {
+	return r.loadProxyTLSFloorIn(ctx, proxyNamespace(cluster), cluster)
+}
+
+func (r *ClusterReconciler) clusterFloors(ctx context.Context, cluster *kafscalev1.KafscaleCluster) ([]*unstructured.Unstructured, error) {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(proxyTLSFloorListGVK)
+	err := r.Client.List(ctx, list, client.MatchingLabels{"app": proxyTLSFloorApp, "cluster": proxyTLSFloorLabel(cluster), proxyClusterNamespaceLabel: proxyTLSFloorNamespaceLabel(cluster)})
+	if meta.IsNoMatchError(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var floors []*unstructured.Unstructured
+	for i := range list.Items {
+		if floorBelongsTo(&list.Items[i], cluster) {
+			floors = append(floors, &list.Items[i])
+		}
+	}
+	return floors, nil
+}
+
 func proxyTLSFloorSpecPolicy(floor *unstructured.Unstructured) (authn.PQPolicy, error) {
 	profile, _, _ := unstructured.NestedString(floor.Object, "spec", "profile")
 	requirePQ, _, _ := unstructured.NestedBool(floor.Object, "spec", "requirePQ")
@@ -243,43 +284,23 @@ func proxyTLSFloorSpecPolicy(floor *unstructured.Unstructured) (authn.PQPolicy, 
 }
 
 func (r *ClusterReconciler) proxyTLSFloorPolicy(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (authn.PQPolicy, string, error) {
-	floor, err := r.loadProxyTLSFloor(ctx, cluster)
-	if err != nil || floor == nil {
+	floors, err := r.clusterFloors(ctx, cluster)
+	if err != nil {
 		return authn.PQPolicy{}, "", err
 	}
-	policy, err := proxyTLSFloorSpecPolicy(floor)
-	image, _, _ := unstructured.NestedString(floor.Object, "spec", "image")
-	return policy, image, err
-}
-
-func (r *ClusterReconciler) legacyProxyTLSFloorPolicy(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (authn.PQPolicy, error) {
 	var best authn.PQPolicy
-	legacy := &unstructured.Unstructured{}
-	legacy.SetGroupVersionKind(legacyProxyTLSFloorGVK)
-	err := r.Client.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: legacyProxyTLSFloorName(cluster)}, legacy)
-	if err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-		return authn.PQPolicy{}, err
-	}
-	if err == nil {
-		policy, perr := proxyTLSFloorSpecPolicy(legacy)
-		if perr != nil {
-			return authn.PQPolicy{}, perr
+	var image string
+	for _, floor := range floors {
+		policy, err := proxyTLSFloorSpecPolicy(floor)
+		if err != nil {
+			return authn.PQPolicy{}, "", err
 		}
 		best = strongestProxyTLSPolicy(best, policy)
-	}
-	cm := &corev1.ConfigMap{}
-	err = r.Client.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: legacyProxyTLSFloorName(cluster)}, cm)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return authn.PQPolicy{}, err
-	}
-	if err == nil && cm.Labels["app"] == proxyTLSFloorApp {
-		policy, perr := authn.ParsePQPolicy(cm.Data["profile"], cm.Data["requirePQ"])
-		if perr != nil {
-			return authn.PQPolicy{}, perr
+		if floor.GetName() == proxyTLSFloorName(cluster) {
+			image, _, _ = unstructured.NestedString(floor.Object, "spec", "image")
 		}
-		best = strongestProxyTLSPolicy(best, policy)
 	}
-	return best, nil
+	return best, image, nil
 }
 
 func lfsProxyImageFor(cluster *kafscalev1.KafscaleCluster) string {
@@ -319,7 +340,7 @@ func lfsProxyServiceNames(cluster *kafscalev1.KafscaleCluster) []string {
 
 func protectedFloorFields(floor *unstructured.Unstructured) map[string]any {
 	fields := map[string]any{}
-	for _, key := range []string{"namespace", "image", "serviceType", "ports", "services"} {
+	for _, key := range []string{"namespace", "image", "serviceType", "ports", "services", "secrets", "serviceAnnotations"} {
 		value, _, _ := unstructured.NestedFieldNoCopy(floor.Object, "spec", key)
 		fields[key] = value
 	}
@@ -377,7 +398,6 @@ func (r *ClusterReconciler) applyProxyTLSFloor(ctx context.Context, cluster *kaf
 				return err
 			}
 		}
-		desiredAnnotations[proxyTLSAllowDowngradeAnnotation] = "true"
 	}
 	desired.SetResourceVersion(floor.GetResourceVersion())
 	desired.SetAnnotations(desiredAnnotations)
@@ -394,12 +414,17 @@ func fillProxyTLSFloor(floor *unstructured.Unstructured, cluster *kafscalev1.Kaf
 	}
 	labels["app"] = proxyTLSFloorApp
 	labels["cluster"] = proxyTLSFloorLabel(cluster)
+	labels[proxyClusterNamespaceLabel] = proxyTLSFloorNamespaceLabel(cluster)
+	if release := os.Getenv(proxyOperatorReleaseEnv); release != "" {
+		labels[proxyOperatorReleaseLabel] = release
+	}
 	floor.SetLabels(labels)
 	annotations := floor.GetAnnotations()
 	if annotations == nil {
 		annotations = map[string]string{}
 	}
-	annotations["kafscale.io/cluster"] = cluster.Name
+	annotations[proxyClusterAnnotation] = cluster.Name
+	annotations[proxyClusterNamespaceAnnotation] = cluster.Namespace
 	floor.SetAnnotations(annotations)
 	_ = unstructured.SetNestedField(floor.Object, proxyNamespace(cluster), "spec", "namespace")
 	_ = unstructured.SetNestedField(floor.Object, policy.Profile, "spec", "profile")
@@ -408,6 +433,22 @@ func fillProxyTLSFloor(floor *unstructured.Unstructured, cluster *kafscalev1.Kaf
 	_ = unstructured.SetNestedField(floor.Object, string(parseServiceType(cluster.Spec.LfsProxy.Service.Type)), "spec", "serviceType")
 	_ = unstructured.SetNestedStringSlice(floor.Object, lfsProxyTargetPorts(cluster), "spec", "ports")
 	_ = unstructured.SetNestedStringSlice(floor.Object, lfsProxyServiceNames(cluster), "spec", "services")
+	_ = unstructured.SetNestedStringSlice(floor.Object, lfsProxySecretNames(cluster), "spec", "secrets")
+	_ = unstructured.SetNestedStringMap(floor.Object, copyStringMap(cluster.Spec.LfsProxy.Service.Annotations), "spec", "serviceAnnotations")
+}
+
+func lfsProxySecretNames(cluster *kafscalev1.KafscaleCluster) []string {
+	refs := []string{cluster.Spec.Security.IdentitySecretRef, cluster.Spec.Security.TLSSecretRef, cluster.Spec.Security.ACLSecretRef, cluster.Spec.S3.CredentialsSecretRef, cluster.Spec.LfsProxy.HTTP.APIKeySecretRef}
+	names := []string{}
+	seen := map[string]bool{}
+	for _, ref := range refs {
+		if ref = strings.TrimSpace(ref); ref != "" && !seen[ref] {
+			seen[ref] = true
+			names = append(names, ref)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 func (r *ClusterReconciler) resolveProxyTLSPolicy(ctx context.Context, cluster *kafscalev1.KafscaleCluster, liveEnv []corev1.EnvVar, liveAnn string) (authn.PQPolicy, bool, error) {
@@ -419,11 +460,7 @@ func (r *ClusterReconciler) resolveProxyTLSPolicy(ctx context.Context, cluster *
 	if err != nil {
 		return authn.PQPolicy{}, false, err
 	}
-	legacy, err := r.legacyProxyTLSFloorPolicy(ctx, cluster)
-	if err != nil {
-		return authn.PQPolicy{}, false, err
-	}
-	held := strongestProxyTLSPolicy(floor, legacy, proxyTLSEnvPolicy(liveEnv))
+	held := strongestProxyTLSPolicy(floor, proxyTLSEnvPolicy(liveEnv))
 	if parsed, ok := parseProxyTLSPolicyAnnotation(liveAnn); ok {
 		held = strongestProxyTLSPolicy(held, parsed)
 	}

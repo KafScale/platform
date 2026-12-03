@@ -18,17 +18,16 @@ package operator
 import (
 	"context"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -38,13 +37,62 @@ const (
 	proxyNamespaceCondition      = "ProxyNamespaceIsolated"
 	proxyNamespaceRiskReason     = "ProxyNamespaceNotIsolated"
 	proxyNamespaceSharedReason   = "ProxyNamespaceSharedAccepted"
+	proxyNamespaceDeniedReason   = "ProxyNamespaceNotAllowed"
+	proxyObjectForeignReason     = "ProxyObjectForeign"
+	proxyCRDOutdatedReason       = "KafscaleClusterCRDOutdated"
+	proxyCheckFailedReason       = "ProxyNamespaceCheckFailed"
 	proxyClusterLabel            = "kafscale.io/cluster"
 	proxyClusterNamespaceLabel   = "kafscale.io/cluster-namespace"
+	proxyForAnnotation           = "kafscale.io/proxy-for"
+	proxyCleanupFinalizer        = "kafscale.io/proxy-cleanup"
 	proxyOperatorServiceAccount  = "POD_SERVICE_ACCOUNT"
 	proxyOperatorNamespaceEnvKey = "POD_NAMESPACE"
 )
 
+type foreignProxyObjectError struct {
+	kind, namespace, name string
+}
+
+func (e *foreignProxyObjectError) Error() string {
+	return fmt.Sprintf("%s %s/%s exists and this cluster does not own it, so the operator refuses to adopt it", e.kind, e.namespace, e.name)
+}
+
+func proxyObjectKind(obj client.Object) string {
+	switch obj.(type) {
+	case *appsv1.Deployment:
+		return "Deployment"
+	case *corev1.Service:
+		return "Service"
+	}
+	return "object"
+}
+
+func (r *ClusterReconciler) adoptable(cluster *kafscalev1.KafscaleCluster, obj client.Object) error {
+	if obj.GetResourceVersion() == "" {
+		return nil
+	}
+	foreign := &foreignProxyObjectError{kind: proxyObjectKind(obj), namespace: obj.GetNamespace(), name: obj.GetName()}
+	if obj.GetNamespace() == cluster.Namespace {
+		ref := metav1.GetControllerOf(obj)
+		if ref != nil && ref.UID != cluster.UID {
+			return foreign
+		}
+		if ref == nil && proxyTLSGuardEnabled() {
+			return foreign
+		}
+		return nil
+	}
+	labels := obj.GetLabels()
+	if labels[proxyClusterLabel] != cluster.Name || labels[proxyClusterNamespaceLabel] != cluster.Namespace {
+		return foreign
+	}
+	return nil
+}
+
 func (r *ClusterReconciler) ownProxyObject(cluster *kafscalev1.KafscaleCluster, obj client.Object) error {
+	if err := r.adoptable(cluster, obj); err != nil {
+		return err
+	}
 	if obj.GetNamespace() == cluster.Namespace {
 		return controllerutil.SetControllerReference(cluster, obj, r.Scheme)
 	}
@@ -58,31 +106,43 @@ func (r *ClusterReconciler) ownProxyObject(cluster *kafscalev1.KafscaleCluster, 
 	return nil
 }
 
-func (r *ClusterReconciler) cleanupProxyObjects(ctx context.Context, key client.ObjectKey) error {
-	selector := client.MatchingLabels{proxyClusterLabel: key.Name, proxyClusterNamespaceLabel: key.Namespace}
-	deployments := &appsv1.DeploymentList{}
-	if err := r.Client.List(ctx, deployments, selector); err != nil {
-		return err
-	}
-	for i := range deployments.Items {
-		if err := r.Client.Delete(ctx, &deployments.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+func (r *ClusterReconciler) preflightProxyObjects(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
+	ns := proxyNamespace(cluster)
+	deploy := &appsv1.Deployment{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: lfsProxyName(cluster)}, deploy); err == nil {
+		if err := r.adoptable(cluster, deploy); err != nil {
 			return err
 		}
-	}
-	services := &corev1.ServiceList{}
-	if err := r.Client.List(ctx, services, selector); err != nil {
+	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	for i := range services.Items {
-		if err := r.Client.Delete(ctx, &services.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+	for _, name := range lfsProxyServiceNames(cluster) {
+		svc := &corev1.Service{}
+		if err := r.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, svc); err == nil {
+			if err := r.adoptable(cluster, svc); err != nil {
+				return err
+			}
+		} else if !apierrors.IsNotFound(err) {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *ClusterReconciler) setFloorAllow(ctx context.Context, cluster *kafscalev1.KafscaleCluster, allow bool) (bool, error) {
-	floor, err := r.loadProxyTLSFloor(ctx, cluster)
+func (r *ClusterReconciler) proxyNamespaceAllowed(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (bool, error) {
+	ns := proxyNamespace(cluster)
+	if ns == cluster.Namespace {
+		return true, nil
+	}
+	namespace := &corev1.Namespace{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: ns}, namespace); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return namespace.DeletionTimestamp.IsZero() && namespace.Annotations[proxyForAnnotation] == cluster.Namespace+"/"+cluster.Name, nil
+}
+
+func (r *ClusterReconciler) setFloorAllowIn(ctx context.Context, namespace string, cluster *kafscalev1.KafscaleCluster, allow bool) (bool, error) {
+	floor, err := r.loadProxyTLSFloorIn(ctx, namespace, cluster)
 	if err != nil || floor == nil {
 		return false, err
 	}
@@ -103,15 +163,25 @@ func (r *ClusterReconciler) setFloorAllow(ctx context.Context, cluster *kafscale
 }
 
 func (r *ClusterReconciler) deleteProxyService(ctx context.Context, cluster *kafscalev1.KafscaleCluster, name string) error {
+	allowed, err := r.proxyNamespaceAllowed(ctx, cluster)
+	if err != nil || !allowed {
+		return err
+	}
 	svc := &corev1.Service{}
-	key := client.ObjectKey{Namespace: proxyNamespace(cluster), Name: name}
-	if err := r.Client.Get(ctx, key, svc); err != nil {
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: name}, svc); err != nil {
 		return client.IgnoreNotFound(err)
 	}
+	if r.adoptable(cluster, svc) != nil {
+		return nil
+	}
+	return r.deleteServiceObject(ctx, cluster, svc, cluster.Spec.Proxy.TLS.PQ.AllowDowngrade)
+}
+
+func (r *ClusterReconciler) deleteServiceObject(ctx context.Context, cluster *kafscalev1.KafscaleCluster, svc *corev1.Service, relax bool) error {
 	relaxed := false
-	if cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
+	if relax {
 		var err error
-		relaxed, err = r.setFloorAllow(ctx, cluster, true)
+		relaxed, err = r.setFloorAllowIn(ctx, svc.Namespace, cluster, true)
 		if err != nil {
 			return err
 		}
@@ -127,194 +197,319 @@ func (r *ClusterReconciler) deleteProxyService(ctx context.Context, cluster *kaf
 	}
 	err := r.Client.Delete(ctx, svc)
 	if relaxed {
-		if _, releaseErr := r.setFloorAllow(ctx, cluster, false); releaseErr != nil && err == nil {
+		if _, releaseErr := r.setFloorAllowIn(ctx, svc.Namespace, cluster, false); releaseErr != nil && err == nil {
 			err = releaseErr
 		}
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
-		if apierrors.IsForbidden(err) && !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
-			return fmt.Errorf("the proxy TLS guard denied deleting Service %s; set spec.proxy.tls.pq.allowDowngrade to true so the operator sets the two allow annotations, then set it back to false: %w", name, err)
+		if apierrors.IsForbidden(err) && !relax {
+			return fmt.Errorf("the proxy TLS guard denied deleting Service %s; set spec.proxy.tls.pq.allowDowngrade to true so the operator sets the two allow annotations, then set it back to false: %w", svc.Name, err)
 		}
 		return err
 	}
-	if cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && r.Recorder != nil {
-		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ProxyServiceDeleted", "Delete", "proxy Service %s deleted under allowDowngrade; set spec.proxy.tls.pq.allowDowngrade back to false", name)
+	if relax && r.Recorder != nil {
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ProxyServiceDeleted", "Delete", "proxy Service %s deleted under allowDowngrade or cleanup", svc.Name)
 	}
 	return nil
 }
 
-func riskyRule(rule rbacv1.PolicyRule) bool {
-	has := func(values []string, wanted ...string) bool {
-		for _, value := range values {
-			if value == "*" {
-				return true
-			}
-			for _, w := range wanted {
-				if value == w {
-					return true
-				}
-			}
-		}
-		return false
+func (r *ClusterReconciler) lowerAndDeleteFloor(ctx context.Context, floor *unstructured.Unstructured) error {
+	annotations := floor.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
 	}
-	write := has(rule.Verbs, "create", "update", "patch") && has(rule.Resources, "pods", "services", "endpoints", "endpointslices")
-	read := has(rule.Verbs, "get", "list") && has(rule.Resources, "secrets")
-	return write || read
+	annotations[proxyTLSAllowDowngradeAnnotation] = "true"
+	floor.SetAnnotations(annotations)
+	if err := r.Client.Update(ctx, floor); err != nil {
+		return err
+	}
+	_ = unstructured.SetNestedField(floor.Object, "", "spec", "profile")
+	_ = unstructured.SetNestedField(floor.Object, false, "spec", "requirePQ")
+	if err := r.Client.Update(ctx, floor); err != nil {
+		return err
+	}
+	return client.IgnoreNotFound(r.Client.Delete(ctx, floor))
 }
 
-func (r *ClusterReconciler) trustedProxyNamespaceSubject(subject rbacv1.Subject) bool {
-	full := subject.Name
-	if subject.Kind == rbacv1.ServiceAccountKind {
-		full = fmt.Sprintf("system:serviceaccount:%s:%s", subject.Namespace, subject.Name)
-		if subject.Namespace == "kube-system" {
-			return true
+func (r *ClusterReconciler) deleteOwnedProxyObjects(ctx context.Context, cluster *kafscalev1.KafscaleCluster, objs []client.Object) error {
+	for _, obj := range objs {
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
 		}
-		operator := fmt.Sprintf("system:serviceaccount:%s:%s", os.Getenv(proxyOperatorNamespaceEnvKey), os.Getenv(proxyOperatorServiceAccount))
-		if full == operator {
-			return true
+		if ref := metav1.GetControllerOf(obj); obj.GetNamespace() == cluster.Namespace && (ref == nil || ref.UID != cluster.UID) {
+			continue
+		}
+		if r.adoptable(cluster, obj) != nil {
+			continue
+		}
+		if svc, ok := obj.(*corev1.Service); ok {
+			if err := r.deleteServiceObject(ctx, cluster, svc, true); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := r.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			return err
 		}
 	}
-	return subject.Kind != rbacv1.ServiceAccountKind && strings.HasPrefix(full, "system:")
+	return nil
 }
 
-func (r *ClusterReconciler) proxyNamespaceRisks(ctx context.Context, cluster *kafscalev1.KafscaleCluster) ([]string, error) {
+func (r *ClusterReconciler) removeProxyOutside(ctx context.Context, cluster *kafscalev1.KafscaleCluster, keep string) error {
+	selector := client.MatchingLabels{proxyClusterLabel: cluster.Name, proxyClusterNamespaceLabel: cluster.Namespace}
+	services := &corev1.ServiceList{}
+	if err := r.Client.List(ctx, services, selector); err != nil {
+		return err
+	}
+	for i := range services.Items {
+		if svc := &services.Items[i]; svc.Namespace != keep {
+			if err := r.deleteServiceObject(ctx, cluster, svc, true); err != nil {
+				return err
+			}
+		}
+	}
+	deployments := &appsv1.DeploymentList{}
+	if err := r.Client.List(ctx, deployments, selector); err != nil {
+		return err
+	}
+	for i := range deployments.Items {
+		if deploy := &deployments.Items[i]; deploy.Namespace != keep {
+			if err := r.Client.Delete(ctx, deploy); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+	if keep != cluster.Namespace {
+		var local []client.Object
+		for _, name := range lfsProxyServiceNames(cluster) {
+			local = append(local, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: name}})
+		}
+		local = append(local, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: lfsProxyName(cluster)}})
+		if err := r.deleteOwnedProxyObjects(ctx, cluster, local); err != nil {
+			return err
+		}
+	}
+	if !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
+		return nil
+	}
+	floors, err := r.clusterFloors(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	for _, floor := range floors {
+		if namespace, _, _ := unstructured.NestedString(floor.Object, "spec", "namespace"); namespace != keep {
+			if err := r.lowerAndDeleteFloor(ctx, floor); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *ClusterReconciler) cleanupProxyObjects(ctx context.Context, key client.ObjectKey) error {
+	return r.removeProxyOutside(ctx, &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}, "")
+}
+
+func (r *ClusterReconciler) finalizeProxy(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
+	if !controllerutil.ContainsFinalizer(cluster, proxyCleanupFinalizer) {
+		return nil
+	}
+	if err := r.removeProxyOutside(ctx, cluster, ""); err != nil {
+		return err
+	}
+	patch := client.MergeFrom(cluster.DeepCopy())
+	controllerutil.RemoveFinalizer(cluster, proxyCleanupFinalizer)
+	return client.IgnoreNotFound(r.Client.Patch(ctx, cluster, patch))
+}
+
+func (r *ClusterReconciler) settleProxyPlacement(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
 	ns := proxyNamespace(cluster)
-	var risks []string
-	if ns == cluster.Namespace {
-		risks = append(risks, fmt.Sprintf("the proxy runs in the broker namespace %s; set spec.lfsProxy.namespace to a dedicated namespace", ns))
-	}
-	type binding struct {
-		kind, name string
-		namespace  string
-		ref        rbacv1.RoleRef
-		subjects   []rbacv1.Subject
-	}
-	var bindings []binding
-	roleBindings := &rbacv1.RoleBindingList{}
-	if err := r.Client.List(ctx, roleBindings, client.InNamespace(ns)); err != nil {
-		return nil, err
-	}
-	for _, rb := range roleBindings.Items {
-		bindings = append(bindings, binding{"RoleBinding", rb.Name, rb.Namespace, rb.RoleRef, rb.Subjects})
-	}
-	clusterBindings := &rbacv1.ClusterRoleBindingList{}
-	if err := r.Client.List(ctx, clusterBindings); err != nil {
-		return nil, err
-	}
-	for _, crb := range clusterBindings.Items {
-		bindings = append(bindings, binding{"ClusterRoleBinding", crb.Name, "", crb.RoleRef, crb.Subjects})
-	}
-	for _, b := range bindings {
-		if b.ref.Name == "cluster-admin" {
-			continue
+	if cluster.Spec.LfsProxy.Enabled && (ns != cluster.Namespace || proxyTLSGuardEnabled()) && !controllerutil.ContainsFinalizer(cluster, proxyCleanupFinalizer) {
+		updated := cluster.DeepCopy()
+		controllerutil.AddFinalizer(updated, proxyCleanupFinalizer)
+		if err := r.Client.Patch(ctx, updated, client.MergeFrom(cluster)); err != nil {
+			return err
 		}
-		var rules []rbacv1.PolicyRule
-		if b.ref.Kind == "Role" {
-			role := &rbacv1.Role{}
-			if err := r.Client.Get(ctx, client.ObjectKey{Namespace: ns, Name: b.ref.Name}, role); err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return nil, err
-			}
-			rules = role.Rules
-		} else {
-			role := &rbacv1.ClusterRole{}
-			if err := r.Client.Get(ctx, client.ObjectKey{Name: b.ref.Name}, role); err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return nil, err
-			}
-			rules = role.Rules
-		}
-		risky := false
-		for _, rule := range rules {
-			if riskyRule(rule) {
-				risky = true
-				break
-			}
-		}
-		if !risky {
-			continue
-		}
-		for _, subject := range b.subjects {
-			if !r.trustedProxyNamespaceSubject(subject) {
-				risks = append(risks, fmt.Sprintf("%s %s grants %s to %s %s", b.kind, b.name, b.ref.Name, subject.Kind, subject.Name))
-			}
-		}
+		cluster.Finalizers = updated.Finalizers
+		cluster.ResourceVersion = updated.ResourceVersion
 	}
-	pods := &corev1.PodList{}
-	if err := r.Client.List(ctx, pods, client.InNamespace(ns), client.MatchingLabels(lfsProxyLabels(cluster))); err != nil {
-		return nil, err
-	}
-	for _, pod := range pods.Items {
-		owned := false
-		for _, ref := range pod.OwnerReferences {
-			if ref.Kind == "ReplicaSet" {
-				owned = true
-			}
-		}
-		if !owned {
-			risks = append(risks, fmt.Sprintf("Pod %s carries the proxy labels but no ReplicaSet manages it", pod.Name))
-		}
-	}
-	sort.Strings(risks)
-	return risks, nil
+	return r.removeProxyOutside(ctx, cluster, ns)
 }
 
-func (r *ClusterReconciler) reconcileProxyNamespace(ctx context.Context, cluster *kafscalev1.KafscaleCluster) {
+func (r *ClusterReconciler) refuseForeign(cluster *kafscalev1.KafscaleCluster, foreign *foreignProxyObjectError) {
+	r.setProxyNamespaceCondition(cluster, metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyObjectForeignReason, Message: foreign.Error()})
+}
+
+func trustedProxyScope(cluster *kafscalev1.KafscaleCluster) IsolationScope {
+	scope := IsolationScope{
+		Namespace:       proxyNamespace(cluster),
+		OperatorUser:    operatorUserFromEnv(),
+		TrustedSubjects: trustedSubjectsFromEnv(),
+		Deployment:      lfsProxyName(cluster),
+		PodLabels:       lfsProxyLabels(cluster),
+		Services:        lfsProxyServiceNames(cluster),
+	}
+	if scope.Namespace == cluster.Namespace {
+		scope.BrokerNamespaces = []string{cluster.Namespace}
+	}
+	return scope
+}
+
+func (r *ClusterReconciler) sweepProxyEndpointSlices(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
+	foreign, err := ForeignEndpointSlices(ctx, r.Client, proxyNamespace(cluster), lfsProxyServiceNames(cluster))
+	if err != nil {
+		return err
+	}
+	for i := range foreign {
+		if err := r.Client.Delete(ctx, &foreign[i]); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if r.Recorder != nil {
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, "ProxyEndpointSliceDeleted", "Sweep", "deleted EndpointSlice %s of a proxy Service, which the Kubernetes endpoint controllers do not manage", foreign[i].Name)
+		}
+	}
+	return nil
+}
+
+func (r *ClusterReconciler) kafscaleClusterCRDCurrent(ctx context.Context) (bool, error) {
+	crd := &unstructured.Unstructured{}
+	crd.SetGroupVersionKind(floorCRDGVK)
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: kafscaleClusterCRDName}, crd); err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return crdServesProxyNamespace(crd), nil
+}
+
+func crdServesProxyNamespace(crd *unstructured.Unstructured) bool {
+	versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+	for _, entry := range versions {
+		version, _ := entry.(map[string]any)
+		if _, found, _ := unstructured.NestedMap(version, "schema", "openAPIV3Schema", "properties", "spec", "properties", "lfsProxy", "properties", "namespace"); found {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ClusterReconciler) isolationCondition(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (metav1.Condition, bool, bool) {
 	if !proxyTLSGuardEnabled() {
-		meta.RemoveStatusCondition(&cluster.Status.Conditions, proxyNamespaceCondition)
-		return
+		return metav1.Condition{}, false, true
 	}
 	policy, _, err := r.proxyTLSFloorPolicy(ctx, cluster)
 	if err != nil {
-		return
+		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
 	}
 	if spec, specErr := proxyTLSPolicy(cluster); specErr == nil {
 		policy = strongestProxyTLSPolicy(policy, spec)
 	}
 	if !policy.Enforced() {
-		meta.RemoveStatusCondition(&cluster.Status.Conditions, proxyNamespaceCondition)
-		return
+		return metav1.Condition{}, false, true
 	}
-	logger := ctrl.LoggerFrom(ctx).WithValues("cluster", cluster.Name, "namespace", proxyNamespace(cluster))
-	condition := metav1.Condition{Type: proxyNamespaceCondition, ObservedGeneration: cluster.Generation, LastTransitionTime: metav1.Now()}
-	risks, err := r.proxyNamespaceRisks(ctx, cluster)
+	if err := r.sweepProxyEndpointSlices(ctx, cluster); err != nil {
+		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
+	}
+	current, err := r.kafscaleClusterCRDCurrent(ctx)
+	if err != nil {
+		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
+	}
+	if !current {
+		return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyCRDOutdatedReason, Message: "the served KafscaleCluster CRD has no spec.lfsProxy.namespace, so the field would be pruned; run the chart hook Job to apply the current CRD"}, true, false
+	}
+	risks, err := NamespaceRisks(ctx, r.Client, trustedProxyScope(cluster))
 	switch {
 	case err != nil:
-		logger.Error(err, "could not check the proxy namespace isolation")
-		condition.Status = metav1.ConditionUnknown
-		condition.Reason = "ProxyNamespaceCheckFailed"
-		condition.Message = err.Error()
+		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
 	case len(risks) == 0:
-		condition.Status = metav1.ConditionTrue
-		condition.Reason = "ProxyNamespaceIsolated"
-		condition.Message = "no non-admin subject can create or update pods, services, endpoints or endpointslices, or read secrets in the proxy namespace"
+		return metav1.Condition{Status: metav1.ConditionTrue, Reason: "ProxyNamespaceIsolated", Message: "no non-admin subject can write pods, workloads, services, endpoints or endpointslices, run exec in them, or read secrets in the proxy namespace"}, true, true
 	case cluster.Spec.LfsProxy.AllowSharedNamespace:
-		condition.Status = metav1.ConditionTrue
-		condition.Reason = proxyNamespaceSharedReason
-		condition.Message = "spec.lfsProxy.allowSharedNamespace accepts: " + strings.Join(risks, "; ")
-		logger.Info("WARNING: the proxy namespace is not isolated and spec.lfsProxy.allowSharedNamespace accepts that", "risks", risks)
-	default:
-		condition.Status = metav1.ConditionFalse
-		condition.Reason = proxyNamespaceRiskReason
-		condition.Message = strings.Join(risks, "; ")
-		logger.Info("WARNING: the proxy namespace is not isolated", "risks", risks)
+		return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyNamespaceSharedReason, Message: "spec.lfsProxy.allowSharedNamespace accepts: " + strings.Join(risks, "; ")}, true, true
 	}
+	return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyNamespaceRiskReason, Message: strings.Join(risks, "; ")}, true, false
+}
+
+func (r *ClusterReconciler) setProxyNamespaceCondition(cluster *kafscalev1.KafscaleCluster, condition metav1.Condition) {
+	condition.Type = proxyNamespaceCondition
+	condition.ObservedGeneration = cluster.Generation
+	condition.LastTransitionTime = metav1.Now()
 	previous := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
 	changed := previous == nil || previous.Status != condition.Status || previous.Message != condition.Message
 	meta.SetStatusCondition(&cluster.Status.Conditions, condition)
-	if changed && r.Recorder != nil && (condition.Status == metav1.ConditionFalse || condition.Reason == proxyNamespaceSharedReason) {
+	if changed && r.Recorder != nil && condition.Status != metav1.ConditionTrue {
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, condition.Reason, "Reconcile", "%s", condition.Message)
 	}
 }
 
+func (r *ClusterReconciler) proxyNamespaceGate(ctx context.Context, cluster *kafscalev1.KafscaleCluster) bool {
+	logger := ctrl.LoggerFrom(ctx).WithValues("cluster", cluster.Name, "namespace", proxyNamespace(cluster))
+	allowed, err := r.proxyNamespaceAllowed(ctx, cluster)
+	var condition metav1.Condition
+	var set, ok bool
+	switch {
+	case err != nil:
+		condition, set, ok = metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
+	case !allowed:
+		condition, set, ok = metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyNamespaceDeniedReason, Message: fmt.Sprintf("the namespace %s carries no annotation %s=%s/%s, so the operator writes nothing there; an administrator must annotate the Namespace", proxyNamespace(cluster), proxyForAnnotation, cluster.Namespace, cluster.Name)}, true, false
+	default:
+		condition, set, ok = r.isolationCondition(ctx, cluster)
+	}
+	if !set {
+		meta.RemoveStatusCondition(&cluster.Status.Conditions, proxyNamespaceCondition)
+		return true
+	}
+	if condition.Status != metav1.ConditionTrue {
+		logger.Info("WARNING: the proxy namespace check did not pass", "reason", condition.Reason, "message", condition.Message)
+	}
+	r.setProxyNamespaceCondition(cluster, condition)
+	return ok
+}
+
+func (r *ClusterReconciler) syncProxyProtectedIPs(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
+	floor, err := r.loadProxyTLSFloor(ctx, cluster)
+	if err != nil || floor == nil {
+		return err
+	}
+	seen := map[string]bool{}
+	ips := []string{}
+	for _, name := range lfsProxyServiceNames(cluster) {
+		svc := &corev1.Service{}
+		if err := r.Client.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: name}, svc); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		found := append([]string(nil), svc.Spec.ClusterIPs...)
+		for _, ingress := range svc.Status.LoadBalancer.Ingress {
+			if ingress.IP != "" {
+				found = append(found, ingress.IP)
+			}
+		}
+		for _, ip := range found {
+			if ip != "" && ip != corev1.ClusterIPNone && !seen[ip] {
+				seen[ip] = true
+				ips = append(ips, ip)
+			}
+		}
+	}
+	sort.Strings(ips)
+	current, _, _ := unstructured.NestedStringSlice(floor.Object, "spec", "protectedIPs")
+	if len(current) == len(ips) && (len(ips) == 0 || strings.Join(current, ",") == strings.Join(ips, ",")) {
+		return nil
+	}
+	_ = unstructured.SetNestedStringSlice(floor.Object, ips, "spec", "protectedIPs")
+	return r.Client.Update(ctx, floor)
+}
+
 func proxyNamespaceNotReady(cluster *kafscalev1.KafscaleCluster) (string, bool) {
 	condition := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
-	if condition != nil && condition.Status == metav1.ConditionFalse {
-		return condition.Message, true
+	if condition == nil || condition.Status == metav1.ConditionTrue || condition.Reason == proxyNamespaceSharedReason {
+		return "", false
 	}
-	return "", false
+	return condition.Message, true
 }

@@ -17,14 +17,17 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
@@ -44,8 +47,28 @@ var lfsProxyImage = getEnv("LFS_PROXY_IMAGE", defaultLfsProxyImage)
 var lfsProxyImagePullPolicy = getEnv("LFS_PROXY_IMAGE_PULL_POLICY", defaultLfsProxyImagePullPolicy)
 
 func (r *ClusterReconciler) reconcileLfsProxyResources(ctx context.Context, cluster *kafscalev1.KafscaleCluster, endpoints []string) error {
+	if err := r.settleProxyPlacement(ctx, cluster); err != nil {
+		return err
+	}
 	if !cluster.Spec.LfsProxy.Enabled {
+		meta.RemoveStatusCondition(&cluster.Status.Conditions, proxyNamespaceCondition)
 		return r.deleteLfsProxyResources(ctx, cluster)
+	}
+	if !r.proxyNamespaceGate(ctx, cluster) {
+		return nil
+	}
+	err := r.writeLfsProxy(ctx, cluster, endpoints)
+	var foreign *foreignProxyObjectError
+	if errors.As(err, &foreign) {
+		r.refuseForeign(cluster, foreign)
+		return nil
+	}
+	return err
+}
+
+func (r *ClusterReconciler) writeLfsProxy(ctx context.Context, cluster *kafscalev1.KafscaleCluster, endpoints []string) error {
+	if err := r.preflightProxyObjects(ctx, cluster); err != nil {
+		return err
 	}
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, endpoints); err != nil {
 		return err
@@ -54,13 +77,13 @@ func (r *ClusterReconciler) reconcileLfsProxyResources(ctx context.Context, clus
 		return err
 	}
 	if lfsProxyMetricsEnabled(cluster.Spec.LfsProxy) {
-		err := r.reconcileLfsProxyMetricsService(ctx, cluster)
-		r.reconcileProxyNamespace(ctx, cluster)
+		if err := r.reconcileLfsProxyMetricsService(ctx, cluster); err != nil {
+			return err
+		}
+	} else if err := r.deleteLfsProxyMetricsService(ctx, cluster); err != nil {
 		return err
 	}
-	err := r.deleteLfsProxyMetricsService(ctx, cluster)
-	r.reconcileProxyNamespace(ctx, cluster)
-	return err
+	return r.syncProxyProtectedIPs(ctx, cluster)
 }
 
 func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, cluster *kafscalev1.KafscaleCluster, endpoints []string) error {
@@ -164,11 +187,19 @@ func (r *ClusterReconciler) reconcileLfsProxyMetricsService(ctx context.Context,
 }
 
 func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
-	deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
-		Name:      lfsProxyName(cluster),
-		Namespace: proxyNamespace(cluster),
-	}}
-	if err := r.Client.Delete(ctx, deploy); err != nil && !apierrors.IsNotFound(err) {
+	allowed, err := r.proxyNamespaceAllowed(ctx, cluster)
+	if err != nil || !allowed {
+		return err
+	}
+	deploy := &appsv1.Deployment{}
+	switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyName(cluster)}, deploy); {
+	case err == nil:
+		if r.adoptable(cluster, deploy) == nil {
+			if err := r.Client.Delete(ctx, deploy); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	case !apierrors.IsNotFound(err):
 		return err
 	}
 	if err := r.deleteProxyService(ctx, cluster, lfsProxyMetricsName(cluster)); err != nil {
