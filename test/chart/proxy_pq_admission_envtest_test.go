@@ -344,6 +344,7 @@ func TestProxyPQAdmissionPodsServicesAndFloor(t *testing.T) {
 	assertAdmitted(t, "a Service type change with both annotations", mutateService(func(s *unstructured.Unstructured) {
 		_ = unstructured.SetNestedField(s.Object, "ClusterIP", "spec", "type")
 	}))
+	assertAdmitted(t, "deleting the proxy Service with both annotations", p.c.Delete(ctx, p.get(serviceGVK, admissionNamespace, service.GetName())))
 	assertAdmitted(t, "lowering the annotated floor", p.setFloor(func(f *unstructured.Unstructured) {
 		_ = unstructured.SetNestedField(f.Object, "", "spec", "profile")
 	}))

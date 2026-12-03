@@ -41,6 +41,8 @@ type proxyTLSKind struct {
 
 func (k *proxyTLSKind) deployment() string { return k.release + "-kafscale-proxy" }
 
+func (k *proxyTLSKind) service() string { return k.deployment() }
+
 func (k *proxyTLSKind) floor() string { return k.ns + "." + k.release }
 
 func (k *proxyTLSKind) asMasters(args ...string) string {
@@ -68,6 +70,14 @@ func (k *proxyTLSKind) lowerAndDeleteFloor() {
 	k.annotateFloor()
 	k.asMasters("patch", "clusterproxytlsfloor", k.floor(), "--type", "merge", "-p", `{"spec":{"profile":""}}`)
 	k.asMasters("delete", "clusterproxytlsfloor", k.floor())
+}
+
+func (k *proxyTLSKind) uninstallKeepingFloor() {
+	k.t.Helper()
+	k.annotateFloor()
+	k.must("kubectl", "-n", k.ns, "annotate", "service", k.service(), "kafscale.io/pq-allow-downgrade=true")
+	k.must("helm", "uninstall", k.release, "--namespace", k.ns)
+	k.clearFloorAllow()
 }
 
 func (k *proxyTLSKind) weakerProxyPod(name, profile string) string {
@@ -382,7 +392,7 @@ spec:
 	})
 	t.Run("uninstall and reinstall", func(t *testing.T) {
 		k.t = t
-		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
+		k.uninstallKeepingFloor()
 		if out, err := k.kubectl("get", "clusterproxytlsfloor", k.floor()); err != nil {
 			t.Fatalf("uninstall removed the floor:\n%s", out)
 		}
@@ -391,7 +401,7 @@ spec:
 		k.mustHelm("install", strict)
 		k.expectState("reinstall", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
 		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
-		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
+		k.uninstallKeepingFloor()
 		k.lowerAndDeleteFloor()
 		out, err = k.helm("install", strict)
 		k.denied("install with a binding and no floor", out, err, "exists but the ClusterProxyTLSFloor")
