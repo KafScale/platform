@@ -56,8 +56,8 @@ func TestReconcileHoldsTheClusterNotReadyInASharedProxyNamespace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.RequeueAfter <= 0 || result.RequeueAfter > proxyNotReadyRequeue {
-		t.Fatal("a cluster held not ready must be rechecked on a timer", result)
+	if result.RequeueAfter != proxyNotReadyRequeue {
+		t.Fatal("a cluster held not ready with no snapshot recheck must be retried after 30s", result)
 	}
 	var live = cluster.DeepCopy()
 	if err := c.Get(context.Background(), req.NamespacedName, live); err != nil {

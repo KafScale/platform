@@ -135,6 +135,18 @@ func TestProxyPQAdmissionDeployment(t *testing.T) {
 	assertDeniedWith(t, "a recreate with stripped pod template labels", p.c.Create(ctx, unlabelledTemplate), "pod template must keep the labels")
 	assertAdmitted(t, "the chart Deployment again", p.c.Create(ctx, deployment.DeepCopy()))
 
+	proxyLabels := map[string]string{"app.kubernetes.io/instance": admissionRelease, "app.kubernetes.io/component": "proxy"}
+	renamedLower := renderDocs(t, "templates/proxy-deployment.yaml", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "fullnameOverride=other")[0]
+	renamedLower.SetNamespace(admissionNamespace)
+	assertAdmitted(t, "a renamed Deployment with lower values", p.c.Create(ctx, renamedLower.DeepCopy()))
+	assertDenied(t, "a weaker Pod with the release labels after a renamed Deployment", p.c.Create(ctx, podFromTemplate(t, renamedLower, "weaker-renamed", proxyLabels)))
+	assertAdmitted(t, "deleting the renamed Deployment", p.c.Delete(ctx, renamedLower))
+	renamedOff := renderDocs(t, "templates/proxy-deployment.yaml", "--set", "fullnameOverride=other")[0]
+	renamedOff.SetNamespace(admissionNamespace)
+	assertAdmitted(t, "a renamed Deployment with the policy off", p.c.Create(ctx, renamedOff.DeepCopy()))
+	assertDenied(t, "a weaker Pod with the release labels after a renamed Deployment with the policy off", p.c.Create(ctx, podFromTemplate(t, renamedOff, "weaker-renamed-off", proxyLabels)))
+	assertAdmitted(t, "deleting the renamed Deployment with the policy off", p.c.Delete(ctx, renamedOff))
+
 	other := weaker.DeepCopy()
 	other.SetNamespace("other")
 	p.namespace("other")

@@ -416,7 +416,8 @@ func TestNotReadyRequeueDelay(t *testing.T) {
 	for _, tc := range []struct{ in, want time.Duration }{
 		{0, proxyNotReadyRequeue},
 		{-time.Second, proxyNotReadyRequeue},
-		{time.Hour, proxyNotReadyRequeue},
+		{time.Minute, time.Minute},
+		{time.Hour, time.Hour},
 		{proxyAddressRequeue, proxyAddressRequeue},
 		{proxyNotReadyRequeue, proxyNotReadyRequeue},
 	} {

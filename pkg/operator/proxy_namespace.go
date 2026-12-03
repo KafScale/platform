@@ -508,7 +508,7 @@ func (r *ClusterReconciler) syncProxyProtectedIPs(ctx context.Context, cluster *
 }
 
 func notReadyRequeueDelay(delay time.Duration) time.Duration {
-	if delay <= 0 || delay > proxyNotReadyRequeue {
+	if delay <= 0 {
 		return proxyNotReadyRequeue
 	}
 	return delay

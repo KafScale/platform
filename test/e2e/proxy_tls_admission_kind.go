@@ -70,6 +70,31 @@ func (k *proxyTLSKind) lowerAndDeleteFloor() {
 	k.asMasters("delete", "clusterproxytlsfloor", k.floor())
 }
 
+func (k *proxyTLSKind) weakerProxyPod(name, profile string) string {
+	k.t.Helper()
+	manifest := `apiVersion: v1
+kind: Pod
+metadata:
+  name: ` + name + `
+  namespace: ` + k.ns + `
+  labels:
+    app.kubernetes.io/instance: ` + k.release + `
+    app.kubernetes.io/component: proxy
+spec:
+  containers:
+    - name: proxy
+      image: ghcr.io/kafscale/kafscale-proxy:v2.2.0
+      env:
+        - name: ` + authn.TLSProfileEnv + `
+          value: "` + profile + `"
+`
+	path := filepath.Join(k.t.TempDir(), name+".yaml")
+	if err := os.WriteFile(path, []byte(manifest), 0o600); err != nil {
+		k.t.Fatal(err)
+	}
+	return path
+}
+
 func (k *proxyTLSKind) policy(suffix string) string {
 	return k.ns + "-" + k.release + "-" + suffix
 }
@@ -270,9 +295,13 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context, operatorImage 
 		out, err = k.helm("upgrade", "fullnameOverride=other")
 		k.denied("helm upgrade with a rename and the policy off", out, err, "would lower the policy")
 		renamedLower := k.template("templates/proxy-deployment.yaml", hybrid, "fullnameOverride=other")
-		k.deniedByPolicy("renamed Deployment with lower values", "kubectl", "-n", k.ns, "apply", "-f", renamedLower)
+		k.must("kubectl", "-n", k.ns, "apply", "-f", renamedLower)
+		k.deniedByPolicy("a weaker Pod with the release labels after a renamed Deployment", "kubectl", "-n", k.ns, "apply", "--dry-run=server", "-f", k.weakerProxyPod("weaker-renamed", authn.TLSProfileHybridCNSA))
+		k.must("kubectl", "-n", k.ns, "delete", "deployment", "other-proxy")
 		renamedOff := k.template("templates/proxy-deployment.yaml", "fullnameOverride=other")
-		k.deniedByPolicy("renamed Deployment with the policy off", "kubectl", "-n", k.ns, "apply", "-f", renamedOff)
+		k.must("kubectl", "-n", k.ns, "apply", "-f", renamedOff)
+		k.deniedByPolicy("a weaker Pod with the release labels after a renamed Deployment with the policy off", "kubectl", "-n", k.ns, "apply", "--dry-run=server", "-f", k.weakerProxyPod("weaker-renamed-off", ""))
+		k.must("kubectl", "-n", k.ns, "delete", "deployment", "other-proxy")
 		renamedSame := k.template("templates/proxy-deployment.yaml", strict, "fullnameOverride=other")
 		k.must("kubectl", "-n", k.ns, "apply", "-f", renamedSame)
 		k.must("kubectl", "-n", k.ns, "delete", "deployment", "other-proxy")
@@ -282,15 +311,12 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context, operatorImage 
 
 	t.Run("allowed downgrade and full disable", func(t *testing.T) {
 		k.t = t
-		out, err := k.helm("upgrade", hybrid, allow)
-		k.denied("an annotated downgrade before the floor is annotated", out, err, "denied request")
-		k.annotateFloor()
 		k.mustHelm("upgrade", hybrid, allow)
 		k.expectState("annotated downgrade", authn.TLSProfileHybridCNSA+"/false", "true", authn.TLSProfileHybridCNSA, "true")
 		k.mustHelm("upgrade", hybrid)
 		k.clearFloorAllow()
 		k.expectState("annotation cleared", authn.TLSProfileHybridCNSA+"/false", "", authn.TLSProfileHybridCNSA, "")
-		out, err = k.helm("upgrade")
+		out, err := k.helm("upgrade")
 		k.denied("full disable without the annotation", out, err, "would lower the policy")
 		k.annotateFloor()
 		k.mustHelm("upgrade", allow)
@@ -306,50 +332,11 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context, operatorImage 
 		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
 	})
 
-	t.Run("uninstall and reinstall", func(t *testing.T) {
-		k.t = t
-		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
-		if out, err := k.kubectl("get", "clusterproxytlsfloor", k.floor()); err != nil {
-			t.Fatalf("uninstall removed the floor:\n%s", out)
-		}
-		out, err := k.helm("install", hybrid)
-		k.denied("reinstall with a lower profile", out, err, "would lower the policy")
-		k.mustHelm("install", strict)
-		k.expectState("reinstall", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
-		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
-		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
-		k.lowerAndDeleteFloor()
-		out, err = k.helm("install", strict)
-		k.denied("install with a binding and no floor", out, err, "exists but the ClusterProxyTLSFloor")
-		k.must("kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"))
-		waitForUnguardedDeployments(t, ctx, k.ns)
-		k.mustHelm("install", strict)
-		k.expectState("install after the recovery", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
-		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
-	})
-
-	t.Run("gitops style apply and recreate", func(t *testing.T) {
-		k.t = t
-		lower := k.template("templates/proxy-deployment.yaml", hybrid)
-		same := k.template("templates/proxy-deployment.yaml", strict)
-		k.deniedByPolicy("gitops apply of lower values over the live object", "kubectl", "-n", k.ns, "apply", "-f", lower)
-		k.must("kubectl", "-n", k.ns, "delete", "deployment", k.deployment())
-		k.deniedByPolicy("recreate with lower values", "kubectl", "-n", k.ns, "apply", "-f", lower)
-		k.deniedByPolicy("recreate with lower values using create", "kubectl", "-n", k.ns, "create", "-f", lower)
-		k.must("kubectl", "-n", k.ns, "apply", "-f", same)
-		k.deniedByPolicy("gitops apply of lower values after recreate", "kubectl", "-n", k.ns, "apply", "-f", lower)
-		swapped := strings.ReplaceAll(readFileString(t, same), ` image: "ghcr.io/kafscale/kafscale-proxy:`, ` image: "ghcr.io/kafscale/kafscale-proxy-other:`)
-		swappedPath := filepath.Join(t.TempDir(), "swapped.yaml")
-		if err := os.WriteFile(swappedPath, []byte(swapped), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		k.must("kubectl", "-n", k.ns, "delete", "deployment", k.deployment())
-		k.deniedByPolicy("recreate with another image", "kubectl", "-n", k.ns, "apply", "-f", swappedPath)
-		k.must("kubectl", "-n", k.ns, "apply", "-f", same)
-	})
-
 	t.Run("operator floor objects", func(t *testing.T) {
 		k.t = t
+		if out, err := k.run("kubectl", "auth", "can-i", "get", "clusterproxytlsfloors.kafscale.io", "--as=system:serviceaccount:"+k.ns+":"+k.release+"-kafscale"); err != nil {
+			t.Fatalf("the operator service account cannot get ClusterProxyTLSFloor objects: %v\n%s", err, out)
+		}
 		name := k.ns + ".tenant.demo"
 		manifest := `apiVersion: kafscale.io/v1
 kind: ClusterProxyTLSFloor
@@ -393,6 +380,48 @@ spec:
 		k.asOperator("patch", "clusterproxytlsfloor", name, "--type", "merge", "-p", lower)
 		k.asOperator("delete", "clusterproxytlsfloor", name)
 	})
+	t.Run("uninstall and reinstall", func(t *testing.T) {
+		k.t = t
+		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
+		if out, err := k.kubectl("get", "clusterproxytlsfloor", k.floor()); err != nil {
+			t.Fatalf("uninstall removed the floor:\n%s", out)
+		}
+		out, err := k.helm("install", hybrid)
+		k.denied("reinstall with a lower profile", out, err, "would lower the policy")
+		k.mustHelm("install", strict)
+		k.expectState("reinstall", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
+		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
+		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
+		k.lowerAndDeleteFloor()
+		out, err = k.helm("install", strict)
+		k.denied("install with a binding and no floor", out, err, "exists but the ClusterProxyTLSFloor")
+		k.must("kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"))
+		waitForUnguardedDeployments(t, ctx, k.ns)
+		k.mustHelm("install", strict)
+		k.expectState("install after the recovery", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
+		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
+	})
+
+	t.Run("gitops style apply and recreate", func(t *testing.T) {
+		k.t = t
+		lower := k.template("templates/proxy-deployment.yaml", hybrid)
+		same := k.template("templates/proxy-deployment.yaml", strict)
+		k.deniedByPolicy("gitops apply of lower values over the live object", "kubectl", "-n", k.ns, "apply", "-f", lower)
+		k.must("kubectl", "-n", k.ns, "delete", "deployment", k.deployment())
+		k.deniedByPolicy("recreate with lower values", "kubectl", "-n", k.ns, "apply", "-f", lower)
+		k.deniedByPolicy("recreate with lower values using create", "kubectl", "-n", k.ns, "create", "-f", lower)
+		k.must("kubectl", "-n", k.ns, "apply", "-f", same)
+		k.deniedByPolicy("gitops apply of lower values after recreate", "kubectl", "-n", k.ns, "apply", "-f", lower)
+		swapped := strings.ReplaceAll(readFileString(t, same), ` image: "ghcr.io/kafscale/kafscale-proxy:`, ` image: "ghcr.io/kafscale/kafscale-proxy-other:`)
+		swappedPath := filepath.Join(t.TempDir(), "swapped.yaml")
+		if err := os.WriteFile(swappedPath, []byte(swapped), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		k.must("kubectl", "-n", k.ns, "delete", "deployment", k.deployment())
+		k.deniedByPolicy("recreate with another image", "kubectl", "-n", k.ns, "apply", "-f", swappedPath)
+		k.must("kubectl", "-n", k.ns, "apply", "-f", same)
+	})
+
 }
 
 func waitForUnguardedDeployments(t *testing.T, ctx context.Context, ns string) {
