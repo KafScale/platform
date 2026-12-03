@@ -29,7 +29,7 @@ The security changes are based on PR #332. Alert closure must be checked on
 | go-jose/v4 | 4.1.6 | Iceberg processor |
 | andybalholm/brotli | 1.2.7 | Iceberg processor |
 | fast-xml-parser | 5.12.0 | Node LFS SDK; compatible XML builder 1.3.1 |
-| Go build toolchain | 1.26.11 | Go modules and container builders |
+| Go build toolchain | 1.27.4 | Go modules and container builders |
 | etcd | 3.6.14 | Root/Iceberg modules, managed server and snapshot tools |
 | etcd | 3.5.33 | SQL module and Docker Compose |
 

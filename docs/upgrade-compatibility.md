@@ -441,7 +441,7 @@ still applies. See [issue #297](https://github.com/KafScale/platform/issues/297)
 
 ## Deployment and rollback considerations
 
-- Building from source requires Go 1.26 or newer, as required by the maintained Protobuf reflection library.
+- Building from source requires Go 1.27 or newer. The proxy uses the ML-KEM-1024 key exchange and ML-DSA certificate support that Go 1.27 added to `crypto/tls` and `crypto/x509`.
 
 - Empty groups written by older brokers receive a full retention period from first discovery. Apply the updated KafscaleCluster CRD before setting `spec.config.offsetsRetentionMinutes`; omit it for the seven-day default or set it to `0` to disable automatic expiry.
 
@@ -595,7 +595,7 @@ reclassified by this change.
 
 ### Security dependency updates
 
-Builds use Go 1.26.11. The operator's default managed etcd image is
+Builds use Go 1.27.4. The operator's default managed etcd image is
 `gcr.io/etcd-development/etcd:v3.6.14`, pinned by digest, and snapshot tools
 include etcdctl/etcdutl 3.6.14. Allow pulls from `gcr.io` when using the default.
 An explicit `KAFSCALE_OPERATOR_ETCD_IMAGE` selects the supplied image instead;
