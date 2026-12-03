@@ -347,10 +347,10 @@ func (r *ClusterReconciler) applyProxyTLSFloor(ctx context.Context, cluster *kaf
 		fillProxyTLSFloor(floor, cluster, policy, image)
 		if err := r.Client.Create(ctx, floor); err != nil {
 			if meta.IsNoMatchError(err) {
-				if !policy.Enforced() {
+				if !policy.Enforced() || !proxyTLSGuardEnabled() {
 					return nil
 				}
-				return fmt.Errorf("the ClusterProxyTLSFloor CRD is not installed; upgrade or reinstall the chart, which ships it: %w", err)
+				return fmt.Errorf("the ClusterProxyTLSFloor CRD is not installed; enable operator.proxyTLSFloorGuard in the chart, whose hook Job installs it: %w", err)
 			}
 			return err
 		}

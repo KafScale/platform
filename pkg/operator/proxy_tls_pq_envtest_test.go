@@ -62,6 +62,10 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	t.Setenv(proxyTLSGuardEnv, "true")
+	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{CRDFile: "../../deploy/helm/kafscale/files/clusterproxytlsfloors-crd.yaml", Timeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: "default"}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}); err != nil {
 		t.Fatal(err)
 	}

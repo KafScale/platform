@@ -448,6 +448,10 @@ func TestProxyTLSFloorEdgeCases(t *testing.T) {
 	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}, lfsProxyImage); err != nil {
 		t.Fatal("an empty policy needs no CRD", err)
 	}
+	if err := r.applyProxyTLSFloor(ctx, pqCluster(authn.TLSProfileStrict, true), authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err != nil {
+		t.Fatal("with the guard off a policy needs no CRD", err)
+	}
+	t.Setenv(proxyTLSGuardEnv, "true")
 	if err := r.applyProxyTLSFloor(ctx, pqCluster(authn.TLSProfileStrict, true), authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Fatal("a policy without the CRD must say how to fix it", err)
 	}

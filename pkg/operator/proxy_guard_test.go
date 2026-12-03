@@ -159,6 +159,10 @@ func TestProxyTLSFloorCRDMissing(t *testing.T) {
 	if floor, err := r.loadProxyTLSFloor(ctx, cluster); err != nil || floor != nil {
 		t.Fatal("a missing CRD means no floor", floor, err)
 	}
+	t.Setenv(proxyTLSGuardEnv, "")
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, "image"); err != nil {
+		t.Fatal("with the guard off a missing CRD must not fail a policy", err)
+	}
 }
 
 func TestProxyTLSFloorMigratesLegacyFloorsWithoutLowering(t *testing.T) {
