@@ -290,3 +290,27 @@ func TestParseRejectsEmptyStatements(t *testing.T) {
 		t.Fatalf("got %q %q", source, column)
 	}
 }
+
+func TestASCIILowerKeepsInvalidBytes(t *testing.T) {
+	in := "AB\xff\xfeC\xc3"
+	got := asciiLower(in)
+	if len(got) != len(in) || got != "ab\xff\xfec\xc3" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestParseWithInvalidUTF8DoesNotPanic(t *testing.T) {
+	queries := []string{
+		"SELECT * FROM orders WHERE _key = 'a\xffb' LIMIT 2",
+		"SELECT * FROM orders\xff\xfe WHERE _partition = 1",
+		"\xff\xfe\xfd SELECT",
+		"SELECT \xff FROM \"t\xfe\" JOIN x\xff ON a = b",
+	}
+	for _, query := range queries {
+		_, _ = Parse(query)
+	}
+	q, err := Parse("SELECT * FROM orders WHERE _key = 'a\xffb' LIMIT 2")
+	if err != nil || q.Key == nil || *q.Key != "a\xffb" {
+		t.Fatalf("unexpected query %+v %v", q, err)
+	}
+}

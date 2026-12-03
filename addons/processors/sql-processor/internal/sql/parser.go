@@ -53,12 +53,13 @@ func Parse(query string) (Query, error) {
 }
 
 func asciiLower(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 'A' && r <= 'Z' {
-			return r + 'a' - 'A'
+	out := []byte(s)
+	for i, c := range out {
+		if c >= 'A' && c <= 'Z' {
+			out[i] = c + 'a' - 'A'
 		}
-		return r
-	}, s)
+	}
+	return string(out)
 }
 
 func splitFields(masked string, raw string) ([]string, []string) {
