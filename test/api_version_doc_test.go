@@ -28,7 +28,7 @@ func TestExamplesUseKafscaleV1(t *testing.T) {
 	root := repoRoot(t)
 	stale := regexp.MustCompile(`apiVersion: kafscale\.io/v1alpha1|--api-version=kafscale\.io/v1alpha1`)
 	var checked int
-	for _, dir := range []string{"docs", "scripts", "deploy", "examples", "test/e2e", "README.md"} {
+	for _, dir := range []string{"docs", "scripts", "deploy", "test/e2e", "README.md"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -81,12 +81,12 @@ func isExampleSource(path string) bool {
 }
 
 func TestExampleSourceIncludesExtensionlessFiles(t *testing.T) {
-	for _, path := range []string{"deploy/Dockerfile", "deploy/Dockerfile.dev", "examples/Makefile", "examples/Makefile.local", "scripts/run-demo", "test/e2e/minio.Dockerfile", "docs/quickstart.md"} {
+	for _, path := range []string{"deploy/Dockerfile", "deploy/Dockerfile.dev", "deploy/Makefile", "deploy/Makefile.local", "scripts/run-demo", "test/e2e/minio.Dockerfile", "docs/quickstart.md"} {
 		if !isExampleSource(path) {
 			t.Errorf("source file %s would escape the stale API check", path)
 		}
 	}
-	for _, path := range []string{"docs/demo.mp4", "docs/demo.gif", "test/e2e/fixture.gz", "examples/runtime.log"} {
+	for _, path := range []string{"docs/demo.mp4", "docs/demo.gif", "test/e2e/fixture.gz", "deploy/runtime.log"} {
 		if isExampleSource(path) {
 			t.Errorf("non-source file %s would be scanned", path)
 		}
