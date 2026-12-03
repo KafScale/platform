@@ -41,22 +41,46 @@
 {{- fail "proxy.tls.pq requires Kubernetes 1.30 or later (ValidatingAdmissionPolicy)" }}
 {{- end }}
 {{- $proxyImage := printf "%s:%s" .Values.proxy.image.repository (ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest) }}
+{{- $floorName := include "kafscale.proxyTLSFloorName" . }}
+{{- $policyName := include "kafscale.proxyTLSPolicyName" . }}
+{{- $hasFloorCRD := .Capabilities.APIVersions.Has "kafscale.io/v1/ProxyTLSFloor" }}
+{{- if and .Release.IsUpgrade (or $pqRequire $pqProfile) (not $hasFloorCRD) }}
+{{- fail "the ProxyTLSFloor CRD is missing; apply deploy/helm/kafscale/crds/proxytlsfloors.yaml first, because Helm does not upgrade CRDs from crds/" }}
+{{- end }}
+{{- $binding := lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicyBinding" "" (printf "%s-dep" $policyName) }}
+{{- $liveFloor := dict }}
+{{- if $hasFloorCRD }}
+{{- $liveFloor = lookup "kafscale.io/v1" "ProxyTLSFloor" .Release.Namespace $floorName }}
+{{- end }}
+{{- if and $binding (not $liveFloor) }}
+{{- fail (printf "the admission binding %s-dep exists but the ProxyTLSFloor %s does not, so every proxy Deployment write would be denied; delete the bindings %s-dep and %s-floor, or restore the floor from a backup" $policyName $floorName $policyName $policyName) }}
+{{- end }}
 {{- if not $pqAllowDowngrade }}
 {{- $heldProfile := "" }}
 {{- $heldRequire := false }}
-{{- $current := lookup "apps/v1" "Deployment" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "proxy")) }}
-{{- if $current }}
-{{- range $current.spec.template.spec.containers }}
+{{- $deployments := lookup "apps/v1" "Deployment" .Release.Namespace "" }}
+{{- range (default (list) (get (default dict $deployments) "items")) }}
+{{- $labels := default dict .metadata.labels }}
+{{- if and (eq (toString (get $labels "app.kubernetes.io/instance")) $.Release.Name) (eq (toString (get $labels "app.kubernetes.io/component")) "proxy") }}
+{{- range .spec.template.spec.containers }}
 {{- range (default list .env) }}
 {{- if eq .name "KAFSCALE_PROXY_TLS_PROFILE" }}{{ if gt (int (default 0 (get $pqRank (toString .value)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString .value }}{{ end }}{{ end }}
 {{- if and (eq .name "KAFSCALE_PROXY_TLS_REQUIRE_PQ") (eq (toString .value) "true") }}{{ $heldRequire = true }}{{ end }}
 {{- end }}
 {{- end }}
 {{- end }}
-{{- $floor := lookup "kafscale.io/v1" "ProxyTLSFloor" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "proxy-tls-floor")) }}
-{{- if $floor }}
-{{- if gt (int (default 0 (get $pqRank (toString $floor.spec.profile)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString $floor.spec.profile }}{{ end }}
-{{- if $floor.spec.requirePQ }}{{ $heldRequire = true }}{{ end }}
+{{- end }}
+{{- if $hasFloorCRD }}
+{{- $floors := lookup "kafscale.io/v1" "ProxyTLSFloor" .Release.Namespace "" }}
+{{- range (default (list) (get (default dict $floors) "items")) }}
+{{- if and (eq (toString (get (default dict .metadata.labels) "app.kubernetes.io/instance")) $.Release.Name) (ne .metadata.name $floorName) }}
+{{- fail (printf "the release already has the ProxyTLSFloor %s under another name than %s; keep the release name and namespace, or set proxy.tls.pq.allowDowngrade=true for this upgrade" .metadata.name $floorName) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $liveFloor }}
+{{- if gt (int (default 0 (get $pqRank (toString $liveFloor.spec.profile)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString $liveFloor.spec.profile }}{{ end }}
+{{- if $liveFloor.spec.requirePQ }}{{ $heldRequire = true }}{{ end }}
 {{- end }}
 {{- if or (lt (int (get $pqRank $pqProfile)) (int (get $pqRank $heldProfile))) (and $heldRequire (not $pqRequire)) }}
 {{- fail (printf "proxy.tls.pq would lower the policy held by the running proxy or its ProxyTLSFloor (profile %q, requirePQ %t); set proxy.tls.pq.allowDowngrade=true for this upgrade, then set it back to false" $heldProfile $heldRequire) }}
@@ -69,12 +93,9 @@ metadata:
   labels:
 {{ include "kafscale.labels" . | indent 4 }}
     app.kubernetes.io/component: proxy
-{{- if or $pqRequire $pqProfile $pqAllowDowngrade }}
-  annotations:
-    kafscale.io/proxy-image: {{ $proxyImage | quote }}
 {{- if $pqAllowDowngrade }}
+  annotations:
     kafscale.io/pq-allow-downgrade: "true"
-{{- end }}
 {{- end }}
 spec:
   replicas: {{ .Values.proxy.replicaCount }}

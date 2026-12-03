@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -248,33 +249,36 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	if !seenFloor || floor.Spec.Profile != authn.TLSProfileStrict || floor.Spec.RequirePQ || floor.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
 		t.Fatal("ProxyTLSFloor not rendered", floor)
 	}
-	if strings.Contains(out, "kind: ConfigMap\nmetadata:\n  name: pq-kafscale-proxy-tls-floor") {
+	if strings.Contains(out, "kind: ConfigMap\nmetadata:\n  name: pq-proxy-tls-floor") {
 		t.Fatal("the floor must be a ProxyTLSFloor, not a ConfigMap")
 	}
 	if !strings.Contains(deploymentVAP, "kind: ProxyTLSFloor") || !strings.Contains(out, "parameterNotFoundAction: Deny") || !strings.Contains(out, "paramRef:") {
 		t.Fatal("the Deployment policy must take the floor as a CRD parameter and deny when it is missing")
 	}
-	if !strings.Contains(deploymentVAP, `resourceNames: ["pq-kafscale-proxy"]`) || strings.Contains(deploymentVAP, "objectSelector") || strings.Contains(floorVAP, "objectSelector") {
-		t.Fatal("the Deployment policy must match by name, not by labels")
+	if !strings.Contains(deploymentVAP, "matchConditions:") || !strings.Contains(deploymentVAP, `object.metadata.name == "pq-kafscale-proxy" ||`) || !strings.Contains(deploymentVAP, `== "pq" &&`) || strings.Contains(deploymentVAP, "objectSelector") || strings.Contains(deploymentVAP, "resourceNames") {
+		t.Fatal("the Deployment policy must match by name or by the release labels")
 	}
-	for _, want := range []string{"size(variables.profiles) <= 1", "size(variables.requires) <= 1", "oldObject", "kafscale.io/proxy-image"} {
+	for _, want := range []string{"size(variables.profiles) <= 1", "size(variables.requires) <= 1", "oldObject", "params.spec.image", "command", "variables.deployAllow && variables.floorAllow"} {
 		if !strings.Contains(deploymentVAP, want) {
 			t.Fatal("Deployment policy misses", want)
 		}
 	}
-	if !strings.Contains(floorVAP, `operations: ["UPDATE", "DELETE"]`) || !strings.Contains(floorVAP, `resourceNames: ["pq-kafscale-proxy-tls-floor"]`) {
+	if !strings.Contains(floorVAP, `operations: ["UPDATE", "DELETE"]`) || !strings.Contains(floorVAP, `resourceNames: ["pq-proxy-tls-floor"]`) {
 		t.Fatal("floor policy must guard UPDATE and DELETE of the named floor", floorVAP)
 	}
 	var deployment appsv1.Deployment
 	for _, doc := range strings.Split(out, "\n---\n") {
-		if strings.Contains(doc, "kind: Deployment") && strings.Contains(doc, "pq-kafscale-proxy\n") {
+		if strings.Contains(doc, "kind: Deployment") && strings.Contains(doc, "name: pq-kafscale-proxy\n") {
 			if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	if len(deployment.Spec.Template.Spec.Containers) == 0 || deployment.Annotations["kafscale.io/proxy-image"] != deployment.Spec.Template.Spec.Containers[0].Image {
-		t.Fatal("the proxy image annotation must equal the rendered container image", deployment.Annotations)
+	if len(deployment.Spec.Template.Spec.Containers) == 0 || !strings.Contains(out, "image: "+strconv.Quote(deployment.Spec.Template.Spec.Containers[0].Image)) {
+		t.Fatal("the floor image must equal the rendered container image")
+	}
+	if _, ok := deployment.Annotations["kafscale.io/proxy-image"]; ok || len(deployment.Spec.Template.Spec.Containers[0].Command) > 0 || len(deployment.Spec.Template.Spec.Containers[0].Args) > 0 {
+		t.Fatal("the Deployment must not carry an image annotation, command or args", deployment.Annotations)
 	}
 	allowed, err := helmTemplate(t, "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "proxy.tls.pq.allowDowngrade=true", "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")
 	if err != nil {
@@ -285,7 +289,7 @@ func TestProxyPQVAPRenders(t *testing.T) {
 	}
 	deployment = appsv1.Deployment{}
 	for _, doc := range strings.Split(allowed, "\n---\n") {
-		if strings.Contains(doc, "kind: Deployment") && strings.Contains(doc, "pq-kafscale-proxy\n") {
+		if strings.Contains(doc, "kind: Deployment") && strings.Contains(doc, "name: pq-kafscale-proxy\n") {
 			if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
 				t.Fatal(err)
 			}

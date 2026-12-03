@@ -48,3 +48,5 @@ spec:
                     - pq-strict
                 requirePQ:
                   type: boolean
+                image:
+                  type: string

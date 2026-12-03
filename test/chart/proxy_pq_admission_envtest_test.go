@@ -18,6 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
@@ -260,9 +261,60 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 		t.Fatal("the chart Deployment must be admitted again after a delete", err)
 	}
 
+	denied("a command override", update(func(d *unstructured.Unstructured) {
+		setContainerField(t, d, func(container map[string]any) {
+			container["command"] = []any{"/bin/sh", "-c", "KAFSCALE_PROXY_TLS_PROFILE= exec /usr/local/bin/kafscale-proxy"}
+		})
+	}))
+	denied("an args override", update(func(d *unstructured.Unstructured) {
+		setContainerField(t, d, func(container map[string]any) {
+			container["args"] = []any{"--help"}
+		})
+	}))
+	denied("an image and annotation set together", update(func(d *unstructured.Unstructured) {
+		d.SetAnnotations(map[string]string{"kafscale.io/proxy-image": "ghcr.io/kafscale/kafscale-proxy:v1.0.0"})
+		setContainerField(t, d, func(container map[string]any) {
+			container["image"] = "ghcr.io/kafscale/kafscale-proxy:v1.0.0"
+		})
+	}))
+	denied("only the Deployment allow annotation with a weaker env", update(func(d *unstructured.Unstructured) {
+		d.SetAnnotations(map[string]string{"kafscale.io/pq-allow-downgrade": "true"})
+		setContainerField(t, d, func(container map[string]any) {
+			env, _, _ := unstructured.NestedSlice(container, "env")
+			container["env"] = envWith(env, authn.TLSProfileEnv, "")
+		})
+	}))
+	denied("only the Deployment allow annotation with a command override", update(func(d *unstructured.Unstructured) {
+		d.SetAnnotations(map[string]string{"kafscale.io/pq-allow-downgrade": "true"})
+		setContainerField(t, d, func(container map[string]any) {
+			container["command"] = []any{"/bin/sh"}
+		})
+	}))
+
+	renamed := renderDocs(t, "templates/proxy-deployment.yaml", append(strict, "--set", "fullnameOverride=other", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA)...)[0]
+	renamed.SetNamespace(admissionNamespace)
+	denied("a renamed weaker Deployment", c.Create(ctx, renamed))
+	renamedPlain := renderDocs(t, "templates/proxy-deployment.yaml", "--set", "fullnameOverride=other")[0]
+	renamedPlain.SetNamespace(admissionNamespace)
+	denied("a renamed Deployment with the policy off", c.Create(ctx, renamedPlain))
+	renamedSame := renderDocs(t, "templates/proxy-deployment.yaml", append(strict, "--set", "fullnameOverride=other")...)[0]
+	renamedSame.SetNamespace(admissionNamespace)
+	if err := c.Create(ctx, renamedSame); err != nil {
+		t.Fatal("a renamed Deployment at the floor must be admitted", err)
+	}
+	if err := c.Delete(ctx, renamedSame); err != nil {
+		t.Fatal(err)
+	}
+	renamedFloor := renderDocs(t, "templates/proxy-tls-admission.yaml", append(strict, "--set", "fullnameOverride=other")...)
+	for _, doc := range renamedFloor {
+		if doc.GetKind() == "ProxyTLSFloor" && doc.GetName() != "pq-proxy-tls-floor" {
+			t.Fatal("the floor name must not depend on fullnameOverride", doc.GetName())
+		}
+	}
+
 	floor := &unstructured.Unstructured{}
 	floor.SetGroupVersionKind(schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"})
-	floorKey := client.ObjectKey{Namespace: admissionNamespace, Name: "pq-kafscale-proxy-tls-floor"}
+	floorKey := client.ObjectKey{Namespace: admissionNamespace, Name: "pq-proxy-tls-floor"}
 	if err := c.Get(ctx, floorKey, floor); err != nil {
 		t.Fatal(err)
 	}
@@ -298,11 +350,19 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	}
 	denied("a lower values helm upgrade applied to the floor", applyDocs(ctx, c, []*unstructured.Unstructured{weakerFloor}))
 
+	allowedDeployment := renderDocs(t, "templates/proxy-deployment.yaml", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "proxy.tls.pq.allowDowngrade=true")[0]
+	denied("the annotated Deployment before the floor is annotated", applyDocs(ctx, c, []*unstructured.Unstructured{allowedDeployment}))
+	if err := c.Get(ctx, floorKey, floor); err != nil {
+		t.Fatal(err)
+	}
+	floor.SetAnnotations(map[string]string{"kafscale.io/pq-allow-downgrade": "true", "helm.sh/resource-policy": "keep"})
+	if err := c.Update(ctx, floor); err != nil {
+		t.Fatal("a floor writer must be able to annotate the floor", err)
+	}
 	allowed := renderDocs(t, "templates/proxy-tls-admission.yaml", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "proxy.tls.pq.allowDowngrade=true")
 	if err := applyDocs(ctx, c, allowed); err != nil {
 		t.Fatal("the annotated downgrade must be admitted", err)
 	}
-	allowedDeployment := renderDocs(t, "templates/proxy-deployment.yaml", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA, "--set", "proxy.tls.pq.allowDowngrade=true")[0]
 	if err := applyDocs(ctx, c, []*unstructured.Unstructured{allowedDeployment}); err != nil {
 		t.Fatal("the annotated Deployment downgrade must be admitted", err)
 	}
@@ -372,10 +432,28 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	live = liveFloor()
 	_ = unstructured.SetNestedField(live.Object, "", "data", "profile")
 	live.SetAnnotations(map[string]string{"kafscale.io/pq-allow-downgrade": "true"})
+	denied("an annotated lowering by a namespace editor", c.Update(ctx, live))
+	live = liveFloor()
+	live.SetAnnotations(map[string]string{"kafscale.io/pq-allow-downgrade": "true"})
 	if err := c.Update(ctx, live); err != nil {
-		t.Fatal("an annotated operator floor downgrade must be admitted", err)
+		t.Fatal("annotating the operator floor must be admitted", err)
 	}
-	if err := c.Delete(ctx, liveFloor()); err != nil {
-		t.Fatal("deleting an annotated operator floor must be admitted", err)
+	denied("deleting an annotated operator floor as an editor", c.Delete(ctx, liveFloor()))
+	live = liveFloor()
+	_ = unstructured.SetNestedField(live.Object, "", "data", "profile")
+	denied("lowering an annotated operator floor as an editor", c.Update(ctx, live))
+	operatorCfg := rest.CopyConfig(cfg)
+	operatorCfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + admissionNamespace + ":pq-kafscale", Groups: []string{"system:masters"}}
+	operatorClient, err := client.New(operatorCfg, client.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live = liveFloor()
+	_ = unstructured.SetNestedField(live.Object, "", "data", "profile")
+	if err := operatorClient.Update(ctx, live); err != nil {
+		t.Fatal("an annotated lowering by the operator must be admitted", err)
+	}
+	if err := operatorClient.Delete(ctx, liveFloor()); err != nil {
+		t.Fatal("deleting an annotated operator floor as the operator must be admitted", err)
 	}
 }
