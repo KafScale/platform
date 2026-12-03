@@ -91,7 +91,6 @@ func pqHandshake(t *testing.T, observer *TLSObserver, minVersion uint16, client 
 		err = secured.HandshakeContext(ctx)
 		if err == nil {
 			state = secured.ConnectionState()
-			observer.Observe(state, ListenerLFSHTTP)
 		}
 		_ = conn.Close()
 		done <- err
@@ -102,7 +101,8 @@ func pqHandshake(t *testing.T, observer *TLSObserver, minVersion uint16, client 
 	}
 	_ = tls.Client(conn, client).HandshakeContext(ctx)
 	_ = conn.Close()
-	return state, <-done
+	err = <-done
+	return state, err
 }
 
 func curves(groups ...tls.CurveID) *tls.Config {
@@ -144,8 +144,11 @@ func TestDefaultPolicyNeverSetsCurvePreferences(t *testing.T) {
 	observer, _ := newTestObserver(t, PQPolicy{})
 	config := &tls.Config{}
 	observer.Configure(config, ListenerKafka)
-	if config.CurvePreferences != nil || config.GetConfigForClient != nil || config.VerifyConnection != nil || config.MinVersion != 0 {
+	if config.CurvePreferences != nil || config.GetConfigForClient != nil || config.MinVersion != 0 {
 		t.Fatal("default policy changed the TLS config")
+	}
+	if config.VerifyConnection == nil {
+		t.Fatal("default policy did not hook handshake observation")
 	}
 	p := newTestPKI(t)
 	options := p.options
@@ -479,6 +482,30 @@ func TestHTTPConnStateObservesEachConnectionOnce(t *testing.T) {
 	observer.HTTPConnState(ListenerLFSHTTP)(plain, http.StateHijacked)
 	if testutil.ToFloat64(observer.handshakes.WithLabelValues("MLKEM1024")) != 1 {
 		t.Fatal("plain connection observed")
+	}
+}
+
+func TestHTTPHandshakeIsObservedWithoutARequest(t *testing.T) {
+	observer, _ := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.TLS = &tls.Config{}
+	observer.Configure(server.TLS, ListenerLFSHTTP)
+	server.StartTLS()
+	defer server.Close()
+	clientConfig := &tls.Config{RootCAs: x509.NewCertPool(), InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}}
+	conn, err := tls.Dial("tcp", server.Listener.Addr().String(), clientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	for deadline := time.Now().Add(2 * time.Second); testutil.ToFloat64(observer.handshakes.WithLabelValues("MLKEM1024")) == 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if testutil.ToFloat64(observer.handshakes.WithLabelValues("MLKEM1024")) != 1 {
+		t.Fatal("TLS handshake without an HTTP request was not counted")
 	}
 }
 

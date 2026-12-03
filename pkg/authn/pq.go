@@ -138,7 +138,6 @@ type TLSObserver struct {
 	limiter     *logLimiter
 	mu          sync.Mutex
 	serverCerts map[[sha256.Size]byte]struct{}
-	conns       sync.Map
 }
 
 func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration) *TLSObserver {
@@ -170,23 +169,25 @@ func (o *TLSObserver) LogStartup() {
 
 func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 	o.policy.Apply(config)
-	if !o.policy.Enforced() {
-		return
-	}
-	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-		if slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts) {
-			return nil, nil
+	if o.policy.Enforced() {
+		config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts) {
+				return nil, nil
+			}
+			return nil, o.reject(listener, slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), fmt.Sprint(hello.SupportedCurves))
 		}
-		return nil, o.reject(listener, slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), fmt.Sprint(hello.SupportedCurves))
 	}
 	verify := config.VerifyConnection
 	config.VerifyConnection = func(state tls.ConnectionState) error {
-		if !o.policy.Accepts(state.CurveID) {
+		if o.policy.Enforced() && !o.policy.Accepts(state.CurveID) {
 			return o.reject(listener, IsPQGroup(state.CurveID), GroupName(state.CurveID))
 		}
 		if verify != nil {
-			return verify(state)
+			if err := verify(state); err != nil {
+				return err
+			}
 		}
+		o.Observe(state, listener)
 		return nil
 	}
 }
@@ -273,21 +274,8 @@ func (o *TLSObserver) log(level slog.Level, key, msg string, attrs ...any) {
 	o.logger.Log(context.Background(), level, msg, attrs...)
 }
 
-func (o *TLSObserver) HTTPConnState(listener string) func(net.Conn, http.ConnState) {
-	return func(conn net.Conn, state http.ConnState) {
-		switch state {
-		case http.StateActive:
-			secured, ok := conn.(*tls.Conn)
-			if !ok {
-				return
-			}
-			if _, loaded := o.conns.LoadOrStore(conn, struct{}{}); !loaded {
-				o.Observe(secured.ConnectionState(), listener)
-			}
-		case http.StateClosed, http.StateHijacked:
-			o.conns.Delete(conn)
-		}
-	}
+func (o *TLSObserver) HTTPConnState(string) func(net.Conn, http.ConnState) {
+	return func(net.Conn, http.ConnState) {}
 }
 
 type logLimiter struct {

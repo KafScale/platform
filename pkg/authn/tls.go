@@ -128,8 +128,5 @@ func (o TLSOptions) Authenticate(ctx context.Context, conn net.Conn) (net.Conn, 
 	if err := secured.SetDeadline(time.Time{}); err != nil {
 		return nil, "", err
 	}
-	if o.Observer != nil {
-		o.Observer.Observe(secured.ConnectionState(), ListenerKafka)
-	}
 	return secured, principal, nil
 }
