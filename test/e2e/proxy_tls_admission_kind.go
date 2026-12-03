@@ -182,7 +182,9 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context, operatorImage 
 		"--set", "console.replicaCount=0",
 		"--set", "proxy.security.tlsSecretRef=tls",
 		"--set", "proxy.security.identitySecretRef=identity",
+		// ClusterIP skips the load balancer address path: kind has no LB controller. Unit tests and envtest cover that path.
 		"--set", "proxy.service.type=ClusterIP",
+		"--set", "operator.proxyTLSFloorGuard.enabled=true",
 		"--set", "operator.image.repository=" + operatorImage[:strings.LastIndex(operatorImage, ":")],
 		"--set", "operator.image.tag=" + operatorImage[strings.LastIndex(operatorImage, ":")+1:],
 		"--set", "operator.image.pullPolicy=IfNotPresent",

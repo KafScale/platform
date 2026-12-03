@@ -389,3 +389,25 @@ func TestClusterReconcilerStaysComparable(t *testing.T) {
 		t.Fatal("pending state not cleared")
 	}
 }
+
+func TestIsolationConditionSurfacesASecondFloorListError(t *testing.T) {
+	t.Setenv(proxyTLSGuardEnv, "true")
+	cluster, ns := gateCluster("px")
+	boom := errors.New("floor list boom")
+	calls := 0
+	list := failList(boom, "UnstructuredList")
+	funcs := &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
+		if strings.Contains(typeName(l), "UnstructuredList") {
+			calls++
+			if calls == 1 {
+				return c.List(ctx, l, opts...)
+			}
+		}
+		return list(ctx, c, l, opts...)
+	}}
+	_, _, r := plainReconciler(t, cluster, funcs, ns)
+	condition, set, ok := r.isolationCondition(context.Background(), cluster.DeepCopy())
+	if !set || ok || condition.Status != metav1.ConditionUnknown || condition.Reason != proxyCheckFailedReason || condition.Message != boom.Error() || calls < 2 {
+		t.Fatal(condition, set, ok, calls)
+	}
+}

@@ -285,7 +285,7 @@ downgrade. The hook Job also checks that the proxy namespace is isolated, and
 `proxy.guard.allowSharedNamespace` tune that check. While a floor is active,
 `spec.externalIPs` is denied on every Service unless an administrator labels the
 Namespace `kafscale.io/allow-external-ips=true`, and the Job fails on Services
-that already set it. The chart guards
+that already set it. The post-install and post-upgrade hook Job waits up to 2m (`--wait-addresses`) for the proxy Service addresses. A `LoadBalancer` Service on a cluster with no load balancer controller never gets one, so the Job waits the full 2m, logs a warning and succeeds. Set `helm --timeout` well above 2m (the Helm default is 5m) so a short timeout does not fail the release, or use a `ClusterIP` or `NodePort` Service. The chart guards
 the operator proxy the same way with `operator.proxyTLSFloorGuard.enabled`, and
 `proxy.namespace` or `spec.lfsProxy.namespace` moves the proxy into a dedicated
 namespace that the administrator annotated with `kafscale.io/proxy-for`, which the guard requires unless `allowSharedNamespace` is set. See
