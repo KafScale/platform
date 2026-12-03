@@ -141,7 +141,7 @@ const file = document.getElementById('fileInput').files[0];
 await producer.upload(file.name, file);
 ```
 
-See the E72 browser demo (`examples/E72_browser-lfs-sdk-demo/`) for a complete single-page application.
+See the [E72 browser demo](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E72_browser-lfs-sdk-demo/) for a complete single-page application.
 
 ## Demo applications
 
