@@ -52,7 +52,7 @@ type PartitionLogOptions struct {
 	CheckOwnership func() error
 	// CommitOffsets publishes durable offsets while readers wait. It must not call this log.
 	CommitOffsets func(context.Context, *SegmentArtifact) error
-	OnFenced func()
+	OnFenced      func()
 }
 
 // PartitionLog coordinates buffering, segment serialization, S3 uploads, and caching.
