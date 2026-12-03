@@ -1,3 +1,8 @@
+<!--
+Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+Licensed under the Apache License, Version 2.0 (the "License").
+-->
+
 # Proxy PQ guard, round 8 design
 
 This note answers the round 7 security review of PR 503 (head 4e8eb2f). It lists, per finding, how the finding is closed, what new surface the fix adds, and why the fix opens no new hole. Where I could remove surface instead of adding it, I removed it.
@@ -39,7 +44,7 @@ Attacker model (from the review): a non-admin namespace user with write verbs on
 
 ## Known limits that stay
 
-Cluster-admin edits of policies or bindings, an API server without the admission plugin, Secret read RBAC, the `externalIPs` window before the Service exists, bare Pods with a name outside the Deployment prefix (covered by isolation), and a Helm load balancer address that lags until the next hook run.
+Cluster-admin edits of policies or bindings, an API server without the admission plugin, Secret read RBAC, and bare Pods with a name outside the Deployment prefix (covered by isolation). The `externalIPs` case has no window: it is denied by the Namespace label for the whole guard period (round 9, H2), and the post-install and post-upgrade hook Job waits for the Service addresses and records them.
 
 ## Default upgrade and scaling
 
@@ -93,4 +98,4 @@ Only H2, M1, L4, N1 and N2 are touched. No new features.
 | N1 | `namespaces` `get` moves out of the guard condition in the operator ClusterRole. `list` stays behind the guard. | Read only `get` on Namespaces for the default install. | `TestOperatorRoleReadsNamespacesWithTheGuardOff`, `TestProxyNamespaceNeedsTheAdministratorOptIn` (guard off and on) |
 | N2 | The Job lists the live KafscaleClusters (read only RBAC `list`), adds their namespaces to the broker namespaces and writes no Secret names when the proxy namespace holds a cluster. It reports the broker namespace risk and fails unless `proxy.guard.allowSharedNamespace` is set. A missing KafscaleCluster CRD means no clusters. | Job RBAC `list` on `kafscaleclusters`. | `TestJobWritesNoSecretNamesWhenTheProxyNamespaceHoldsACluster`, `TestLiveClusterNamespaces`, envtest `TestProxyPQSharedNamespaceNeverBlocksBrokerPods` (a Pod mounting the proxy Secret is admitted with the Helm floor active) |
 
-Notes: moving from a floor that already names Secrets to none is a protected change, so an existing install in that state needs one upgrade with `proxy.tls.pq.allowDowngrade=true`. Labelling a namespace is an administrator decision and is documented in the chart README and `docs/kafka-authentication.md`.
+Notes: moving from a floor that already names Secrets to none is a protected change that does not lower the profile, so the Job annotates the floor, writes the change and clears the annotation itself. `proxy.tls.pq.allowDowngrade=true` is needed only to lower the profile or `requirePQ`, or to take a proxy image that is neither the chart image nor in `proxy.guard.allowedImages`. Labelling a namespace is an administrator decision and is documented in the chart README and `docs/kafka-authentication.md`.

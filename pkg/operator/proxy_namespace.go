@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
@@ -487,9 +488,9 @@ func (r *ClusterReconciler) syncProxyProtectedIPs(ctx context.Context, cluster *
 		return err
 	}
 	if found.Missing || found.Waiting {
-		r.addressPending.Store(key, true)
+		markAddressPending(r, key)
 	} else {
-		r.addressPending.Delete(key)
+		clearAddressPending(r, key)
 	}
 	ips := found.IPs
 	if ips == nil {
@@ -504,7 +505,7 @@ func (r *ClusterReconciler) syncProxyProtectedIPs(ctx context.Context, cluster *
 }
 
 func (r *ClusterReconciler) requeueDelay(key client.ObjectKey, base time.Duration) time.Duration {
-	if _, pending := r.addressPending.Load(key); pending && (base <= 0 || base > proxyAddressRequeue) {
+	if addressIsPending(r, key) && (base <= 0 || base > proxyAddressRequeue) {
 		return proxyAddressRequeue
 	}
 	return base
@@ -516,4 +517,24 @@ func proxyNamespaceNotReady(cluster *kafscalev1.KafscaleCluster) (string, bool) 
 		return "", false
 	}
 	return condition.Message, true
+}
+
+type addressPendingKey struct {
+	owner *ClusterReconciler
+	key   client.ObjectKey
+}
+
+var addressPendingState sync.Map
+
+func markAddressPending(r *ClusterReconciler, key client.ObjectKey) {
+	addressPendingState.Store(addressPendingKey{owner: r, key: key}, true)
+}
+
+func clearAddressPending(r *ClusterReconciler, key client.ObjectKey) {
+	addressPendingState.Delete(addressPendingKey{owner: r, key: key})
+}
+
+func addressIsPending(r *ClusterReconciler, key client.ObjectKey) bool {
+	_, ok := addressPendingState.Load(addressPendingKey{owner: r, key: key})
+	return ok
 }

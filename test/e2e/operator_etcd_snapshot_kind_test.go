@@ -70,7 +70,10 @@ func TestOperatorEtcdSnapshotKindE2E(t *testing.T) {
 	waitForKubeAPI(t, ctx, 5*time.Minute)
 	waitForNodesReady(t, ctx, 2*time.Minute)
 	t.Run("proxy-tls-admission", func(t *testing.T) {
-		testProxyTLSHelmAdmission(t, ctx)
+		floorImage := envOrDefault("KAFSCALE_OPERATOR_IMAGE", "ghcr.io/kafscale/kafscale-operator:dev")
+		requireImage(t, ctx, floorImage)
+		loadImage(t, ctx, clusterName, floorImage)
+		testProxyTLSHelmAdmission(t, ctx, floorImage)
 	})
 	t.Cleanup(func() {
 		if created {

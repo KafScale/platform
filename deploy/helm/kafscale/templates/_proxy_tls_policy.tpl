@@ -1,3 +1,7 @@
+{{- /*
+Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+Licensed under the Apache License, Version 2.0 (the "License").
+*/ -}}
 {{- define "kafscale.pq.annotationSet" -}}
 (has({{ . }}.metadata.annotations) && ("kafscale.io/pq-allow-downgrade" in {{ . }}.metadata.annotations) && {{ . }}.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true")
 {{- end -}}

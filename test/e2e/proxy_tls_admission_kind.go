@@ -160,7 +160,7 @@ func (k *proxyTLSKind) cleanup(ctx context.Context) {
 	_ = execCommand(ctx, "kubectl", "delete", "crd", "clusterproxytlsfloors.kafscale.io", "--ignore-not-found")
 }
 
-func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
+func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context, operatorImage string) {
 	t.Helper()
 	requireBinaries(t, "kubectl", "helm")
 	major, minor := kubeServerVersion(t, ctx)
@@ -182,6 +182,10 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 		"--set", "console.replicaCount=0",
 		"--set", "proxy.security.tlsSecretRef=tls",
 		"--set", "proxy.security.identitySecretRef=identity",
+		"--set", "proxy.service.type=ClusterIP",
+		"--set", "operator.image.repository=" + operatorImage[:strings.LastIndex(operatorImage, ":")],
+		"--set", "operator.image.tag=" + operatorImage[strings.LastIndex(operatorImage, ":")+1:],
+		"--set", "operator.image.pullPolicy=IfNotPresent",
 	}
 	k.cleanup(ctx)
 	t.Cleanup(func() { k.cleanup(context.Background()) })

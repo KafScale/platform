@@ -22,7 +22,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -64,7 +63,6 @@ type ClusterReconciler struct {
 	Recorder  events.EventRecorder
 
 	snapshotAccess *snapshotAccessCache
-	addressPending sync.Map
 }
 
 func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *ClusterReconciler {
@@ -83,7 +81,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.snapshotAccess.forget(req.String())
-			r.addressPending.Delete(req.NamespacedName)
+			clearAddressPending(r, req.NamespacedName)
 			return ctrl.Result{}, r.cleanupProxyObjects(ctx, req.NamespacedName)
 		}
 		return ctrl.Result{}, err
@@ -93,7 +91,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, r.finalizeProxy(ctx, &cluster)
 	}
 
-	r.addressPending.Delete(req.NamespacedName)
+	clearAddressPending(r, req.NamespacedName)
 	initialConditions := append([]metav1.Condition(nil), cluster.Status.Conditions...)
 	r.populateS3CredentialsStatus(ctx, &cluster)
 	etcdResolution, err := r.reconcileClusterSetup(ctx, &cluster)

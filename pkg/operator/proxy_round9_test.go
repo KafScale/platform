@@ -373,3 +373,19 @@ func TestJobWarnsButSucceedsWhenALoadBalancerStaysPending(t *testing.T) {
 		t.Fatal("the known address is recorded, the label rule covers the rest", ips)
 	}
 }
+
+func TestClusterReconcilerStaysComparable(t *testing.T) {
+	a, b := &ClusterReconciler{}, &ClusterReconciler{}
+	if *a != *b {
+		t.Fatal("zero reconcilers differ")
+	}
+	key := client.ObjectKey{Namespace: "ns", Name: "c"}
+	markAddressPending(a, key)
+	if !addressIsPending(a, key) || addressIsPending(b, key) {
+		t.Fatal("pending state must be per reconciler")
+	}
+	clearAddressPending(a, key)
+	if addressIsPending(a, key) {
+		t.Fatal("pending state not cleared")
+	}
+}
