@@ -217,9 +217,10 @@ tail while it still holds the lease. A failed flush is retried up to 3 times wit
 a growing delay, and all attempts together must finish within 10 seconds. If
 every attempt fails or the time runs out, the broker logs an error, adds one to
 `kafscale_broker_handover_flush_failures_total`, and releases the partition. A
-handover that is still running when shutdown starts is cancelled without being
-counted as a failure, because the shutdown flush covers the same records, and
-the rebalance loop stops handing over partitions.
+handover that is still running when shutdown starts is cancelled. It does not
+release the partition, so the broker keeps the lease and the log, the shutdown
+flush writes the buffered records under that lease, and releasing the leases
+comes last. The rebalance loop stops handing over partitions.
 
 On a graceful shutdown the broker stops accepting connections, waits up to 5
 seconds for requests that are already running, flushes all buffered partitions in
@@ -234,7 +235,7 @@ seconds to brokers as the flush budget. Change it with the chart value
 `operator.brokerTerminationGracePeriodSeconds` or the operator variable
 `KAFSCALE_OPERATOR_BROKER_TERMINATION_GRACE_SECONDS`. A crash or kill before the
 flush loses the buffered records. Produce requests that start after the shutdown
-begins are answered with `NOT_LEADER_OR_FOLLOWER`. A produce request that was
+begins are answered with `NOT_LEADER_OR_FOLLOWER` without taking a new partition lease. A produce request that was
 already running and takes longer than the 5 second wait can still buffer a record
 after that partition was flushed, and with `KAFSCALE_PRODUCE_SYNC_FLUSH=false` that
 record can be lost on release.
