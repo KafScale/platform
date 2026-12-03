@@ -378,7 +378,7 @@ func TestHandoverFlushFailureIsCounted(t *testing.T) {
 	produceAcksZero(t, h, "orders")
 	s3.conflict.Store(true)
 	released := 0
-	cachedLog(h, "orders").DrainAndRelease(context.Background(), func() { released++ })
+	cachedLog(h, "orders").DrainAndRelease(func() { released++ })
 	if released != 1 || h.handoverFlushFailures.Load() != 1 {
 		t.Fatalf("released %d times, failures %d", released, h.handoverFlushFailures.Load())
 	}

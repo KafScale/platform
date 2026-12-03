@@ -38,7 +38,7 @@ func (h *handler) releasePartitionWhenIdle(topic string, partition int32, releas
 		release()
 		return
 	}
-	log.DrainAndRelease(h.shutdownContext(), release)
+	log.DrainAndReleaseContext(h.shutdownContext(), release)
 }
 
 func (h *handler) startPartitionRebalance(ctx context.Context) {

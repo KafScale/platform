@@ -370,7 +370,7 @@ func TestDrainAndReleaseFlushesBufferedTailBeforeRelease(t *testing.T) {
 	appendUnflushed(t, log, 3)
 	var segmentsAtRelease int
 	released := 0
-	log.DrainAndRelease(context.Background(), func() {
+	log.DrainAndRelease(func() {
 		released++
 		objects, err := s3.ListSegments(context.Background(), log.segmentPrefix())
 		if err != nil {
@@ -400,7 +400,7 @@ func TestDrainAndReleaseRetriesThenReleasesAndReportsFailure(t *testing.T) {
 	s3.fail.Store(true)
 	s3.attempts.Store(0)
 	released := 0
-	log.DrainAndRelease(context.Background(), func() { released++ })
+	log.DrainAndRelease(func() { released++ })
 	if released != 1 {
 		t.Fatalf("release ran %d times", released)
 	}
@@ -419,7 +419,7 @@ func TestDrainAndReleaseWithoutFailureCallback(t *testing.T) {
 	appendUnflushed(t, log, 1)
 	s3.fail.Store(true)
 	released := 0
-	log.DrainAndRelease(context.Background(), func() { released++ })
+	log.DrainAndRelease(func() { released++ })
 	if released != 1 {
 		t.Fatalf("release ran %d times", released)
 	}
@@ -435,7 +435,7 @@ func TestDrainAndReleaseSucceedsWhenALaterAttemptWorks(t *testing.T) {
 	s3.failFirst.Store(2)
 	s3.attempts.Store(0)
 	released := 0
-	log.DrainAndRelease(context.Background(), func() { released++ })
+	log.DrainAndRelease(func() { released++ })
 	if released != 1 || failures != 0 {
 		t.Fatalf("released %d times with %d reported failures", released, failures)
 	}
@@ -461,7 +461,7 @@ func TestDrainAndReleaseStopsRetryingOnceOwnershipIsLost(t *testing.T) {
 	s3.fail.Store(true)
 	calls.Store(0)
 	s3.attempts.Store(0)
-	log.DrainAndRelease(context.Background(), func() {})
+	log.DrainAndRelease(func() {})
 	if s3.attempts.Load() != 1 || reported != 1 {
 		t.Fatalf("attempts %d, reports %d", s3.attempts.Load(), reported)
 	}
@@ -489,7 +489,7 @@ func TestCloseDoesNotWaitForTheLogLock(t *testing.T) {
 func TestDrainAndReleaseWithEmptyBufferJustReleases(t *testing.T) {
 	log := flushTimerLog(t, NewMemoryS3Client(), time.Hour, nil, nil)
 	released := 0
-	log.DrainAndRelease(context.Background(), func() { released++ })
+	log.DrainAndRelease(func() { released++ })
 	if released != 1 {
 		t.Fatalf("release ran %d times", released)
 	}
@@ -591,7 +591,7 @@ func TestDrainAndReleaseStopsAtItsOverallDeadline(t *testing.T) {
 	log.cfg.OnReleaseFlushFailed = func(error) { reported++ }
 	appendUnflushed(t, log, 1)
 	released := 0
-	log.DrainAndRelease(context.Background(), func() { released++ })
+	log.DrainAndRelease(func() { released++ })
 	if released != 1 || reported != 1 {
 		t.Fatalf("released %d times, reported %d", released, reported)
 	}
@@ -608,7 +608,7 @@ func TestDrainAndReleaseBackoffStopsAtTheDeadline(t *testing.T) {
 	s3.fail.Store(true)
 	s3.attempts.Store(0)
 	released := make(chan struct{})
-	go log.DrainAndRelease(context.Background(), func() { close(released) })
+	go log.DrainAndRelease(func() { close(released) })
 	select {
 	case <-released:
 	case <-time.After(10 * time.Second):
@@ -629,7 +629,7 @@ func TestDrainAndReleaseStopsWhenCancelled(t *testing.T) {
 	log.cfg.OnReleaseFlushFailed = func(error) { reported++ }
 	appendUnflushed(t, log, 1)
 	released := 0
-	log.DrainAndRelease(ctx, func() { released++ })
+	log.DrainAndReleaseContext(ctx, func() { released++ })
 	if released != 0 || reported != 0 || s3.attempts.Load() != 1 {
 		t.Fatalf("released %d times, reported %d, attempts %d", released, reported, s3.attempts.Load())
 	}
@@ -646,7 +646,7 @@ func TestDrainAndReleaseWithACancelledContextKeepsTheLeaseAndTheBuffer(t *testin
 	cancel()
 	s3.attempts.Store(0)
 	released := 0
-	log.DrainAndRelease(ctx, func() { released++ })
+	log.DrainAndReleaseContext(ctx, func() { released++ })
 	if released != 0 || s3.attempts.Load() != 0 || log.bufferedSize() == 0 {
 		t.Fatalf("released %d times, attempts %d, buffered %d", released, s3.attempts.Load(), log.bufferedSize())
 	}
@@ -665,7 +665,7 @@ func TestDrainAndReleaseCancelledWhileWaitingForTheLockDoesNotRelease(t *testing
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	released := 0
-	log.DrainAndRelease(ctx, func() { released++ })
+	log.DrainAndReleaseContext(ctx, func() { released++ })
 	if released != 0 {
 		t.Fatalf("release ran %d times", released)
 	}
@@ -686,5 +686,22 @@ func TestClosedLogRejectsAppendsAndFlushes(t *testing.T) {
 	}
 	if log.buffer.Size() != 0 {
 		t.Fatal("a closed log buffered a record")
+	}
+}
+
+var (
+	_ func(*PartitionLog, func())                  = (*PartitionLog).DrainAndRelease
+	_ func(*PartitionLog, context.Context, func()) = (*PartitionLog).DrainAndReleaseContext
+)
+
+func TestDrainAndReleaseKeepsItsV220Signature(t *testing.T) {
+	s3 := NewMemoryS3Client()
+	log := flushTimerLog(t, s3, time.Hour, nil, nil)
+	appendUnflushed(t, log, 1)
+	drain := log.DrainAndRelease
+	released := 0
+	drain(func() { released++ })
+	if released != 1 || log.bufferedSize() != 0 {
+		t.Fatalf("released %d times, buffered %d", released, log.bufferedSize())
 	}
 }

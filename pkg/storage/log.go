@@ -357,7 +357,11 @@ func (l *PartitionLog) AppendBatches(ctx context.Context, batches []RecordBatch,
 
 // DrainAndRelease waits for the active append, then releases ownership before
 // another append can start. The caller must block new lease acquisitions first.
-func (l *PartitionLog) DrainAndRelease(ctx context.Context, release func()) {
+func (l *PartitionLog) DrainAndRelease(release func()) {
+	l.DrainAndReleaseContext(context.Background(), release)
+}
+
+func (l *PartitionLog) DrainAndReleaseContext(ctx context.Context, release func()) {
 	if err := l.appendMu.LockContext(ctx); err != nil {
 		return
 	}
