@@ -512,10 +512,8 @@ func (r *ClusterReconciler) settleProxyTLS(ctx context.Context, cluster *kafscal
 			decision.imageBlocked = true
 		}
 	}
-	if !blocked {
-		if err := r.applyProxyTLSFloor(ctx, cluster, applied, decision.image); err != nil {
-			return proxyTLSDecision{}, err
-		}
+	if err := r.applyProxyTLSFloor(ctx, cluster, applied, decision.image); err != nil {
+		return proxyTLSDecision{}, err
 	}
 	return decision, nil
 }

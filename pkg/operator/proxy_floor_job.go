@@ -182,7 +182,7 @@ func applyHelmFloor(ctx context.Context, c client.Client, opts FloorJobOptions) 
 	} else {
 		delete(annotations, proxyTLSAllowDowngradeAnnotation)
 	}
-	if reflect.DeepEqual(floorProtected(live), floorProtected(desired)) && reflect.DeepEqual(live.GetLabels(), desired.GetLabels()) && reflect.DeepEqual(annotations, live.GetAnnotations()) && liveProfile == opts.Profile && liveRequire == opts.RequirePQ {
+	if reflect.DeepEqual(floorProtected(live), floorProtected(desired)) && reflect.DeepEqual(live.GetLabels(), desired.GetLabels()) && (len(annotations) == len(live.GetAnnotations()) && (len(annotations) == 0 || reflect.DeepEqual(annotations, live.GetAnnotations()))) && liveProfile == opts.Profile && liveRequire == opts.RequirePQ {
 		return nil
 	}
 	live.SetLabels(desired.GetLabels())

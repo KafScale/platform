@@ -174,7 +174,7 @@ func (r *ClusterReconciler) trustedProxyNamespaceSubject(subject rbacv1.Subject)
 			return true
 		}
 	}
-	return strings.HasPrefix(full, "system:")
+	return subject.Kind != rbacv1.ServiceAccountKind && strings.HasPrefix(full, "system:")
 }
 
 func (r *ClusterReconciler) proxyNamespaceRisks(ctx context.Context, cluster *kafscalev1.KafscaleCluster) ([]string, error) {
