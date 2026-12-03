@@ -47,7 +47,7 @@ git clone https://github.com/KafScale/onboarding-tutorials.git
 - JDK 17+ and Maven 3.6+
 - [kcat](https://github.com/edenhill/kcat#install), make, curl, lsof and git
 - Node.js 18+ for E50 only
-- Apache Spark 3.5.0 for E40 only
+- Apache Spark 3.5.x for E40 only
 - kubectl, kind and helm only for the Kubernetes chapter
 - Basic understanding of Kafka concepts (topics, producers, consumers, consumer groups)
 
@@ -57,8 +57,7 @@ Start with the [local quickstart](/local-quickstart/). It runs the whole platfor
 
 ```bash
 git clone https://github.com/KafScale/platform.git
-cd platform/deploy/docker-compose
-docker compose up -d --wait
+(cd platform/deploy/docker-compose && docker compose up -d --wait)
 ```
 
 The bootstrap server for every example is `127.0.0.1:9093`. Use `127.0.0.1` rather than `localhost`, because on hosts where `localhost` resolves to `::1` first, clients try an address that nothing listens on. Product images default to the published `v2.2.0` tag.
@@ -146,7 +145,7 @@ A Flink streaming job that performs word counts across message headers, keys, an
 
 1. **Standalone Java**: runs locally with embedded Flink mini-cluster (Web UI at `localhost:8091`)
 2. **Docker standalone cluster**: Flink JobManager + TaskManager containers on the Compose network (Web UI at `localhost:8081`)
-3. **Kubernetes cluster**: deploy with the manifests in `deploy/demo` (see the repository README)
+3. **Kubernetes cluster**: deploy with the manifests in `deploy/demo` (see [chapter 07 step 3](https://github.com/KafScale/onboarding-tutorials/blob/main/tutorial/101_kafscale-dev-guide/07-flink-wordcount-demo.md) or the [E30 README](https://github.com/KafScale/onboarding-tutorials/tree/main/tutorial/E30_flink-kafscale-demo))
 
 ```bash
 cd onboarding-tutorials/tutorial/E30_flink-kafscale-demo
@@ -189,7 +188,8 @@ A Node.js application using KafkaJS with an interactive Kanban board UI (drag-an
 
 ```bash
 cd onboarding-tutorials/tutorial/E50_JS-kafscale-demo
-npm install
+make install
+make setup
 make run-agent   # terminal 1
 npm start        # terminal 2, or make run-web
 # Open http://localhost:3000
