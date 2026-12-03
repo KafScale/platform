@@ -41,7 +41,7 @@ type proxyTLSKind struct {
 
 func (k *proxyTLSKind) deployment() string { return k.release + "-kafscale-proxy" }
 
-func (k *proxyTLSKind) floor() string { return k.release + "-proxy-tls-floor" }
+func (k *proxyTLSKind) floor() string { return k.ns + "." + k.release }
 
 func (k *proxyTLSKind) clearFloorAllow() {
 	k.t.Helper()
@@ -155,7 +155,7 @@ func (k *proxyTLSKind) cleanup(ctx context.Context) {
 	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), k.policy("operator-proxy-pod"), k.policy("operator-proxy-eph"), k.policy("operator-proxy-svc"), "--ignore-not-found")
 	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicy", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), k.policy("operator-proxy-pod"), k.policy("operator-proxy-eph"), k.policy("operator-proxy-svc"), "--ignore-not-found")
 	_ = execCommand(ctx, "helm", "uninstall", k.release, "--namespace", k.ns, "--ignore-not-found")
-	_ = execCommand(ctx, "kubectl", "delete", "clusterproxytlsfloors.kafscale.io", "-l", "app=kafscale-proxy-tls-floor", "-A", "--ignore-not-found")
+	_ = execCommand(ctx, "kubectl", "delete", "clusterproxytlsfloors.kafscale.io", "-l", "app.kubernetes.io/component=proxy-tls-floor", "--ignore-not-found")
 	_ = execCommand(ctx, "kubectl", "delete", "namespace", k.ns, "--ignore-not-found", "--wait=true", "--timeout=120s")
 	_ = execCommand(ctx, "kubectl", "delete", "crd", "clusterproxytlsfloors.kafscale.io", "--ignore-not-found")
 }
@@ -186,8 +186,6 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	k.cleanup(ctx)
 	t.Cleanup(func() { k.cleanup(context.Background()) })
 	k.must("kubectl", "create", "namespace", k.ns)
-	k.must("kubectl", "apply", "-f", filepath.Join(k.chart, "crds", "clusterproxytlsfloors.yaml"))
-	k.must("kubectl", "wait", "--for=condition=Established", "crd/clusterproxytlsfloors.kafscale.io", "--timeout=60s")
 
 	strict := "proxy.tls.pq.profile=" + authn.TLSProfileStrict
 	hybrid := "proxy.tls.pq.profile=" + authn.TLSProfileHybridCNSA

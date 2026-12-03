@@ -269,13 +269,23 @@ rejects other values before deployment.
 
 Post-quantum key exchange for the proxy Kafka listener and the LFS HTTPS
 listener is set with `proxy.tls.pq.requirePQ`, `proxy.tls.pq.profile` and
-`proxy.tls.pq.allowDowngrade`, which need `proxy.security.tlsSecretRef`. A
-standalone Helm proxy policy needs Kubernetes 1.30 or later, because the
-chart installs ValidatingAdmissionPolicies and a kept `ClusterProxyTLSFloor` object, whose CRD you apply
-before upgrading an existing install. A downgrade needs the allow annotation on the floor first. An image upgrade, including a chart version bump, needs the new image patched into `spec.image` of the floor first, then a normal `helm upgrade`. The Helm policies also cover Pods, `kubectl debug` ephemeral containers and the proxy Service. The chart guards the operator proxy the same way with a `ClusterProxyTLSFloor` per cluster and
-`operator.proxyTLSFloorGuard.enabled`. See
+`proxy.tls.pq.allowDowngrade`, which need `proxy.security.tlsSecretRef`. The
+guard is opt in and off by default, so a plain upgrade of an existing install
+with default values renders no policy, floor or hook Job and behaves as before.
+A standalone Helm proxy policy needs Kubernetes 1.30 or later, because the
+chart installs ValidatingAdmissionPolicies and a cluster scoped
+`ClusterProxyTLSFloor` named `<proxy namespace>.<release>`. A pre-install and
+pre-upgrade hook Job installs the CRD and writes the floor, so there is nothing
+to apply by hand. A downgrade is one `helm upgrade` with
+`proxy.tls.pq.allowDowngrade=true` followed by one without it. An image change,
+including a chart version bump, needs the floor annotation first, and the Job
+prints the exact `kubectl annotate` command when it is missing. The chart guards
+the operator proxy the same way with `operator.proxyTLSFloorGuard.enabled`, and
+`proxy.namespace` or `spec.lfsProxy.namespace` moves the proxy into a dedicated
+namespace, which the guard requires unless `allowSharedNamespace` is set. See
 [Post-quantum key exchange](../../../docs/kafka-authentication.md#post-quantum-key-exchange)
-for the profiles, the limits and the downgrade rules.
+for the profiles, the limits, the exact `helm uninstall` and disable commands and
+[Upgrading to 2.3.0](../../../docs/kafka-authentication.md#upgrading-to-230).
 
 For existing installations, apply the CRDs explicitly before configuring
 `spec.security`; Helm does not upgrade schemas from `crds/`. Operator-managed

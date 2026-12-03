@@ -29,6 +29,8 @@ required = {
     'cmd/broker/offset_fetch.go',
     'pkg/operator/kafka_security.go',
     'pkg/operator/proxy_tls_pq.go',
+    'pkg/operator/proxy_namespace.go',
+    'pkg/operator/proxy_floor_job.go',
     'pkg/operator/kafka_acl_rollout.go',
     'pkg/operator/secret_cache.go',
 }

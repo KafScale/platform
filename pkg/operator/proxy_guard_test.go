@@ -482,7 +482,7 @@ func TestProxyNamespaceIsolation(t *testing.T) {
 	t.Setenv(proxyOperatorServiceAccount, "kafscale-operator")
 
 	cluster := isolatedCluster()
-	c, recorder, r := guardReconciler(t, cluster, nil)
+	_, _, r := guardReconciler(t, cluster, nil)
 	r.reconcileProxyNamespace(ctx, cluster)
 	condition := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
 	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != "ProxyNamespaceIsolated" {
@@ -519,7 +519,7 @@ func TestProxyNamespaceIsolation(t *testing.T) {
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "stray", Namespace: "proxy-ns", Labels: lfsProxyLabels(cluster)}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "managed", Namespace: "proxy-ns", Labels: lfsProxyLabels(cluster), OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "rs", APIVersion: "apps/v1", UID: "1"}}}},
 	}
-	c, recorder, r = guardReconciler(t, cluster, nil, objs...)
+	_, recorder, r := guardReconciler(t, cluster, nil, objs...)
 	r.reconcileProxyNamespace(ctx, cluster)
 	condition = meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
 	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != proxyNamespaceRiskReason {
@@ -637,7 +637,6 @@ func TestProxyNamespaceIsolation(t *testing.T) {
 	if meta.FindStatusCondition(failed.Status.Conditions, proxyNamespaceCondition) != nil {
 		t.Fatal("an unreadable floor leaves the condition alone")
 	}
-	_ = c
 }
 
 func TestRiskyRule(t *testing.T) {
