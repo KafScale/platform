@@ -423,3 +423,29 @@ func brokerStatefulSet(namespace, name string) *unstructured.Unstructured {
 	_ = unstructured.SetNestedField(s.Object, name, "spec", "serviceName")
 	return s
 }
+
+func renderDocsAllowEmpty(t *testing.T, showOnly string, extra ...string) []*unstructured.Unstructured {
+	t.Helper()
+	args := append([]string{"template", admissionRelease, chartDir, "--namespace", admissionNamespace, "--show-only", showOnly,
+		"--set", "proxy.enabled=true", "--set", "proxy.replicaCount=0",
+		"--set", "proxy.security.tlsSecretRef=tls", "--set", "proxy.security.identitySecretRef=identity",
+		"--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy"}, extra...)
+	out, err := exec.Command("helm", args...).CombinedOutput()
+	if err != nil {
+		if strings.Contains(string(out), "could not find template") {
+			return nil
+		}
+		t.Fatal(err, string(out))
+	}
+	var docs []*unstructured.Unstructured
+	for _, raw := range strings.Split(string(out), "\n---\n") {
+		obj := &unstructured.Unstructured{}
+		if err := yaml.Unmarshal([]byte(raw), &obj.Object); err != nil {
+			t.Fatal(err)
+		}
+		if obj.GetKind() != "" {
+			docs = append(docs, obj)
+		}
+	}
+	return docs
+}
