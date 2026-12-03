@@ -52,6 +52,8 @@ type PartitionLogOptions struct {
 	CheckOwnership func() error
 	// CommitOffsets publishes durable offsets while readers wait. It must not call this log.
 	CommitOffsets func(context.Context, *SegmentArtifact) error
+	// OnFenced runs when a scheduled flush fences this handle so the owner can evict it.
+	OnFenced func()
 }
 
 // PartitionLog coordinates buffering, segment serialization, S3 uploads, and caching.
@@ -75,6 +77,9 @@ type PartitionLog struct {
 	mu           sync.Mutex
 	s3sem        *semaphore.Weighted
 	flushTimer   *time.Timer
+	timerGen     uint64
+	flushFails   int
+	closed       bool
 
 	uploadConflict atomic.Pointer[partitionLogFailure]
 }
@@ -158,7 +163,10 @@ func (l *PartitionLog) releaseS3() {
 	}
 }
 
-const flushTimerTimeout = 30 * time.Second
+const (
+	flushTimerTimeout  = 30 * time.Second
+	maxFlushRetryDelay = 30 * time.Second
+)
 
 const (
 	restoreConcurrency      = 16
@@ -334,13 +342,42 @@ func (l *PartitionLog) AppendBatches(ctx context.Context, batches []RecordBatch,
 func (l *PartitionLog) DrainAndRelease(release func()) {
 	l.appendMu.Lock()
 	defer l.appendMu.Unlock()
+	if l.bufferedSize() > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), flushTimerTimeout)
+		_, _, err := l.appendLocked(ctx, nil, true, false)
+		cancel()
+		if err != nil {
+			l.logger().Warn("flush before release failed", "topic", l.topic, "partition", l.partition, "error", err)
+		}
+	}
+	l.mu.Lock()
+	l.stopFlushTimerLocked()
+	l.mu.Unlock()
 	release()
+}
+
+func (l *PartitionLog) bufferedSize() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buffer.Size()
+}
+
+// Close discards the pending flush timer and makes scheduled flushes do nothing.
+func (l *PartitionLog) Close() {
+	l.mu.Lock()
+	l.closed = true
+	l.stopFlushTimerLocked()
+	l.mu.Unlock()
 }
 
 // appendBatches also accepts an empty set for an explicit Flush.
 func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch, forceFlush, idempotent bool) (*AppendResult, bool, error) {
 	l.appendMu.Lock()
 	defer l.appendMu.Unlock()
+	return l.appendLocked(ctx, batches, forceFlush, idempotent)
+}
+
+func (l *PartitionLog) appendLocked(ctx context.Context, batches []RecordBatch, forceFlush, idempotent bool) (*AppendResult, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -422,6 +459,8 @@ func (l *PartitionLog) appendBatches(ctx context.Context, batches []RecordBatch,
 		}
 	}
 	l.buffer, l.nextOffset = staged, nextOffset
+	l.flushFails = 0
+	l.stopFlushTimerLocked()
 	for id, state := range producerUpdates {
 		l.producers[id] = state
 	}
@@ -467,16 +506,36 @@ func (l *PartitionLog) EarliestOffset() int64 {
 	return l.segments[0].baseOffset
 }
 
-func (l *PartitionLog) armFlushTimerLocked() {
-	interval := l.cfg.Buffer.FlushInterval
-	if interval <= 0 || l.flushTimer != nil {
-		return
+func (l *PartitionLog) flushDelayLocked() time.Duration {
+	delay := l.cfg.Buffer.FlushInterval
+	for i := 0; i < l.flushFails && delay < maxFlushRetryDelay; i++ {
+		delay = min(delay*2, maxFlushRetryDelay)
 	}
-	l.flushTimer = time.AfterFunc(interval, l.flushBuffered)
+	return delay
 }
 
-func (l *PartitionLog) flushBuffered() {
+func (l *PartitionLog) armFlushTimerLocked() {
+	if l.cfg.Buffer.FlushInterval <= 0 || l.flushTimer != nil || l.closed {
+		return
+	}
+	gen := l.timerGen
+	l.flushTimer = time.AfterFunc(l.flushDelayLocked(), func() { l.flushBuffered(gen) })
+}
+
+func (l *PartitionLog) stopFlushTimerLocked() {
+	if l.flushTimer != nil {
+		l.flushTimer.Stop()
+		l.flushTimer = nil
+	}
+	l.timerGen++
+}
+
+func (l *PartitionLog) flushBuffered(gen uint64) {
 	l.mu.Lock()
+	if l.closed || gen != l.timerGen {
+		l.mu.Unlock()
+		return
+	}
 	l.flushTimer = nil
 	l.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), flushTimerTimeout)
@@ -486,11 +545,18 @@ func (l *PartitionLog) flushBuffered() {
 		return
 	}
 	l.logger().Warn("scheduled flush failed", "topic", l.topic, "partition", l.partition, "error", err)
+	if errors.Is(err, ErrLogFenced) {
+		if l.cfg.OnFenced != nil {
+			l.cfg.OnFenced()
+		}
+		return
+	}
 	if l.CheckOwnership() != nil {
 		return
 	}
 	l.mu.Lock()
 	if l.buffer.Size() > 0 {
+		l.flushFails++
 		l.armFlushTimerLocked()
 	}
 	l.mu.Unlock()

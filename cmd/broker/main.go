@@ -2328,7 +2328,9 @@ func (h *handler) loadPartitionLog(ctx context.Context, topic string, partition 
 			if err != nil {
 				return nil, err
 			}
+			var plog *storage.PartitionLog
 			cfg := storage.PartitionLogOptions{PartitionLogConfig: h.logConfig, TimeIndexIntervalBatches: h.timeIndexBatches}
+			cfg.OnFenced = func() { h.dropConflictingPartitionLog(topic, partition, plog) }
 			if h.leaseManager != nil {
 				cfg.CheckOwnership = func() error {
 					if h.leaseManager.OwnershipToken(topic, partition) != token {
@@ -2340,12 +2342,12 @@ func (h *handler) loadPartitionLog(ctx context.Context, topic string, partition 
 			cfg.CommitOffsets = func(cbCtx context.Context, artifact *storage.SegmentArtifact) error {
 				err := h.updateLeasedLogOffsets(cbCtx, topic, storageName, partition, artifact.LastOffset, token)
 				if err != nil {
-					h.dropPartitionLog(topic, partition, token)
+					h.evictPartitionLog(topic, partition, plog)
 					h.logger.Error("update offsets failed", "error", err, "topic", topic, "partition", partition)
 				}
 				return err
 			}
-			plog := storage.NewPartitionLogWithOptions(h.s3Namespace, storageName, partition, nextOffset, h.s3, h.cache, cfg, nil, h.recordS3Op, h.s3sem)
+			plog = storage.NewPartitionLogWithOptions(h.s3Namespace, storageName, partition, nextOffset, h.s3, h.cache, cfg, nil, h.recordS3Op, h.s3sem)
 			lastOffset, err := plog.RestoreFromS3(ctx)
 			if err != nil {
 				h.logger.Error("restore partition log from S3 failed", "topic", topic, "partition", partition, "error", err)
@@ -2428,7 +2430,7 @@ func newHandler(store metadata.Store, s3Client storage.S3Client, brokerInfo prot
 	throughputWindow := time.Duration(parseEnvInt("KAFSCALE_THROUGHPUT_WINDOW_SEC", 60)) * time.Second
 	s3Namespace := envOrDefault("KAFSCALE_S3_NAMESPACE", "default")
 	segmentBytes := parseEnvInt("KAFSCALE_SEGMENT_BYTES", 4<<20)
-	flushInterval := time.Duration(parseEnvInt("KAFSCALE_FLUSH_INTERVAL_MS", 500)) * time.Millisecond
+	flushInterval := flushIntervalFromEnv(logger)
 	flushOnAck := parseEnvBool("KAFSCALE_PRODUCE_SYNC_FLUSH", true)
 	// 0 or negative disables the S3 concurrency limit (no semaphore, default HTTP pool).
 	s3Concurrency := parseEnvInt("KAFSCALE_S3_CONCURRENCY", defaultS3Concurrency)
@@ -2658,6 +2660,9 @@ func main() {
 	// this broker drains. Clearing ownership tokens fences in-flight appends,
 	// even on cached logs. Fenced produces return NOT_LEADER_OR_FOLLOWER so
 	// clients retry on the new owner.
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), shutdownFlushTimeout)
+	handler.flushAllLogs(flushCtx)
+	flushCancel()
 	if handler.leaseManager != nil {
 		handler.leaseManager.ReleaseAll()
 	}
@@ -3297,11 +3302,16 @@ func (h *handler) cachedPartitionLog(topic string, partition int32, token uint64
 
 func (h *handler) dropPartitionLog(topic string, partition int32, token uint64) {
 	h.logMu.Lock()
-	defer h.logMu.Unlock()
 	id := metadata.PartitionID{Topic: topic, Partition: partition}
+	var dropped *storage.PartitionLog
 	if h.logTokens[id] == token {
+		dropped = h.logs[topic][partition]
 		delete(h.logs[topic], partition)
 		delete(h.logTokens, id)
+	}
+	h.logMu.Unlock()
+	if dropped != nil {
+		dropped.Close()
 	}
 }
 
