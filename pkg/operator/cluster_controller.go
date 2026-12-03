@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,6 +59,7 @@ type ClusterReconciler struct {
 	Client    client.Client
 	Scheme    *runtime.Scheme
 	Publisher *SnapshotPublisher
+	Recorder  events.EventRecorder
 
 	snapshotAccess *snapshotAccessCache
 }
@@ -67,6 +69,7 @@ func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *Clust
 		Client:         mgr.GetClient(),
 		Scheme:         mgr.GetScheme(),
 		Publisher:      publisher,
+		Recorder:       mgr.GetEventRecorder("kafscale-operator"),
 		snapshotAccess: &snapshotAccessCache{},
 	}
 }

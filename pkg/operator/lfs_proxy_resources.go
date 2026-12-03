@@ -65,6 +65,10 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		return err
 	}
 	s3Checksum, s3ChecksumKnown := r.s3CredentialsChecksum(ctx, cluster)
+	tlsPolicy, err := proxyTLSPolicy(cluster)
+	if err != nil {
+		return err
+	}
 
 	deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
 		Name:      lfsProxyName(cluster),
@@ -72,6 +76,9 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 	}}
 
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
+		if containers := deploy.Spec.Template.Spec.Containers; len(containers) > 0 {
+			r.reportProxyTLSChange(ctx, cluster, containers[0].Env, tlsPolicy)
+		}
 		replicas := int32(2)
 		if cluster.Spec.LfsProxy.Replicas != nil && *cluster.Spec.LfsProxy.Replicas > 0 {
 			replicas = *cluster.Spec.LfsProxy.Replicas
@@ -93,6 +100,7 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
+		applyProxyTLSPolicy(&deploy.Spec.Template.Spec.Containers[0], tlsPolicy)
 		return controllerutil.SetControllerReference(cluster, deploy, r.Scheme)
 	})
 	return err

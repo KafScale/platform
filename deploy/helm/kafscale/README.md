@@ -267,6 +267,12 @@ Override them with `proxy.security.maxHandshakes`, `maxHandshakesPerIP`,
 from 1 through 60000; 0, null or an empty value uses the 1000 ms default. Helm
 rejects other values before deployment.
 
+Post-quantum key exchange for the proxy is set with `proxy.tls.pq.requirePQ`,
+`proxy.tls.pq.profile` and `proxy.tls.pq.allowDowngrade`, which need
+`proxy.security.tlsSecretRef`. See
+[Post-quantum key exchange](../../../docs/kafka-authentication.md#post-quantum-key-exchange)
+for the profiles, the limits and the downgrade rules.
+
 For existing installations, apply the CRDs explicitly before configuring
 `spec.security`; Helm does not upgrade schemas from `crds/`. Operator-managed
 workloads roll when the ACL Secret changes. For the standalone Helm proxy, run

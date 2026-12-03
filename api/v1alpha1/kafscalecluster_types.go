@@ -42,6 +42,21 @@ type KafscaleClusterSpec struct {
 	Etcd     EtcdSpec          `json:"etcd"`
 	Config   ClusterConfigSpec `json:"config,omitempty"`
 	LfsProxy LfsProxySpec      `json:"lfsProxy,omitempty"`
+	Proxy    ProxySpec         `json:"proxy,omitempty"`
+}
+
+type ProxySpec struct {
+	TLS ProxyTLSSpec `json:"tls,omitempty"`
+}
+
+type ProxyTLSSpec struct {
+	PQ ProxyTLSPQSpec `json:"pq,omitempty"`
+}
+
+type ProxyTLSPQSpec struct {
+	RequirePQ      bool   `json:"requirePQ,omitempty"`
+	Profile        string `json:"profile,omitempty"`
+	AllowDowngrade bool   `json:"allowDowngrade,omitempty"`
 }
 
 type BrokerSpec struct {

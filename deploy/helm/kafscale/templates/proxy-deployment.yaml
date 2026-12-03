@@ -24,6 +24,32 @@
 {{- $_ := required "proxy.security.tlsSecretRef is required for mTLS" .Values.proxy.security.tlsSecretRef }}
 {{- $_ := required "proxy.security.identitySecretRef is required for mTLS" .Values.proxy.security.identitySecretRef }}
 {{- end }}
+{{- $pqProfile := toString (dig "tls" "pq" "profile" "" .Values.proxy) }}
+{{- $pqRequire := eq (toString (dig "tls" "pq" "requirePQ" false .Values.proxy)) "true" }}
+{{- $pqAllowDowngrade := eq (toString (dig "tls" "pq" "allowDowngrade" false .Values.proxy)) "true" }}
+{{- $pqRank := dict "" 0 "hybrid-cnsa" 1 "pq-strict" 2 }}
+{{- if not (hasKey $pqRank $pqProfile) }}
+{{- fail (printf "proxy.tls.pq.profile must be empty, hybrid-cnsa or pq-strict, got %q" $pqProfile) }}
+{{- end }}
+{{- if and (or $pqRequire $pqProfile) (not .Values.proxy.security.tlsSecretRef) }}
+{{- fail "proxy.tls.pq requires proxy.security.tlsSecretRef, because the proxy needs a TLS listener to apply it to" }}
+{{- end }}
+{{- if not $pqAllowDowngrade }}
+{{- $current := lookup "apps/v1" "Deployment" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "proxy")) }}
+{{- if $current }}
+{{- $currentProfile := "" }}
+{{- $currentRequire := false }}
+{{- range $current.spec.template.spec.containers }}
+{{- range (default list .env) }}
+{{- if eq .name "KAFSCALE_PROXY_TLS_PROFILE" }}{{ $currentProfile = toString .value }}{{ end }}
+{{- if eq .name "KAFSCALE_PROXY_TLS_REQUIRE_PQ" }}{{ $currentRequire = eq (toString .value) "true" }}{{ end }}
+{{- end }}
+{{- end }}
+{{- if or (lt (int (get $pqRank $pqProfile)) (int (default 0 (get $pqRank $currentProfile)))) (and $currentRequire (not $pqRequire)) }}
+{{- fail "proxy.tls.pq would downgrade the running proxy; set proxy.tls.pq.allowDowngrade=true for this upgrade, then set it back to false" }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -95,6 +121,12 @@ spec:
               value: /etc/kafscale/security/tls/principals.json
             - name: KAFSCALE_PROXY_IDENTITY_KEY_FILE
               value: /etc/kafscale/security/identity/key
+{{- if or $pqRequire $pqProfile }}
+            - name: KAFSCALE_PROXY_TLS_PROFILE
+              value: {{ $pqProfile | quote }}
+            - name: KAFSCALE_PROXY_TLS_REQUIRE_PQ
+              value: {{ $pqRequire | quote }}
+{{- end }}
 {{- end }}
             - name: KAFSCALE_PROXY_ADDR
               value: ":{{ .Values.proxy.service.port }}"
