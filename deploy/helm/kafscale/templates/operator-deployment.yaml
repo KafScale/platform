@@ -79,6 +79,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.serviceAccountName
+            - name: KAFSCALE_OPERATOR_RELEASE
+              value: {{ include "kafscale.operatorRelease" . | quote }}
+            - name: KAFSCALE_PROXY_TRUSTED_SUBJECTS
+              value: {{ join "," (dig "guard" "trustedSubjects" (list) .Values.proxy) | quote }}
             - name: KAFSCALE_PROXY_TLS_ALLOWED_IMAGES
               value: {{ join "," (dig "proxyTLSFloorGuard" "allowedProxyImages" (list) .Values.operator) | quote }}
 {{- end }}

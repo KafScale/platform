@@ -26,6 +26,7 @@ operator:
   proxyTLSFloorGuard:
     enabled: false
     allowedProxyImages: []
+    allowSharedOperatorNamespace: false
   replicaCount: 1
   image:
     repository: ghcr.io/kafscale/kafscale-operator
@@ -196,9 +197,10 @@ console:
 proxy:
   namespace: ""
   guard:
-    enforceNamespaceIsolation: false
     allowSharedNamespace: false
     trustedControllers: []
+    trustedSubjects: []
+    allowedImages: []
   # mTLS Secrets are projected as files so new connections see rotations.
   security:
     maxHandshakes: 64

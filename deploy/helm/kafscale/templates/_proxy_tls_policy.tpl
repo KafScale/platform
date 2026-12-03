@@ -99,6 +99,11 @@
   expression: 'request.userInfo.username in {{ .trusted }}'
 {{- end -}}
 
+{{- define "kafscale.pq.trustedVar" -}}
+- name: trusted
+  expression: 'request.userInfo.username in {{ .trusted }}'
+{{- end -}}
+
 {{- define "kafscale.pq.binding" -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -144,7 +149,8 @@ spec:
 {{- $podMine := .podMine -}}
 {{- $podLabel := .podLabel -}}
 {{- $podMatch := printf "(%s) || (oldObject != null && (%s))" ($podLabel | replace "OBJ" "object") ($podLabel | replace "OBJ" "oldObject") -}}
-{{- $kafkaHead := dict "root" $root -}}
+{{- $allowRef := .paramRef | replace "parameterNotFoundAction: Deny" "parameterNotFoundAction: Allow" -}}
+{{- $svcRef := default .paramRef .svcParamRef -}}
 ---
 {{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-pod" $name)) }}
   matchConstraints:
@@ -224,6 +230,12 @@ spec:
       expression: 'has(namespaceObject.metadata.deletionTimestamp)'
     - name: collector
       expression: '{{ .collector }}'
+    - name: annotations
+      expression: 'request.operation != "DELETE" && has(object.metadata.annotations) ? object.metadata.annotations : {}'
+    - name: floorAnnotations
+      expression: 'has(params.spec.serviceAnnotations) ? params.spec.serviceAnnotations : {}'
+    - name: exemptAnnotations
+      expression: '["kubectl.kubernetes.io/last-applied-configuration", "kafscale.io/pq-allow-downgrade", "meta.helm.sh/release-name", "meta.helm.sh/release-namespace"]'
     - name: oldOwners
       expression: 'request.operation == "UPDATE" && has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []'
     - name: newOwners
@@ -239,12 +251,16 @@ spec:
       message: 'the proxy Service type must stay the type in spec.serviceType of the ClusterProxyTLSFloor while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
     - expression: '!variables.isProxy || request.operation == "DELETE" || !variables.floorActive || ((!has(object.spec.externalName) || object.spec.externalName == "") && (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0))'
       message: 'the proxy Service must not set externalName or externalIPs while a ClusterProxyTLSFloor is active'
-    - expression: '!variables.isProxy || request.operation == "DELETE" || !variables.floorActive || !has(object.metadata.annotations) || !object.metadata.annotations.exists(k, k.startsWith("service.beta.kubernetes.io/aws-load-balancer-ssl-") || k == "service.beta.kubernetes.io/aws-load-balancer-backend-protocol" || k.startsWith("service.beta.kubernetes.io/oci-load-balancer-tls") || k.startsWith("service.beta.kubernetes.io/oci-load-balancer-ssl") || k == "cloud.google.com/app-protocols" || k == "cloud.google.com/backend-config")'
-      message: 'the proxy Service must not carry cloud load balancer TLS annotations (ssl, backend-protocol, app-protocols, backend-config) while a ClusterProxyTLSFloor is active, because they move TLS termination to the load balancer'
+    - expression: '!variables.isProxy || request.operation == "DELETE" || !variables.floorActive || variables.allow || variables.name.endsWith("-metrics") || (variables.annotations.filter(k, !(k in variables.exemptAnnotations)).all(k, k in variables.floorAnnotations && variables.floorAnnotations[k] == variables.annotations[k]) && variables.floorAnnotations.all(k, k in variables.annotations && variables.annotations[k] == variables.floorAnnotations[k]))'
+      message: 'the annotations of the proxy Service must equal spec.serviceAnnotations of the ClusterProxyTLSFloor while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"; cloud load balancer annotations can move TLS termination to the load balancer'
+{{- if .createUser }}
+    - expression: '!variables.isProxy || request.operation != "CREATE" || !variables.floorActive || variables.allow || request.userInfo.username == {{ .createUser | quote }}'
+      message: 'only the operator service account {{ .createUser }} may create the proxy Service while a ClusterProxyTLSFloor is active, unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
+{{- end }}
     - expression: '!variables.isProxy || request.operation != "UPDATE" || !variables.floorActive || variables.allow || variables.oldOwners == variables.newOwners'
       message: 'the ownerReferences of the proxy Service cannot change while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
 ---
-{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-svc" $name) "paramRef" .paramRef "matchRes" .matchRes) }}
+{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-svc" $name) "paramRef" $svcRef "matchRes" .matchRes) }}
 ---
 {{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-net" $name)) }}
   matchConstraints:
@@ -252,14 +268,16 @@ spec:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["services"]
+        resources: ["services", "services/status"]
   matchConditions:
     - name: proxy-or-external-ips
-      expression: '(has(object.spec.externalIPs) && size(object.spec.externalIPs) > 0) || ({{ .svcMatch | replace "OBJ" "object" }})'
+      expression: '(has(object.spec.externalIPs) && size(object.spec.externalIPs) > 0) || (has(object.status) && has(object.status.loadBalancer) && has(object.status.loadBalancer.ingress) && size(object.status.loadBalancer.ingress) > 0) || ({{ .svcMatch | replace "OBJ" "object" }})'
   variables:
 {{ .svcVars | indent 4 }}
     - name: name
       expression: 'object.metadata.name'
+    - name: protected
+      expression: 'has(params.spec.protectedIPs) ? params.spec.protectedIPs : []'
     - name: selects
       expression: 'variables.nsOK && has(object.spec.selector) && {{ .selectsCEL }}'
     - name: svcAllow
@@ -272,10 +290,14 @@ spec:
   validations:
     - expression: '!variables.nsOK || !variables.floorActive || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0'
       message: 'no Service in the proxy namespace may set externalIPs while a ClusterProxyTLSFloor is active, because externalIPs can intercept the proxy address'
+    - expression: '!variables.floorActive || !has(object.spec.externalIPs) || !object.spec.externalIPs.exists(ip, ip in variables.protected)'
+      message: 'no Service may set an externalIP that is a ClusterIP or load balancer address of a proxy Service while a ClusterProxyTLSFloor is active, because externalIPs can intercept the proxy address'
+    - expression: '!variables.floorActive || variables.trusted || !has(object.status) || !has(object.status.loadBalancer) || !has(object.status.loadBalancer.ingress) || !object.status.loadBalancer.ingress.exists(i, has(i.ip) && i.ip in variables.protected)'
+      message: 'only the Kubernetes service and cloud controllers may put a proxy Service address into the load balancer status of a Service while a ClusterProxyTLSFloor is active; add other controllers with proxy.guard.trustedControllers'
     - expression: '!variables.selects || !variables.floorActive || variables.allow || variables.name in variables.names'
       message: 'only the proxy Service may select the proxy pods while a ClusterProxyTLSFloor is active unless the Service and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"'
 ---
-{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-net" $name) "paramRef" (.paramRef | replace "parameterNotFoundAction: Deny" "parameterNotFoundAction: Allow") "matchRes" .matchRes) }}
+{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-net" $name) "paramRef" $allowRef "matchRes" "") }}
 ---
 {{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-sts" $name)) }}
   matchConstraints:
@@ -302,7 +324,7 @@ spec:
 ---
 {{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-sts" $name) "paramRef" .paramRef "matchRes" .matchRes) }}
 ---
-{{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-eps" $name)) }}
+{{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-eps" $name) "noParam" true) }}
   matchConstraints:
     resourceRules:
       - apiGroups: ["discovery.k8s.io"]
@@ -317,19 +339,60 @@ spec:
     - name: proxy
       expression: '{{ include "kafscale.pq.epMatch" (dict "svcNameOnly" .svcNameOnly) }}'
   variables:
-{{ .svcVars | indent 4 }}
-    - name: target
-      expression: 'request.resource.resource == "endpoints" ? object.metadata.name : (has(object.metadata.labels) && ("kubernetes.io/service-name" in object.metadata.labels) ? object.metadata.labels["kubernetes.io/service-name"] : "")'
-    - name: oldTarget
-      expression: 'request.operation != "UPDATE" || oldObject == null ? "" : (request.resource.resource == "endpoints" ? oldObject.metadata.name : (has(oldObject.metadata.labels) && ("kubernetes.io/service-name" in oldObject.metadata.labels) ? oldObject.metadata.labels["kubernetes.io/service-name"] : ""))'
-    - name: isProxy
-      expression: 'variables.nsOK && (variables.target in variables.names || variables.oldTarget in variables.names)'
-{{ include "kafscale.pq.floorVars" (dict "trusted" $trusted) | indent 4 }}
+{{ include "kafscale.pq.trustedVar" (dict "trusted" $trusted) | indent 4 }}
   validations:
-    - expression: '!variables.isProxy || !variables.floorActive || variables.trusted'
-      message: 'only the Kubernetes endpoint controllers may write the EndpointSlices and Endpoints of the proxy Service while a ClusterProxyTLSFloor is active; a manual slice would redirect proxy traffic'
+    - expression: 'variables.trusted'
+      message: 'only the Kubernetes endpoint controllers may write the EndpointSlices and Endpoints of the proxy Service; a manual slice would redirect proxy traffic. Add other controllers with proxy.guard.trustedControllers'
 ---
-{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-eps" $name) "paramRef" (.paramRef | replace "parameterNotFoundAction: Deny" "parameterNotFoundAction: Allow") "matchRes" .matchRes) }}
+{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-eps" $name) "paramRef" "" "matchRes" .epRes) }}
+---
+{{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-sec" $name)) }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  variables:
+{{ .svcVars | indent 4 }}
+    - name: mine
+      expression: '{{ $podMine | replace "OBJ" "object" }}'
+{{ include "kafscale.pq.floorVars" (dict "trusted" $trusted) | indent 4 }}
+    - name: secrets
+      expression: 'has(params.spec.secrets) ? params.spec.secrets : []'
+    - name: usesSecret
+      expression: '{{ include "kafscale.pq.usesSecret" . }}'
+  validations:
+    - expression: '!variables.nsOK || !variables.floorActive || variables.mine || !variables.usesSecret'
+      message: 'only the proxy pods may use the Secrets listed in spec.secrets of the ClusterProxyTLSFloor while a ClusterProxyTLSFloor is active'
+---
+{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-sec" $name) "paramRef" $allowRef "matchRes" .matchRes) }}
+---
+{{ include "kafscale.pq.policyHead" (dict "root" $root "name" (printf "%s-exec" $name)) }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec", "pods/attach"]
+  variables:
+{{ .svcVars | indent 4 }}
+{{ include "kafscale.pq.floorVars" (dict "trusted" $trusted) | indent 4 }}
+    - name: isProxy
+      expression: 'variables.nsOK && request.name.startsWith({{ .execPrefix }})'
+  validations:
+    - expression: '!variables.isProxy || !variables.floorActive'
+      message: 'exec and attach are not allowed on proxy pods while a ClusterProxyTLSFloor is active; lower the floor first, which takes two steps'
+---
+{{ include "kafscale.pq.binding" (dict "root" $root "name" (printf "%s-exec" $name) "paramRef" $allowRef "matchRes" .matchRes) }}
+{{- end -}}
+
+{{- define "kafscale.pq.usesSecret" -}}
+{{- $parts := list "(has(object.spec.volumes) && object.spec.volumes.exists(v, (has(v.secret) && has(v.secret.secretName) && v.secret.secretName in variables.secrets) || (has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s, has(s.secret) && has(s.secret.name) && s.secret.name in variables.secrets))))" -}}
+{{- range $list := list "containers" "initContainers" "ephemeralContainers" -}}
+{{- $parts = append $parts (printf "(has(object.spec.%s) && object.spec.%s.exists(c, (has(c.env) && c.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && e.valueFrom.secretKeyRef.name in variables.secrets)) || (has(c.envFrom) && c.envFrom.exists(e, has(e.secretRef) && has(e.secretRef.name) && e.secretRef.name in variables.secrets))))" $list $list) -}}
+{{- end -}}
+{{- join " || " $parts -}}
 {{- end -}}
 
 {{- define "kafscale.pq.epMatch" -}}
@@ -348,7 +411,7 @@ spec:
 - name: lowered
   expression: 'request.operation == "UPDATE" && (variables.rank < variables.oldRank || (!object.spec.requirePQ && oldObject.spec.requirePQ))'
 - name: sameSpec
-  expression: 'request.operation == "UPDATE" && object.spec.namespace == oldObject.spec.namespace && (has(object.spec.image) ? object.spec.image : "") == (has(oldObject.spec.image) ? oldObject.spec.image : "") && (has(object.spec.serviceType) ? object.spec.serviceType : "") == (has(oldObject.spec.serviceType) ? oldObject.spec.serviceType : "") && (has(object.spec.ports) ? object.spec.ports : []) == (has(oldObject.spec.ports) ? oldObject.spec.ports : []) && (has(object.spec.services) ? object.spec.services : []) == (has(oldObject.spec.services) ? oldObject.spec.services : [])'
+  expression: 'request.operation == "UPDATE" && object.spec.namespace == oldObject.spec.namespace && (has(object.spec.image) ? object.spec.image : "") == (has(oldObject.spec.image) ? oldObject.spec.image : "") && (has(object.spec.serviceType) ? object.spec.serviceType : "") == (has(oldObject.spec.serviceType) ? oldObject.spec.serviceType : "") && (has(object.spec.ports) ? object.spec.ports : []) == (has(oldObject.spec.ports) ? oldObject.spec.ports : []) && (has(object.spec.services) ? object.spec.services : []) == (has(oldObject.spec.services) ? oldObject.spec.services : []) && (has(object.spec.secrets) ? object.spec.secrets : []) == (has(oldObject.spec.secrets) ? oldObject.spec.secrets : []) && (has(object.spec.serviceAnnotations) ? object.spec.serviceAnnotations : {}) == (has(oldObject.spec.serviceAnnotations) ? oldObject.spec.serviceAnnotations : {})'
 - name: newAnnotations
   expression: 'request.operation == "UPDATE" && has(object.metadata.annotations) ? object.metadata.annotations : {}'
 - name: oldAnnotations
@@ -358,6 +421,10 @@ spec:
 {{- end -}}
 
 {{- define "kafscale.pq.floorGuardRules" -}}
+{{- if .writers }}
+- expression: 'request.userInfo.username in {{ .writers }} || request.userInfo.groups.exists(g, g in {{ .writers }})'
+  message: 'only the floor hook service account, system:masters and proxy.guard.trustedSubjects may write ClusterProxyTLSFloor objects of this release'
+{{- end }}
 {{- if .operatorUser }}
 - expression: 'request.userInfo.username == {{ .operatorUser | quote }}'
   message: 'only the operator service account {{ .operatorUser }} may write operator ClusterProxyTLSFloor objects'
@@ -367,48 +434,5 @@ spec:
 - expression: 'request.operation != "DELETE" || (variables.oldAllow && variables.oldRank == 0 && !oldObject.spec.requirePQ)'
   message: 'the ClusterProxyTLSFloor can be deleted only after it was lowered to no policy under the annotation kafscale.io/pq-allow-downgrade "true"'
 - expression: 'request.operation != "UPDATE" || variables.oldAllow || (!variables.lowered && variables.sameSpec && variables.sameMeta)'
-  message: 'the ClusterProxyTLSFloor cannot be lowered, and its image, ports, services, serviceType, namespace, labels and annotations cannot change, unless it already carries the annotation kafscale.io/pq-allow-downgrade "true"'
-{{- end -}}
-
-{{- define "kafscale.pq.isolationRisks" -}}
-{{- $ns := .ns -}}
-{{- $root := .root -}}
-{{- $operatorSA := printf "system:serviceaccount:%s:%s" $root.Release.Namespace (include "kafscale.operatorServiceAccountName" $root) -}}
-{{- $extra := dig "guard" "trustedSubjects" (list) $root.Values.proxy -}}
-{{- $bindings := list -}}
-{{- $rbs := lookup "rbac.authorization.k8s.io/v1" "RoleBinding" $ns "" -}}
-{{- range $b := (default (list) (get (default dict $rbs) "items")) }}{{ $bindings = append $bindings $b }}{{ end -}}
-{{- $crbs := lookup "rbac.authorization.k8s.io/v1" "ClusterRoleBinding" "" "" -}}
-{{- range $b := (default (list) (get (default dict $crbs) "items")) }}{{ $bindings = append $bindings $b }}{{ end -}}
-{{- $risks := list -}}
-{{- range $b := $bindings -}}
-{{- $rname := $b.roleRef.name -}}
-{{- $role := dict -}}
-{{- if eq $b.roleRef.kind "Role" -}}
-{{- $role = lookup "rbac.authorization.k8s.io/v1" "Role" $ns $rname -}}
-{{- else -}}
-{{- $role = lookup "rbac.authorization.k8s.io/v1" "ClusterRole" "" $rname -}}
-{{- end -}}
-{{- $risky := false -}}
-{{- if ne $rname "cluster-admin" -}}
-{{- range $rule := (default (list) (get (default dict $role) "rules")) -}}
-{{- $verbs := default (list) $rule.verbs -}}
-{{- $res := default (list) $rule.resources -}}
-{{- $write := or (has "*" $verbs) (has "create" $verbs) (has "update" $verbs) (has "patch" $verbs) -}}
-{{- $read := or (has "*" $verbs) (has "get" $verbs) (has "list" $verbs) -}}
-{{- $wRes := or (has "*" $res) (has "pods" $res) (has "services" $res) (has "endpoints" $res) (has "endpointslices" $res) -}}
-{{- $rRes := or (has "*" $res) (has "secrets" $res) -}}
-{{- if or (and $write $wRes) (and $read $rRes) -}}{{- $risky = true -}}{{- end -}}
-{{- end -}}
-{{- end -}}
-{{- if $risky -}}
-{{- range $s := (default (list) $b.subjects) -}}
-{{- $full := $s.name -}}
-{{- if eq $s.kind "ServiceAccount" -}}{{- $full = printf "system:serviceaccount:%s:%s" (default "" $s.namespace) $s.name -}}{{- end -}}
-{{- $trusted := or (hasPrefix "system:" $full) (and (eq $s.kind "ServiceAccount") (eq (default "" $s.namespace) "kube-system")) (eq $full $operatorSA) (has $full $extra) -}}
-{{- if not $trusted -}}{{- $risks = append $risks (printf "%s %s grants %s to %s" $b.kind $b.metadata.name $rname $full) -}}{{- end -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
-{{- join "; " $risks -}}
+  message: 'the ClusterProxyTLSFloor cannot be lowered, and its image, ports, services, secrets, serviceAnnotations, serviceType, namespace, labels and annotations cannot change, unless it already carries the annotation kafscale.io/pq-allow-downgrade "true"'
 {{- end -}}

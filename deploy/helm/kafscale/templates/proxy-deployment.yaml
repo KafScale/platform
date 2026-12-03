@@ -45,7 +45,6 @@
 {{- $policyName := include "kafscale.proxyTLSPolicyName" . }}
 {{- $proxyNamespace := include "kafscale.proxyNamespace" . }}
 {{- $hasFloorCRD := .Capabilities.APIVersions.Has "kafscale.io/v1/ClusterProxyTLSFloor" }}
-{{- $hasLegacyFloorCRD := .Capabilities.APIVersions.Has "kafscale.io/v1/ProxyTLSFloor" }}
 {{- $binding := lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicyBinding" "" (printf "%s-dep" $policyName) }}
 {{- $liveFloor := dict }}
 {{- if $hasFloorCRD }}
@@ -53,13 +52,6 @@
 {{- end }}
 {{- if and $binding (not $liveFloor) }}
 {{- fail (printf "the admission binding %s-dep exists but the ClusterProxyTLSFloor %s does not, so every proxy Deployment write would be denied; restore the floor from a backup, or create a ClusterProxyTLSFloor named %s with spec.namespace %s and the profile, requirePQ and image the proxy is meant to run" $policyName $floorName $floorName $proxyNamespace) }}
-{{- end }}
-{{- if and $liveFloor (not $pqAllowDowngrade) }}
-{{- $floorSpec := default dict (get $liveFloor "spec") }}
-{{- $floorHolds := or (ne (toString (get $floorSpec "profile")) "") (eq (toString (get $floorSpec "requirePQ")) "true") }}
-{{- if and $floorHolds (ne (toString (get $floorSpec "image")) $proxyImage) }}
-{{- fail (printf "the proxy image %s differs from the image %q held by the ClusterProxyTLSFloor %s, so the Deployment update would be denied; a floor writer must first run: kubectl annotate clusterproxytlsfloor %s kafscale.io/pq-allow-downgrade=true && kubectl patch clusterproxytlsfloor %s --type merge -p '{\"spec\":{\"image\":\"%s\"}}', then run helm upgrade, then kubectl annotate clusterproxytlsfloor %s kafscale.io/pq-allow-downgrade-" $proxyImage (toString (get $floorSpec "image")) $floorName $floorName $floorName $proxyImage $floorName) }}
-{{- end }}
 {{- end }}
 {{- if not $pqAllowDowngrade }}
 {{- $heldProfile := "" }}
@@ -84,47 +76,12 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if $hasLegacyFloorCRD }}
-{{- $legacy := lookup "kafscale.io/v1" "ProxyTLSFloor" $proxyNamespace (printf "%s-proxy-tls-floor" .Release.Name) }}
-{{- if $legacy }}
-{{- $legacySpec := default dict (get $legacy "spec") }}
-{{- if gt (int (default 0 (get $pqRank (toString (get $legacySpec "profile"))))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString (get $legacySpec "profile") }}{{ end }}
-{{- if eq (toString (get $legacySpec "requirePQ")) "true" }}{{ $heldRequire = true }}{{ end }}
-{{- end }}
-{{- end }}
 {{- if $liveFloor }}
 {{- if gt (int (default 0 (get $pqRank (toString $liveFloor.spec.profile)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString $liveFloor.spec.profile }}{{ end }}
 {{- if $liveFloor.spec.requirePQ }}{{ $heldRequire = true }}{{ end }}
 {{- end }}
 {{- if or (lt (int (get $pqRank $pqProfile)) (int (get $pqRank $heldProfile))) (and $heldRequire (not $pqRequire)) }}
 {{- fail (printf "proxy.tls.pq would lower the policy held by the running proxy or its ClusterProxyTLSFloor (profile %q, requirePQ %t); set proxy.tls.pq.allowDowngrade=true for this upgrade, then set it back to false" $heldProfile $heldRequire) }}
-{{- end }}
-{{- end }}
-{{- $guardEnforce := eq (toString (dig "guard" "enforceNamespaceIsolation" false .Values.proxy)) "true" }}
-{{- $allowShared := eq (toString (dig "guard" "allowSharedNamespace" false .Values.proxy)) "true" }}
-{{- if and $guardEnforce (or $pqRequire $pqProfile) }}
-{{- range $endpoint := (default (list) .Values.proxy.etcdEndpoints) }}
-{{- $parts := splitList "." (trimSuffix ":2379" (regexReplaceAll "^[a-z]+://" $endpoint "")) }}
-{{- if and (ge (len $parts) 2) (eq (index $parts 1) $proxyNamespace) (not $allowShared) }}
-{{- fail (printf "the proxy namespace %s is also the broker namespace of %s; set proxy.namespace to a dedicated namespace, or set proxy.guard.allowSharedNamespace=true to accept the risk" $proxyNamespace $endpoint) }}
-{{- end }}
-{{- end }}
-{{- $risks := include "kafscale.pq.isolationRisks" (dict "root" . "ns" $proxyNamespace) }}
-{{- if and $risks (not $allowShared) }}
-{{- fail (printf "the proxy namespace %s is not isolated, because non-admin subjects hold rights on its pods, services, endpoints or secrets: %s; remove those bindings, or set proxy.guard.allowSharedNamespace=true to accept the risk" $proxyNamespace $risks) }}
-{{- end }}
-{{- $stray := list }}
-{{- $pods := lookup "v1" "Pod" $proxyNamespace "" }}
-{{- range (default (list) (get (default dict $pods) "items")) }}
-{{- $labels := default dict .metadata.labels }}
-{{- if and (eq (toString (get $labels "app.kubernetes.io/instance")) $.Release.Name) (eq (toString (get $labels "app.kubernetes.io/component")) "proxy") }}
-{{- $owned := false }}
-{{- range (default (list) .metadata.ownerReferences) }}{{ if eq .kind "ReplicaSet" }}{{ $owned = true }}{{ end }}{{ end }}
-{{- if not $owned }}{{ $stray = append $stray .metadata.name }}{{ end }}
-{{- end }}
-{{- end }}
-{{- if and $stray (not $allowShared) }}
-{{- fail (printf "the proxy namespace %s holds proxy pods that no ReplicaSet manages: %s; delete them, or set proxy.guard.allowSharedNamespace=true to accept the risk" $proxyNamespace (join ", " $stray)) }}
 {{- end }}
 {{- end }}
 apiVersion: apps/v1

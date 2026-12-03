@@ -45,6 +45,10 @@
 {{- $labelMatch := printf `has(OBJ.metadata.labels) && ("app.kubernetes.io/instance" in OBJ.metadata.labels) && OBJ.metadata.labels["app.kubernetes.io/instance"] == %s && ("app.kubernetes.io/component" in OBJ.metadata.labels) && OBJ.metadata.labels["app.kubernetes.io/component"] == "proxy"` (.Release.Name | quote) }}
 {{- $paramRef := printf "paramRef:\n  name: %s\n  parameterNotFoundAction: Deny" $floorName }}
 {{- $matchRes := printf "matchResources:\n  namespaceSelector:\n    matchLabels:\n      kubernetes.io/metadata.name: %s" $proxyNamespace }}
+{{- $writerList := concat (list "system:masters" (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.proxyFloorJobName" .))) (dig "guard" "trustedSubjects" (list) .Values.proxy) }}
+{{- $quotedWriters := list }}
+{{- range $writerList }}{{ $quotedWriters = append $quotedWriters (quote .) }}{{ end }}
+{{- $writers := printf "[%s]" (join ", " $quotedWriters) }}
 {{- $svcVars := printf "- name: nsOK\n  expression: 'params.spec.namespace == request.namespace'\n- name: names\n  expression: '[%s]'" ($deployName | quote) }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -86,7 +90,7 @@ spec:
       message: 'the proxy pod template must keep the labels app.kubernetes.io/instance={{ .Release.Name }} and app.kubernetes.io/component=proxy unless {{ $deployAllowText }}'
 ---
 {{ include "kafscale.pq.binding" (dict "root" . "name" (printf "%s-dep" $vapName) "paramRef" $paramRef "matchRes" $matchRes) }}
-{{ include "kafscale.pq.guardSet" (dict "root" . "name" $vapName "container" "proxy" "podMounts" $podMounts "paramRef" $paramRef "matchRes" $matchRes "podSelector" (printf "objectSelector:\n  matchLabels:\n    app.kubernetes.io/instance: %s\n    app.kubernetes.io/component: proxy" (.Release.Name | quote)) "svcNames" (printf "[%s]" ($deployName | quote)) "svcSelector" "" "podLabel" $labelMatch "podMine" (printf "(%s) && params.spec.namespace == request.namespace" $labelMatch) "svcMatch" (printf "OBJ.metadata.name == %s || (has(OBJ.spec.selector) && (\"app.kubernetes.io/instance\" in OBJ.spec.selector) && OBJ.spec.selector[\"app.kubernetes.io/instance\"] == %s && (\"app.kubernetes.io/component\" in OBJ.spec.selector) && OBJ.spec.selector[\"app.kubernetes.io/component\"] == \"proxy\")" ($deployName | quote) (.Release.Name | quote)) "svcNameOnly" (printf "NAMEREF == %s" ($deployName | quote)) "svcVars" $svcVars "selectsCEL" (printf "(\"app.kubernetes.io/instance\" in object.spec.selector) && object.spec.selector[\"app.kubernetes.io/instance\"] == %s && (\"app.kubernetes.io/component\" in object.spec.selector) && object.spec.selector[\"app.kubernetes.io/component\"] == \"proxy\"" (.Release.Name | quote)) "selectorEq" $selectorCEL "collector" "false") }}
+{{ include "kafscale.pq.guardSet" (dict "root" . "name" $vapName "container" "proxy" "podMounts" $podMounts "paramRef" $paramRef "matchRes" $matchRes "podSelector" (printf "objectSelector:\n  matchLabels:\n    app.kubernetes.io/instance: %s\n    app.kubernetes.io/component: proxy" (.Release.Name | quote)) "svcNames" (printf "[%s]" ($deployName | quote)) "svcSelector" "" "svcParamRef" "" "createUser" "" "epRes" $matchRes "execPrefix" (printf "%s" ((printf "%s-" $deployName) | quote)) "podLabel" $labelMatch "podMine" (printf "(%s) && params.spec.namespace == request.namespace" $labelMatch) "svcMatch" (printf "OBJ.metadata.name == %s || (has(OBJ.spec.selector) && (\"app.kubernetes.io/instance\" in OBJ.spec.selector) && OBJ.spec.selector[\"app.kubernetes.io/instance\"] == %s && (\"app.kubernetes.io/component\" in OBJ.spec.selector) && OBJ.spec.selector[\"app.kubernetes.io/component\"] == \"proxy\")" ($deployName | quote) (.Release.Name | quote)) "svcNameOnly" (printf "NAMEREF == %s" ($deployName | quote)) "svcVars" $svcVars "selectsCEL" (printf "(\"app.kubernetes.io/instance\" in object.spec.selector) && object.spec.selector[\"app.kubernetes.io/instance\"] == %s && (\"app.kubernetes.io/component\" in object.spec.selector) && object.spec.selector[\"app.kubernetes.io/component\"] == \"proxy\"" (.Release.Name | quote)) "selectorEq" $selectorCEL "collector" "false") }}
 ---
 {{ include "kafscale.pq.policyHead" (dict "root" . "name" (printf "%s-floor" $vapName) "noParam" true) }}
   matchConstraints:
@@ -103,7 +107,7 @@ spec:
   validations:
     - expression: 'request.operation != "CREATE" || (object.metadata.name == {{ $floorName | quote }} && object.spec.namespace == {{ $proxyNamespace | quote }})'
       message: 'the release already has a ClusterProxyTLSFloor named {{ $floorName }}; do not create another floor for this release, and spec.namespace must be {{ $proxyNamespace }}'
-{{ include "kafscale.pq.floorGuardRules" (dict "operatorUser" "") | indent 4 }}
+{{ include "kafscale.pq.floorGuardRules" (dict "operatorUser" "" "writers" $writers) | indent 4 }}
 ---
 {{ include "kafscale.pq.binding" (dict "root" . "name" (printf "%s-floor" $vapName) "paramRef" "" "matchRes" "") }}
 {{- end }}
