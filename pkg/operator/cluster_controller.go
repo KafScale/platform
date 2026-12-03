@@ -80,8 +80,9 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.snapshotAccess.forget(req.String())
+			return ctrl.Result{}, r.cleanupProxyObjects(ctx, req.NamespacedName)
 		}
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		return ctrl.Result{}, err
 	}
 
 	initialConditions := append([]metav1.Condition(nil), cluster.Status.Conditions...)
@@ -145,6 +146,12 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		Message:            "Etcd metadata publish succeeded",
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	})
+	if message, notReady := proxyNamespaceNotReady(&cluster); notReady {
+		if err := r.updateStatus(ctx, &cluster, metav1.ConditionFalse, proxyNamespaceRiskReason, message); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: snapshotRecheck}, nil
+	}
 	if err := r.updateStatus(ctx, &cluster, metav1.ConditionTrue, "Ready", "Reconciled"); err != nil {
 		return ctrl.Result{}, err
 	}

@@ -38,7 +38,7 @@ func TestWhitespaceCredentialsSecretRefIsNoReference(t *testing.T) {
 	if broker := r.brokerContainer(cluster, []string{"http://etcd:2379"}); len(broker.EnvFrom) != 0 {
 		t.Fatalf("broker container references secret %+v, want no reference", broker.EnvFrom)
 	}
-	for _, env := range r.lfsProxyContainer(cluster, []string{"http://etcd:2379"}).Env {
+	for _, env := range r.lfsProxyContainer(cluster, []string{"http://etcd:2379"}, lfsProxyImageFor(cluster)).Env {
 		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
 			t.Fatalf("LFS proxy env %s references secret %q, want no reference", env.Name, env.ValueFrom.SecretKeyRef.Name)
 		}

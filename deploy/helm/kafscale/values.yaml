@@ -24,7 +24,8 @@ rbac:
 
 operator:
   proxyTLSFloorGuard:
-    enabled: true
+    enabled: false
+    allowedProxyImages: []
   replicaCount: 1
   image:
     repository: ghcr.io/kafscale/kafscale-operator
@@ -193,6 +194,11 @@ console:
     tls: []
 
 proxy:
+  namespace: ""
+  guard:
+    enforceNamespaceIsolation: false
+    allowSharedNamespace: false
+    trustedControllers: []
   # mTLS Secrets are projected as files so new connections see rotations.
   security:
     maxHandshakes: 64

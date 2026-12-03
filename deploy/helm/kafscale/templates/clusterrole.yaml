@@ -28,7 +28,7 @@ rules:
     resources: ["events"]
     verbs: ["create", "patch", "update"]
   - apiGroups: ["kafscale.io"]
-    resources: ["kafscaleclusters", "kafscaleclusters/status", "kafscaletopics", "kafscaletopics/status", "proxytlsfloors"]
+    resources: ["kafscaleclusters", "kafscaleclusters/status", "kafscaletopics", "kafscaletopics/status", "clusterproxytlsfloors"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
@@ -48,4 +48,12 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+{{- if dig "proxyTLSFloorGuard" "enabled" false .Values.operator }}
+  - apiGroups: ["kafscale.io"]
+    resources: ["proxytlsfloors"]
+    verbs: ["get", "list"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list", "watch"]
+{{- end }}
 {{- end }}

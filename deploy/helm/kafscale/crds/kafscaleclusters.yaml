@@ -1081,6 +1081,12 @@ spec:
                       type: string
                     imagePullPolicy:
                       type: string
+                    namespace:
+                      type: string
+                      description: Namespace for the LFS proxy Deployment and Services. Empty keeps the namespace of the cluster.
+                    allowSharedNamespace:
+                      type: boolean
+                      description: Accepts a proxy namespace that is not isolated. The operator logs the opt-out.
                     backends:
                       type: array
                       items:
@@ -2270,6 +2276,12 @@ spec:
                       type: string
                     imagePullPolicy:
                       type: string
+                    namespace:
+                      type: string
+                      description: Namespace for the LFS proxy Deployment and Services. Empty keeps the namespace of the cluster.
+                    allowSharedNamespace:
+                      type: boolean
+                      description: Accepts a proxy namespace that is not isolated. The operator logs the opt-out.
                     backends:
                       type: array
                       items:

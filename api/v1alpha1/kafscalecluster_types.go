@@ -131,6 +131,8 @@ type LfsProxySpec struct {
 	Replicas               *int32              `json:"replicas,omitempty"`
 	Image                  string              `json:"image,omitempty"`
 	ImagePullPolicy        string              `json:"imagePullPolicy,omitempty"`
+	Namespace              string              `json:"namespace,omitempty"`
+	AllowSharedNamespace   bool                `json:"allowSharedNamespace,omitempty"`
 	Backends               []string            `json:"backends,omitempty"`
 	AdvertisedHost         string              `json:"advertisedHost,omitempty"`
 	AdvertisedPort         *int32              `json:"advertisedPort,omitempty"`

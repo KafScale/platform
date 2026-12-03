@@ -285,13 +285,13 @@ func TestProxyTLSPolicyHelpers(t *testing.T) {
 		return &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("n", 80) + tail}}
 	}
 	first, second := proxyTLSFloorName(long("a")), proxyTLSFloorName(long("b"))
-	if len(first) > 63 || strings.HasSuffix(first, "-") || first == second {
+	if len(first) > 253 || strings.HasSuffix(first, "-") || first == second {
 		t.Fatal("long cluster names share or overflow the floor name", first, second)
 	}
 	if label := proxyTLSFloorLabel(long("a")); len(label) > 63 || label == proxyTLSFloorLabel(long("b")) || len(validation.IsValidLabelValue(label)) != 0 {
 		t.Fatal("invalid floor label", label)
 	}
-	if proxyTLSFloorName(pqCluster("", false)) != "kafscale-pq-proxy-tls-floor" {
+	if proxyTLSFloorName(pqCluster("", false)) != pqCluster("", false).Namespace+".kafscale-pq-proxy-tls-floor" {
 		t.Fatal("short floor names must not change")
 	}
 	for _, value := range []string{"", "no-equals", "profile=pq-strict,other=1", "profile=cnsa2,requirePQ=false"} {
@@ -312,7 +312,7 @@ func TestProxyTLSPolicyHelpers(t *testing.T) {
 		},
 	}).Build()
 	r := &ClusterReconciler{Client: c, Scheme: scheme}
-	if _, err := r.proxyTLSFloorPolicy(ctx, cluster); err == nil {
+	if _, _, err := r.proxyTLSFloorPolicy(ctx, cluster); err == nil {
 		t.Fatal("floor get error ignored")
 	}
 	if _, _, err := r.resolveProxyTLSPolicy(ctx, cluster, nil, ""); err == nil {
@@ -324,7 +324,7 @@ func TestProxyTLSPolicyHelpers(t *testing.T) {
 	_ = unstructured.SetNestedField(broken.Object, true, "spec", "requirePQ")
 	c = fake.NewClientBuilder().WithScheme(scheme).WithObjects(broken).Build()
 	r = &ClusterReconciler{Client: c, Scheme: scheme}
-	if _, err := r.proxyTLSFloorPolicy(ctx, cluster); err == nil {
+	if _, _, err := r.proxyTLSFloorPolicy(ctx, cluster); err == nil {
 		t.Fatal("invalid floor accepted")
 	}
 }
@@ -344,7 +344,7 @@ func TestProxyTLSLiveAndSettleHelpers(t *testing.T) {
 	if _, _, err := r.loadLiveProxyTLS(ctx, &appsv1.Deployment{ObjectMeta: key}); err == nil {
 		t.Fatal("deployment get error ignored")
 	}
-	if _, _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
+	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
 		t.Fatal("settle ignored resolve error")
 	}
 
@@ -375,7 +375,7 @@ func TestProxyTLSLiveAndSettleHelpers(t *testing.T) {
 		},
 	}).Build()
 	r = &ClusterReconciler{Client: c, Scheme: scheme}
-	if _, _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
+	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
 		t.Fatal("settle ignored floor write error")
 	}
 }
@@ -393,28 +393,28 @@ func TestProxyTLSFloorTwoStepLowering(t *testing.T) {
 		},
 	}).Build()
 	r := &ClusterReconciler{Client: c, Scheme: scheme}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}, lfsProxyImage); err != nil {
 		t.Fatal(err)
 	}
 	if len(writes) != 0 {
 		t.Fatal("create must not update", writes)
 	}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}); err != nil || len(writes) != 0 {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}, lfsProxyImage); err != nil || len(writes) != 0 {
 		t.Fatal("an unchanged floor must not be written", err, writes)
 	}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}, lfsProxyImage); err != nil {
 		t.Fatal(err)
 	}
 	if len(writes) != 2 || writes[0] != "pq-strict/true" || writes[1] != "hybrid-cnsa/true" {
 		t.Fatal("lowering must annotate first and lower second", writes)
 	}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}, lfsProxyImage); err != nil {
 		t.Fatal(err)
 	}
 	if len(writes) != 3 || writes[2] != "hybrid-cnsa/" {
 		t.Fatal("the annotation must be cleared on the next apply", writes)
 	}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}); err != nil || len(writes) != 4 {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err != nil || len(writes) != 4 {
 		t.Fatal("raising must be a single write", err, writes)
 	}
 }
@@ -425,7 +425,7 @@ func TestProxyTLSFloorEdgeCases(t *testing.T) {
 	cluster := pqCluster("", false)
 
 	r := &ClusterReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).Build(), Scheme: scheme}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}, lfsProxyImage); err != nil {
 		t.Fatal(err)
 	}
 	if floor, err := r.loadProxyTLSFloor(ctx, cluster); err != nil || floor != nil {
@@ -442,13 +442,13 @@ func TestProxyTLSFloorEdgeCases(t *testing.T) {
 		},
 	}).Build()
 	r = &ClusterReconciler{Client: missing, Scheme: scheme}
-	if policy, err := r.proxyTLSFloorPolicy(ctx, cluster); err != nil || policy.Enforced() {
+	if policy, _, err := r.proxyTLSFloorPolicy(ctx, cluster); err != nil || policy.Enforced() {
 		t.Fatal("a missing CRD must read as no floor", policy, err)
 	}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}, lfsProxyImage); err != nil {
 		t.Fatal("an empty policy needs no CRD", err)
 	}
-	if err := r.applyProxyTLSFloor(ctx, pqCluster(authn.TLSProfileStrict, true), authn.PQPolicy{Profile: authn.TLSProfileStrict}); err == nil || !strings.Contains(err.Error(), "proxytlsfloors.yaml") {
+	if err := r.applyProxyTLSFloor(ctx, pqCluster(authn.TLSProfileStrict, true), authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Fatal("a policy without the CRD must say how to fix it", err)
 	}
 
@@ -458,7 +458,7 @@ func TestProxyTLSFloorEdgeCases(t *testing.T) {
 		},
 	}).Build()
 	r = &ClusterReconciler{Client: failing, Scheme: scheme}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err == nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}, lfsProxyImage); err == nil {
 		t.Fatal("floor get error ignored")
 	}
 
@@ -466,7 +466,7 @@ func TestProxyTLSFloorEdgeCases(t *testing.T) {
 	_ = unstructured.SetNestedField(stored.Object, "cnsa2", "spec", "profile")
 	_ = unstructured.SetNestedField(stored.Object, false, "spec", "requirePQ")
 	r = &ClusterReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build(), Scheme: scheme}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err == nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}, lfsProxyImage); err == nil {
 		t.Fatal("an invalid stored floor must be refused")
 	}
 
@@ -487,7 +487,7 @@ func TestProxyTLSFloorEdgeCases(t *testing.T) {
 		return &ClusterReconciler{Client: c, Scheme: scheme}
 	}
 	for _, failAt := range []int{1, 2} {
-		if err := updateFails(failAt).applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}); err == nil {
+		if err := updateFails(failAt).applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}, lfsProxyImage); err == nil {
 			t.Fatal("update error ignored", failAt)
 		}
 	}

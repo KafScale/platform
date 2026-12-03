@@ -200,7 +200,7 @@ func TestOperatorProxyPQAdmission(t *testing.T) {
 	if err := applyDocs(ctx, c, policies); err != nil {
 		t.Fatal(err)
 	}
-	floorGVK := schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"}
+	floorGVK := schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ClusterProxyTLSFloor"}
 	const operatorImage = "ghcr.io/kafscale/kafscale-lfs-proxy:v2"
 	newFloor := func(cluster, profile string) *unstructured.Unstructured {
 		floor := &unstructured.Unstructured{}

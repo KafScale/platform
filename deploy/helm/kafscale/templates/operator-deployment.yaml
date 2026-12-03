@@ -72,6 +72,12 @@ spec:
               value: "{{ ternary "Always" "IfNotPresent" .Values.operator.brokerImage.useLatest }}"
             - name: LFS_PROXY_IMAGE
               value: "{{ .Values.operator.lfsProxyImage.repository }}:{{ ternary "latest" (default .Chart.AppVersion .Values.operator.lfsProxyImage.tag) .Values.operator.lfsProxyImage.useLatest }}"
+{{- if dig "proxyTLSFloorGuard" "enabled" false .Values.operator }}
+            - name: KAFSCALE_PROXY_TLS_GUARD
+              value: "true"
+            - name: KAFSCALE_PROXY_TLS_ALLOWED_IMAGES
+              value: {{ join "," (dig "proxyTLSFloorGuard" "allowedProxyImages" (list) .Values.operator) | quote }}
+{{- end }}
             - name: LFS_PROXY_IMAGE_PULL_POLICY
               value: "{{ ternary "Always" "IfNotPresent" .Values.operator.lfsProxyImage.useLatest }}"
             - name: KAFSCALE_OPERATOR_ETCD_IMAGE

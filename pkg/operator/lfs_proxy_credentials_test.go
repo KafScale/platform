@@ -65,7 +65,7 @@ func TestLfsProxyContainerResolvesS3CredentialSecretKeys(t *testing.T) {
 		},
 	}
 	r := &ClusterReconciler{}
-	container := r.lfsProxyContainer(cluster, []string{"http://etcd:2379"})
+	container := r.lfsProxyContainer(cluster, []string{"http://etcd:2379"}, lfsProxyImageFor(cluster))
 
 	cases := []struct {
 		name                               string

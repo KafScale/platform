@@ -54,26 +54,33 @@ func (r *ClusterReconciler) reconcileLfsProxyResources(ctx context.Context, clus
 		return err
 	}
 	if lfsProxyMetricsEnabled(cluster.Spec.LfsProxy) {
-		return r.reconcileLfsProxyMetricsService(ctx, cluster)
+		err := r.reconcileLfsProxyMetricsService(ctx, cluster)
+		r.reconcileProxyNamespace(ctx, cluster)
+		return err
 	}
-	return r.deleteLfsProxyMetricsService(ctx, cluster)
+	err := r.deleteLfsProxyMetricsService(ctx, cluster)
+	r.reconcileProxyNamespace(ctx, cluster)
+	return err
 }
 
 func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, cluster *kafscalev1.KafscaleCluster, endpoints []string) error {
-	checksum, err := r.kafkaACLChecksum(ctx, cluster)
+	ns := proxyNamespace(cluster)
+	view := cluster.DeepCopy()
+	view.Namespace = ns
+	checksum, err := r.kafkaACLChecksum(ctx, view)
 	if err != nil {
 		return err
 	}
-	s3Checksum, s3ChecksumKnown := r.s3CredentialsChecksum(ctx, cluster)
+	s3Checksum, s3ChecksumKnown := r.s3CredentialsChecksum(ctx, view)
 	deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
 		Name:      lfsProxyName(cluster),
-		Namespace: cluster.Namespace,
+		Namespace: ns,
 	}}
 	liveEnv, liveAnn, err := r.loadLiveProxyTLS(ctx, deploy)
 	if err != nil {
 		return err
 	}
-	applied, blocked, err := r.settleProxyTLS(ctx, cluster, liveEnv, liveAnn)
+	decision, err := r.settleProxyTLS(ctx, cluster, liveEnv, liveAnn)
 	if err != nil {
 		return err
 	}
@@ -95,25 +102,25 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		deploy.Spec.Template.Spec.SecurityContext = restrictedPodSecurityContext(true)
 		deploy.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 		deploy.Spec.Template.Spec.Containers = []corev1.Container{
-			r.lfsProxyContainer(cluster, endpoints),
+			r.lfsProxyContainer(cluster, endpoints, decision.image),
 		}
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
-		stampProxyTLS(deploy, applied, lfsProxyHTTPEnabled(cluster.Spec.LfsProxy))
-		return controllerutil.SetControllerReference(cluster, deploy, r.Scheme)
+		stampProxyTLS(deploy, decision.policy, lfsProxyHTTPEnabled(cluster.Spec.LfsProxy))
+		return r.ownProxyObject(cluster, deploy)
 	})
 	if err != nil {
 		return err
 	}
-	r.recordProxyTLS(ctx, cluster, liveEnv, liveAnn, applied, blocked, result)
+	r.recordProxyTLS(ctx, cluster, liveEnv, liveAnn, decision, result)
 	return nil
 }
 
 func (r *ClusterReconciler) reconcileLfsProxyService(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
 	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
 		Name:      lfsProxyName(cluster),
-		Namespace: cluster.Namespace,
+		Namespace: proxyNamespace(cluster),
 	}}
 
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
@@ -125,14 +132,14 @@ func (r *ClusterReconciler) reconcileLfsProxyService(ctx context.Context, cluste
 		}
 
 		svc.Labels = labels
-		svc.Spec.Selector = labels
+		svc.Spec.Selector = lfsProxyLabels(cluster)
 		svc.Spec.Ports = ports
 		svc.Spec.Type = parseServiceType(cluster.Spec.LfsProxy.Service.Type)
 		svc.Annotations = annotations
 		if len(cluster.Spec.LfsProxy.Service.LoadBalancerSourceRanges) > 0 {
 			svc.Spec.LoadBalancerSourceRanges = append([]string{}, cluster.Spec.LfsProxy.Service.LoadBalancerSourceRanges...)
 		}
-		return controllerutil.SetControllerReference(cluster, svc, r.Scheme)
+		return r.ownProxyObject(cluster, svc)
 	})
 	return err
 }
@@ -140,7 +147,7 @@ func (r *ClusterReconciler) reconcileLfsProxyService(ctx context.Context, cluste
 func (r *ClusterReconciler) reconcileLfsProxyMetricsService(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
 	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
 		Name:      lfsProxyMetricsName(cluster),
-		Namespace: cluster.Namespace,
+		Namespace: proxyNamespace(cluster),
 	}}
 
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
@@ -148,10 +155,10 @@ func (r *ClusterReconciler) reconcileLfsProxyMetricsService(ctx context.Context,
 		ports := []corev1.ServicePort{servicePort("metrics", lfsProxyMetricsPort(cluster.Spec.LfsProxy))}
 
 		svc.Labels = labels
-		svc.Spec.Selector = labels
+		svc.Spec.Selector = lfsProxyLabels(cluster)
 		svc.Spec.Ports = ports
 		svc.Spec.Type = corev1.ServiceTypeClusterIP
-		return controllerutil.SetControllerReference(cluster, svc, r.Scheme)
+		return r.ownProxyObject(cluster, svc)
 	})
 	return err
 }
@@ -159,37 +166,22 @@ func (r *ClusterReconciler) reconcileLfsProxyMetricsService(ctx context.Context,
 func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
 	deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
 		Name:      lfsProxyName(cluster),
-		Namespace: cluster.Namespace,
+		Namespace: proxyNamespace(cluster),
 	}}
 	if err := r.Client.Delete(ctx, deploy); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	if err := r.deleteLfsProxyMetricsService(ctx, cluster); err != nil {
+	if err := r.deleteProxyService(ctx, cluster, lfsProxyMetricsName(cluster)); err != nil {
 		return err
 	}
-	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
-		Name:      lfsProxyName(cluster),
-		Namespace: cluster.Namespace,
-	}}
-	if err := r.Client.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
+	return r.deleteProxyService(ctx, cluster, lfsProxyName(cluster))
 }
 
 func (r *ClusterReconciler) deleteLfsProxyMetricsService(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
-	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
-		Name:      lfsProxyMetricsName(cluster),
-		Namespace: cluster.Namespace,
-	}}
-	if err := r.Client.Delete(ctx, svc); err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
+	return r.deleteProxyService(ctx, cluster, lfsProxyMetricsName(cluster))
 }
 
-func (r *ClusterReconciler) lfsProxyContainer(cluster *kafscalev1.KafscaleCluster, endpoints []string) corev1.Container {
-	image := lfsProxyImageFor(cluster)
+func (r *ClusterReconciler) lfsProxyContainer(cluster *kafscalev1.KafscaleCluster, endpoints []string, image string) corev1.Container {
 	pullPolicy := parsePullPolicy(lfsProxyImagePullPolicy)
 	if strings.TrimSpace(cluster.Spec.LfsProxy.ImagePullPolicy) != "" {
 		pullPolicy = parsePullPolicy(cluster.Spec.LfsProxy.ImagePullPolicy)

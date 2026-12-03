@@ -16,14 +16,16 @@
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: proxytlsfloors.kafscale.io
+  name: clusterproxytlsfloors.kafscale.io
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   group: kafscale.io
-  scope: Namespaced
+  scope: Cluster
   names:
-    plural: proxytlsfloors
-    singular: proxytlsfloor
-    kind: ProxyTLSFloor
+    plural: clusterproxytlsfloors
+    singular: clusterproxytlsfloor
+    kind: ClusterProxyTLSFloor
   versions:
     - name: v1
       served: true
@@ -36,10 +38,23 @@ spec:
           properties:
             spec:
               type: object
+              x-kubernetes-validations:
+                - rule: "self.namespace == oldSelf.namespace"
+                  message: "spec.namespace is immutable"
               required:
+                - namespace
                 - profile
                 - requirePQ
               properties:
+                namespace:
+                  type: string
+                  minLength: 1
+                serviceType:
+                  type: string
+                services:
+                  type: array
+                  items:
+                    type: string
                 profile:
                   type: string
                   enum:

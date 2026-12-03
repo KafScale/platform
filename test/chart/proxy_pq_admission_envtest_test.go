@@ -311,7 +311,7 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 		spec(d)["initContainers"] = []any{map[string]any{"name": "copy", "image": "busybox:1.36"}}
 	}))
 
-	floorGVK := schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"}
+	floorGVK := schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ClusterProxyTLSFloor"}
 	floorObject := func() *unstructured.Unstructured {
 		live := &unstructured.Unstructured{}
 		live.SetGroupVersionKind(floorGVK)
@@ -385,7 +385,7 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	if out, err := liveRender(strict...); err != nil {
 		t.Fatal("the unchanged image must render against the live floor", err, out)
 	}
-	wantPatch := "kubectl -n " + admissionNamespace + " patch proxytlsfloor pq-proxy-tls-floor --type merge -p '{\"spec\":{\"image\":\"" + upgradedImage + "\"}}'"
+	wantPatch := "kubectl -n " + admissionNamespace + " patch clusterproxytlsfloor pq-proxy-tls-floor --type merge -p '{\"spec\":{\"image\":\"" + upgradedImage + "\"}}'"
 	out, err := liveRender(append(strict, "--set", "proxy.image.tag=v9.9.9")...)
 	if err == nil || !strings.Contains(out, wantPatch) {
 		t.Fatal("an image change before the floor patch must fail early and print the patch command", err, out)
@@ -435,13 +435,13 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	}
 	renamedFloor := renderDocs(t, "templates/proxy-tls-admission.yaml", append(strict, "--set", "fullnameOverride=other")...)
 	for _, doc := range renamedFloor {
-		if doc.GetKind() == "ProxyTLSFloor" && doc.GetName() != "pq-proxy-tls-floor" {
+		if doc.GetKind() == "ClusterProxyTLSFloor" && doc.GetName() != "pq-proxy-tls-floor" {
 			t.Fatal("the floor name must not depend on fullnameOverride", doc.GetName())
 		}
 	}
 
 	floor := &unstructured.Unstructured{}
-	floor.SetGroupVersionKind(schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ProxyTLSFloor"})
+	floor.SetGroupVersionKind(schema.GroupVersionKind{Group: "kafscale.io", Version: "v1", Kind: "ClusterProxyTLSFloor"})
 	floorKey := client.ObjectKey{Namespace: admissionNamespace, Name: "pq-proxy-tls-floor"}
 	if err := c.Get(ctx, floorKey, floor); err != nil {
 		t.Fatal(err)
@@ -558,7 +558,7 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 	weakerValues := renderDocs(t, "templates/proxy-tls-admission.yaml", "--set", "proxy.tls.pq.profile="+authn.TLSProfileHybridCNSA)
 	var weakerFloor *unstructured.Unstructured
 	for _, doc := range weakerValues {
-		if doc.GetKind() == "ProxyTLSFloor" {
+		if doc.GetKind() == "ClusterProxyTLSFloor" {
 			weakerFloor = doc
 		}
 	}
@@ -637,7 +637,7 @@ func TestProxyPQAdmissionBypasses(t *testing.T) {
 		t.Fatal("deleting the floor must be admitted once its namespace is terminating", err)
 	}
 	out, err = liveRender(strict...)
-	if err == nil || !strings.Contains(out, "exists but the ProxyTLSFloor pq-proxy-tls-floor does not") || strings.Contains(out, "delete the bindings") {
+	if err == nil || !strings.Contains(out, "exists but the ClusterProxyTLSFloor pq-proxy-tls-floor does not") || strings.Contains(out, "delete the bindings") {
 		t.Fatal("a binding without its floor must fail the render without advising to delete the bindings", err, out)
 	}
 }

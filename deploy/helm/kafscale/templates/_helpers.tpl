@@ -66,7 +66,7 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
 {{- define "kafscale.proxyTLSFloorName" -}}
-{{- printf "%s-proxy-tls-floor" .Release.Name | trunc 253 | trimSuffix "-" -}}
+{{- printf "%s.%s" (include "kafscale.proxyNamespace" .) .Release.Name | trunc 253 | trimSuffix "-" -}}
 {{- end -}}
 
 {{- define "kafscale.proxyTLSPolicyName" -}}

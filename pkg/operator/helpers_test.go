@@ -1653,7 +1653,7 @@ func TestLfsProxyContainerAllOptions(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster).Build()
 	r := &ClusterReconciler{Client: c, Scheme: scheme}
 
-	container := r.lfsProxyContainer(cluster, []string{"http://etcd:2379"})
+	container := r.lfsProxyContainer(cluster, []string{"http://etcd:2379"}, lfsProxyImageFor(cluster))
 
 	if container.Image != "custom-lfs:latest" {
 		t.Fatalf("expected custom image, got %q", container.Image)
@@ -1786,7 +1786,7 @@ func TestLfsProxyContainerKMSKeyARN(t *testing.T) {
 		cluster := &kafscalev1.KafscaleCluster{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"}}
 		cluster.Spec.S3.KMSKeyARN = tc.spec
 		cluster.Spec.LfsProxy.Enabled = true
-		container := (&ClusterReconciler{}).lfsProxyContainer(cluster, []string{"http://etcd:2379"})
+		container := (&ClusterReconciler{}).lfsProxyContainer(cluster, []string{"http://etcd:2379"}, lfsProxyImageFor(cluster))
 		var values []string
 		for _, env := range container.Env {
 			if env.Name == "KAFSCALE_LFS_PROXY_S3_KMS_ARN" {

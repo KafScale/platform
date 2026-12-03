@@ -121,7 +121,11 @@ func (r *ClusterReconciler) reconcileKafkaNetworkPolicy(ctx context.Context, clu
 		return nil
 	}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, policy, func() error {
-		peers := []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "kafscale-lfs-proxy", "cluster": cluster.Name}}}}
+		proxyPeer := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "kafscale-lfs-proxy", "cluster": cluster.Name}}}
+		if ns := proxyNamespace(cluster); ns != cluster.Namespace {
+			proxyPeer.NamespaceSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": ns}}
+		}
+		peers := []networkingv1.NetworkPolicyPeer{proxyPeer}
 		if len(s.ProxyPodSelector) != 0 {
 			peers = append(peers, networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: s.ProxyPodSelector}})
 		}

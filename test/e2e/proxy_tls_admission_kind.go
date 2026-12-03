@@ -45,12 +45,12 @@ func (k *proxyTLSKind) floor() string { return k.release + "-proxy-tls-floor" }
 
 func (k *proxyTLSKind) clearFloorAllow() {
 	k.t.Helper()
-	k.must("kubectl", "-n", k.ns, "annotate", "proxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade-")
+	k.must("kubectl", "-n", k.ns, "annotate", "clusterproxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade-")
 }
 
 func (k *proxyTLSKind) annotateFloor() {
 	k.t.Helper()
-	k.must("kubectl", "-n", k.ns, "annotate", "proxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade=true", "--overwrite")
+	k.must("kubectl", "-n", k.ns, "annotate", "clusterproxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade=true", "--overwrite")
 }
 
 func (k *proxyTLSKind) policy(suffix string) string {
@@ -136,8 +136,8 @@ func (k *proxyTLSKind) template(file string, values ...string) string {
 
 func (k *proxyTLSKind) state() (floor, floorAllow, deployProfile, deployAllow string) {
 	k.t.Helper()
-	floor = strings.TrimSpace(k.must("kubectl", "-n", k.ns, "get", "proxytlsfloor", k.floor(), "-o", "jsonpath={.spec.profile}/{.spec.requirePQ}"))
-	floorAllow = strings.TrimSpace(k.must("kubectl", "-n", k.ns, "get", "proxytlsfloor", k.floor(), "-o", `jsonpath={.metadata.annotations.kafscale\.io/pq-allow-downgrade}`))
+	floor = strings.TrimSpace(k.must("kubectl", "-n", k.ns, "get", "clusterproxytlsfloor", k.floor(), "-o", "jsonpath={.spec.profile}/{.spec.requirePQ}"))
+	floorAllow = strings.TrimSpace(k.must("kubectl", "-n", k.ns, "get", "clusterproxytlsfloor", k.floor(), "-o", `jsonpath={.metadata.annotations.kafscale\.io/pq-allow-downgrade}`))
 	deployProfile = strings.TrimSpace(k.must("kubectl", "-n", k.ns, "get", "deployment", k.deployment(), "-o", `jsonpath={range .spec.template.spec.containers[0].env[?(@.name=="KAFSCALE_PROXY_TLS_PROFILE")]}{.value}{end}`))
 	deployAllow = strings.TrimSpace(k.must("kubectl", "-n", k.ns, "get", "deployment", k.deployment(), "-o", `jsonpath={.metadata.annotations.kafscale\.io/pq-allow-downgrade}`))
 	return
@@ -155,9 +155,9 @@ func (k *proxyTLSKind) cleanup(ctx context.Context) {
 	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), k.policy("operator-proxy-pod"), k.policy("operator-proxy-eph"), k.policy("operator-proxy-svc"), "--ignore-not-found")
 	_ = execCommand(ctx, "kubectl", "delete", "validatingadmissionpolicy", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"), k.policy("operator-tls-floor"), k.policy("operator-proxy-pod"), k.policy("operator-proxy-eph"), k.policy("operator-proxy-svc"), "--ignore-not-found")
 	_ = execCommand(ctx, "helm", "uninstall", k.release, "--namespace", k.ns, "--ignore-not-found")
-	_ = execCommand(ctx, "kubectl", "delete", "proxytlsfloors.kafscale.io", "-l", "app=kafscale-proxy-tls-floor", "-A", "--ignore-not-found")
+	_ = execCommand(ctx, "kubectl", "delete", "clusterproxytlsfloors.kafscale.io", "-l", "app=kafscale-proxy-tls-floor", "-A", "--ignore-not-found")
 	_ = execCommand(ctx, "kubectl", "delete", "namespace", k.ns, "--ignore-not-found", "--wait=true", "--timeout=120s")
-	_ = execCommand(ctx, "kubectl", "delete", "crd", "proxytlsfloors.kafscale.io", "--ignore-not-found")
+	_ = execCommand(ctx, "kubectl", "delete", "crd", "clusterproxytlsfloors.kafscale.io", "--ignore-not-found")
 }
 
 func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
@@ -186,8 +186,8 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	k.cleanup(ctx)
 	t.Cleanup(func() { k.cleanup(context.Background()) })
 	k.must("kubectl", "create", "namespace", k.ns)
-	k.must("kubectl", "apply", "-f", filepath.Join(k.chart, "crds", "proxytlsfloors.yaml"))
-	k.must("kubectl", "wait", "--for=condition=Established", "crd/proxytlsfloors.kafscale.io", "--timeout=60s")
+	k.must("kubectl", "apply", "-f", filepath.Join(k.chart, "crds", "clusterproxytlsfloors.yaml"))
+	k.must("kubectl", "wait", "--for=condition=Established", "crd/clusterproxytlsfloors.kafscale.io", "--timeout=60s")
 
 	strict := "proxy.tls.pq.profile=" + authn.TLSProfileStrict
 	hybrid := "proxy.tls.pq.profile=" + authn.TLSProfileHybridCNSA
@@ -228,9 +228,9 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 
 	t.Run("floor", func(t *testing.T) {
 		k.t = t
-		k.deniedByPolicy("floor edit", "kubectl", "-n", k.ns, "patch", "proxytlsfloor", k.floor(), "--type", "merge", "-p", `{"spec":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
-		k.deniedByPolicy("floor requirePQ edit", "kubectl", "-n", k.ns, "patch", "proxytlsfloor", k.floor(), "--type", "merge", "-p", `{"spec":{"requirePQ":false,"profile":""}}`)
-		k.deniedByPolicy("floor delete", "kubectl", "-n", k.ns, "delete", "proxytlsfloor", k.floor())
+		k.deniedByPolicy("floor edit", "kubectl", "-n", k.ns, "patch", "clusterproxytlsfloor", k.floor(), "--type", "merge", "-p", `{"spec":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
+		k.deniedByPolicy("floor requirePQ edit", "kubectl", "-n", k.ns, "patch", "clusterproxytlsfloor", k.floor(), "--type", "merge", "-p", `{"spec":{"requirePQ":false,"profile":""}}`)
+		k.deniedByPolicy("floor delete", "kubectl", "-n", k.ns, "delete", "clusterproxytlsfloor", k.floor())
 		k.expectState("after floor attempts", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
 	})
 
@@ -287,7 +287,7 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	t.Run("uninstall and reinstall", func(t *testing.T) {
 		k.t = t
 		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
-		if out, err := k.kubectl("get", "proxytlsfloor", k.floor()); err != nil {
+		if out, err := k.kubectl("get", "clusterproxytlsfloor", k.floor()); err != nil {
 			t.Fatalf("uninstall removed the floor:\n%s", out)
 		}
 		out, err := k.helm("install", hybrid)
@@ -297,9 +297,9 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
 		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
 		k.annotateFloor()
-		k.must("kubectl", "-n", k.ns, "delete", "proxytlsfloor", k.floor())
+		k.must("kubectl", "-n", k.ns, "delete", "clusterproxytlsfloor", k.floor())
 		out, err = k.helm("install", strict)
-		k.denied("install with a binding and no floor", out, err, "exists but the ProxyTLSFloor")
+		k.denied("install with a binding and no floor", out, err, "exists but the ClusterProxyTLSFloor")
 		k.must("kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"))
 		waitForUnguardedDeployments(t, ctx, k.ns)
 		k.mustHelm("install", strict)
@@ -331,7 +331,7 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 		k.t = t
 		name := "kafscale-demo-proxy-tls-floor"
 		manifest := `apiVersion: kafscale.io/v1
-kind: ProxyTLSFloor
+kind: ClusterProxyTLSFloor
 metadata:
   name: ` + name + `
   namespace: ` + k.ns + `
@@ -351,12 +351,12 @@ spec:
 		}
 		lower := `{"spec":{"profile":"` + authn.TLSProfileHybridCNSA + `"}}`
 		k.must("kubectl", "apply", "-f", path)
-		k.deniedByPolicy("operator floor edit", "kubectl", "-n", k.ns, "patch", "proxytlsfloor", name, "--type", "merge", "-p", lower)
-		k.deniedByPolicy("operator floor label removal", "kubectl", "-n", k.ns, "label", "proxytlsfloor", name, "app-")
-		k.deniedByPolicy("operator floor delete", "kubectl", "-n", k.ns, "delete", "proxytlsfloor", name)
-		k.must("kubectl", "-n", k.ns, "annotate", "proxytlsfloor", name, "kafscale.io/pq-allow-downgrade=true")
-		k.must("kubectl", "-n", k.ns, "patch", "proxytlsfloor", name, "--type", "merge", "-p", lower)
-		k.must("kubectl", "-n", k.ns, "delete", "proxytlsfloor", name)
+		k.deniedByPolicy("operator floor edit", "kubectl", "-n", k.ns, "patch", "clusterproxytlsfloor", name, "--type", "merge", "-p", lower)
+		k.deniedByPolicy("operator floor label removal", "kubectl", "-n", k.ns, "label", "clusterproxytlsfloor", name, "app-")
+		k.deniedByPolicy("operator floor delete", "kubectl", "-n", k.ns, "delete", "clusterproxytlsfloor", name)
+		k.must("kubectl", "-n", k.ns, "annotate", "clusterproxytlsfloor", name, "kafscale.io/pq-allow-downgrade=true")
+		k.must("kubectl", "-n", k.ns, "patch", "clusterproxytlsfloor", name, "--type", "merge", "-p", lower)
+		k.must("kubectl", "-n", k.ns, "delete", "clusterproxytlsfloor", name)
 	})
 }
 
