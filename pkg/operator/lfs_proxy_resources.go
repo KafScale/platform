@@ -109,6 +109,9 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 	}
 
 	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
+		if err := r.adoptable(cluster, deploy); err != nil {
+			return err
+		}
 		replicas := int32(2)
 		if cluster.Spec.LfsProxy.Replicas != nil && *cluster.Spec.LfsProxy.Replicas > 0 {
 			replicas = *cluster.Spec.LfsProxy.Replicas
@@ -147,6 +150,9 @@ func (r *ClusterReconciler) reconcileLfsProxyService(ctx context.Context, cluste
 	}}
 
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
+		if err := r.adoptable(cluster, svc); err != nil {
+			return err
+		}
 		labels := lfsProxyLabels(cluster)
 		annotations := copyStringMap(cluster.Spec.LfsProxy.Service.Annotations)
 		ports := []corev1.ServicePort{servicePort("kafka", lfsProxyPort(cluster.Spec.LfsProxy))}
@@ -174,6 +180,9 @@ func (r *ClusterReconciler) reconcileLfsProxyMetricsService(ctx context.Context,
 	}}
 
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
+		if err := r.adoptable(cluster, svc); err != nil {
+			return err
+		}
 		labels := lfsProxyLabels(cluster)
 		ports := []corev1.ServicePort{servicePort("metrics", lfsProxyMetricsPort(cluster.Spec.LfsProxy))}
 

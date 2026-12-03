@@ -90,9 +90,6 @@ func (r *ClusterReconciler) adoptable(cluster *kafscalev1.KafscaleCluster, obj c
 }
 
 func (r *ClusterReconciler) ownProxyObject(cluster *kafscalev1.KafscaleCluster, obj client.Object) error {
-	if err := r.adoptable(cluster, obj); err != nil {
-		return err
-	}
 	if obj.GetNamespace() == cluster.Namespace {
 		return controllerutil.SetControllerReference(cluster, obj, r.Scheme)
 	}
