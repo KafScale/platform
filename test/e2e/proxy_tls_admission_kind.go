@@ -41,7 +41,17 @@ type proxyTLSKind struct {
 
 func (k *proxyTLSKind) deployment() string { return k.release + "-kafscale-proxy" }
 
-func (k *proxyTLSKind) floor() string { return k.release + "-kafscale-proxy-tls-floor" }
+func (k *proxyTLSKind) floor() string { return k.release + "-proxy-tls-floor" }
+
+func (k *proxyTLSKind) clearFloorAllow() {
+	k.t.Helper()
+	k.must("kubectl", "-n", k.ns, "annotate", "proxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade-")
+}
+
+func (k *proxyTLSKind) annotateFloor() {
+	k.t.Helper()
+	k.must("kubectl", "-n", k.ns, "annotate", "proxytlsfloor", k.floor(), "kafscale.io/pq-allow-downgrade=true", "--overwrite")
+}
 
 func (k *proxyTLSKind) policy(suffix string) string {
 	return k.ns + "-" + k.release + "-" + suffix
@@ -176,6 +186,8 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	k.cleanup(ctx)
 	t.Cleanup(func() { k.cleanup(context.Background()) })
 	k.must("kubectl", "create", "namespace", k.ns)
+	k.must("kubectl", "apply", "-f", filepath.Join(k.chart, "crds", "proxytlsfloors.yaml"))
+	k.must("kubectl", "wait", "--for=condition=Established", "crd/proxytlsfloors.kafscale.io", "--timeout=60s")
 
 	strict := "proxy.tls.pq.profile=" + authn.TLSProfileStrict
 	hybrid := "proxy.tls.pq.profile=" + authn.TLSProfileHybridCNSA
@@ -200,6 +212,17 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 			`[{"op":"add","path":"/spec/template/spec/containers/0/env/-","value":{"name":"`+authn.TLSProfileEnv+`","value":""}}]`)
 		k.deniedByPolicy("kubectl edit style replace", "kubectl", "-n", k.ns, "patch", "deployment", k.deployment(), "--type", "strategic", "-p",
 			`{"spec":{"template":{"spec":{"containers":[{"name":"proxy","env":[{"name":"`+authn.TLSProfileEnv+`","value":"`+authn.TLSProfileHybridCNSA+`"}]}]}}}}`)
+		k.deniedByPolicy("command override", "kubectl", "-n", k.ns, "patch", "deployment", k.deployment(), "--type", "json", "-p",
+			`[{"op":"add","path":"/spec/template/spec/containers/0/command","value":["/bin/sh","-c","KAFSCALE_PROXY_TLS_PROFILE= exec /usr/local/bin/kafscale-proxy"]}]`)
+		k.deniedByPolicy("args override", "kubectl", "-n", k.ns, "patch", "deployment", k.deployment(), "--type", "json", "-p",
+			`[{"op":"add","path":"/spec/template/spec/containers/0/args","value":["--help"]}]`)
+		k.deniedByPolicy("full object writer with image and annotation", "kubectl", "-n", k.ns, "patch", "deployment", k.deployment(), "--type", "strategic", "-p",
+			`{"metadata":{"annotations":{"kafscale.io/proxy-image":"ghcr.io/kafscale/kafscale-proxy:v1.0.0"}},"spec":{"template":{"spec":{"containers":[{"name":"proxy","image":"ghcr.io/kafscale/kafscale-proxy:v1.0.0"}]}}}}`)
+		k.must("kubectl", "-n", k.ns, "annotate", "deployment", k.deployment(), "kafscale.io/pq-allow-downgrade=true")
+		k.deniedByPolicy("weaker env with only the Deployment annotation", "kubectl", "-n", k.ns, "set", "env", "deployment/"+k.deployment(), authn.TLSProfileEnv+"=")
+		k.deniedByPolicy("command override with only the Deployment annotation", "kubectl", "-n", k.ns, "patch", "deployment", k.deployment(), "--type", "json", "-p",
+			`[{"op":"add","path":"/spec/template/spec/containers/0/command","value":["/bin/sh"]}]`)
+		k.must("kubectl", "-n", k.ns, "annotate", "deployment", k.deployment(), "kafscale.io/pq-allow-downgrade-")
 		k.expectState("after edits", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
 	})
 
@@ -220,20 +243,38 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 		out, err = k.run("helm", "rollback", k.release, "1", "--namespace", k.ns)
 		k.denied("helm rollback to a weaker revision", out, err, "denied request")
 		k.expectState("after helm attempts", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
+		out, err = k.helm("upgrade", hybrid, "fullnameOverride=other")
+		k.denied("helm upgrade with a rename and lower values", out, err, "would lower the policy")
+		out, err = k.helm("upgrade", "fullnameOverride=other")
+		k.denied("helm upgrade with a rename and the policy off", out, err, "would lower the policy")
+		renamedLower := k.template("templates/proxy-deployment.yaml", hybrid, "fullnameOverride=other")
+		k.deniedByPolicy("renamed Deployment with lower values", "kubectl", "-n", k.ns, "apply", "-f", renamedLower)
+		renamedOff := k.template("templates/proxy-deployment.yaml", "fullnameOverride=other")
+		k.deniedByPolicy("renamed Deployment with the policy off", "kubectl", "-n", k.ns, "apply", "-f", renamedOff)
+		renamedSame := k.template("templates/proxy-deployment.yaml", strict, "fullnameOverride=other")
+		k.must("kubectl", "-n", k.ns, "apply", "-f", renamedSame)
+		k.must("kubectl", "-n", k.ns, "delete", "deployment", "other-proxy")
+		k.expectState("after rename attempts", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
 		k.mustHelm("upgrade", strict)
 	})
 
 	t.Run("allowed downgrade and full disable", func(t *testing.T) {
 		k.t = t
+		out, err := k.helm("upgrade", hybrid, allow)
+		k.denied("an annotated downgrade before the floor is annotated", out, err, "denied request")
+		k.annotateFloor()
 		k.mustHelm("upgrade", hybrid, allow)
 		k.expectState("annotated downgrade", authn.TLSProfileHybridCNSA+"/false", "true", authn.TLSProfileHybridCNSA, "true")
 		k.mustHelm("upgrade", hybrid)
+		k.clearFloorAllow()
 		k.expectState("annotation cleared", authn.TLSProfileHybridCNSA+"/false", "", authn.TLSProfileHybridCNSA, "")
-		out, err := k.helm("upgrade")
+		out, err = k.helm("upgrade")
 		k.denied("full disable without the annotation", out, err, "would lower the policy")
+		k.annotateFloor()
 		k.mustHelm("upgrade", allow)
 		k.expectState("full disable", "/false", "true", "", "true")
 		k.mustHelm("upgrade")
+		k.clearFloorAllow()
 		gotFloor, _, gotProfile, gotAllow := k.state()
 		if gotFloor != "/false" || gotProfile != "" || gotAllow != "" {
 			t.Fatalf("plain upgrade after a full disable left a stuck state: floor=%q profile=%q allow=%q", gotFloor, gotProfile, gotAllow)
@@ -253,6 +294,16 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 		k.denied("reinstall with a lower profile", out, err, "would lower the policy")
 		k.mustHelm("install", strict)
 		k.expectState("reinstall", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
+		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
+		k.must("helm", "uninstall", k.release, "--namespace", k.ns)
+		k.annotateFloor()
+		k.must("kubectl", "-n", k.ns, "delete", "proxytlsfloor", k.floor())
+		out, err = k.helm("install", strict)
+		k.denied("install with a binding and no floor", out, err, "exists but the ProxyTLSFloor")
+		k.must("kubectl", "delete", "validatingadmissionpolicybinding", k.policy("proxy-tls-dep"), k.policy("proxy-tls-floor"))
+		waitForUnguardedDeployments(t, ctx, k.ns)
+		k.mustHelm("install", strict)
+		k.expectState("install after the recovery", authn.TLSProfileStrict+"/false", "", authn.TLSProfileStrict, "")
 		waitForProxyTLSDowngradeDeny(t, ctx, k.ns, k.deployment())
 	})
 
@@ -299,9 +350,29 @@ data:
 		k.deniedByPolicy("operator floor label removal", "kubectl", "-n", k.ns, "label", "configmap", name, "app-")
 		k.deniedByPolicy("operator floor delete", "kubectl", "-n", k.ns, "delete", "configmap", name)
 		k.must("kubectl", "-n", k.ns, "annotate", "configmap", name, "kafscale.io/pq-allow-downgrade=true")
-		k.must("kubectl", "-n", k.ns, "patch", "configmap", name, "--type", "merge", "-p", `{"data":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
-		k.must("kubectl", "-n", k.ns, "delete", "configmap", name)
+		k.deniedByPolicy("annotated operator floor edit by an editor", "kubectl", "-n", k.ns, "patch", "configmap", name, "--type", "merge", "-p", `{"data":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
+		k.deniedByPolicy("annotated operator floor delete by an editor", "kubectl", "-n", k.ns, "delete", "configmap", name)
+		operator := "--as=system:serviceaccount:" + k.ns + ":" + k.release + "-kafscale"
+		k.must("kubectl", operator, "--as-group=system:masters", "-n", k.ns, "patch", "configmap", name, "--type", "merge", "-p", `{"data":{"profile":"`+authn.TLSProfileHybridCNSA+`"}}`)
+		k.must("kubectl", operator, "--as-group=system:masters", "-n", k.ns, "delete", "configmap", name)
 	})
+}
+
+func waitForUnguardedDeployments(t *testing.T, ctx context.Context, ns string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	var last string
+	for time.Now().Before(deadline) {
+		cmd := exec.CommandContext(ctx, "kubectl", "-n", ns, "create", "deployment", "pq-probe", "--image=registry.k8s.io/pause:3.10", "--dry-run=server")
+		applyKubeconfigEnv(cmd)
+		out, err := cmd.CombinedOutput()
+		last = string(out)
+		if err == nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for the removed binding to stop denying Deployments:\n%s", last)
 }
 
 func readFileString(t *testing.T, path string) string {
@@ -352,19 +423,10 @@ func waitForValidatingAdmissionPolicy(t *testing.T, ctx context.Context, name st
 		raw, err := cmd.CombinedOutput()
 		last = string(raw)
 		if err == nil && strings.Contains(last, `"typeChecking"`) {
-			if !strings.Contains(last, `"expressionWarnings"`) || strings.Contains(last, `"expressionWarnings":[]`) || strings.Contains(last, `"expressionWarnings": []`) {
-				return
-			}
-			if !strings.Contains(last, "undeclared reference to 'params'") {
+			if strings.Contains(last, `"expressionWarnings"`) && !strings.Contains(last, `"expressionWarnings":[]`) && !strings.Contains(last, `"expressionWarnings": []`) {
 				t.Fatalf("validating admission policy %s has type-check warnings:\n%s", name, last)
 			}
-			if strings.Count(last, `"fieldRef"`) != strings.Count(last, "undeclared reference to 'params'") {
-				t.Fatalf("validating admission policy %s has type-check warnings:\n%s", name, last)
-			}
-			if time.Until(deadline) < 20*time.Second {
-				t.Logf("validating admission policy %s was type checked before the ProxyTLSFloor CRD was served; the admission matrix evaluates the parameter", name)
-				return
-			}
+			return
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

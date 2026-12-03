@@ -26,8 +26,12 @@
 {{- if and $pqSet (not $vapOK) }}
 {{- fail "proxy.tls.pq requires Kubernetes 1.30 or later (ValidatingAdmissionPolicy)" }}
 {{- end }}
-{{- if and $vapOK (or $pqSet $pqAllowDowngrade) }}
 {{- $floorName := include "kafscale.proxyTLSFloorName" . }}
+{{- $floorExists := false }}
+{{- if .Capabilities.APIVersions.Has "kafscale.io/v1/ProxyTLSFloor" }}
+{{- $floorExists = ne (toString (lookup "kafscale.io/v1" "ProxyTLSFloor" .Release.Namespace $floorName)) "map[]" }}
+{{- end }}
+{{- if and $vapOK (or $pqSet $pqAllowDowngrade $floorExists) }}
 {{- $deployName := include "kafscale.componentName" (dict "root" . "component" "proxy") }}
 {{- $vapName := include "kafscale.proxyTLSPolicyName" . }}
 {{- $proxyImage := printf "%s:%s" .Values.proxy.image.repository (ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest) }}

@@ -373,3 +373,22 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 		t.Fatal("the guard must be skipped before Kubernetes 1.30", err)
 	}
 }
+
+func TestProxyTLSFloorNameIgnoresOverrides(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	api := []string{"--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy", "--set", "proxy.tls.pq.profile=" + authn.TLSProfileStrict}
+	for _, override := range [][]string{nil, {"--set", "fullnameOverride=other"}, {"--set", "nameOverride=other"}} {
+		out, err := helmTemplate(t, append(append([]string{}, api...), override...)...)
+		if err != nil {
+			t.Fatal(err, out)
+		}
+		if !strings.Contains(out, "name: pq-proxy-tls-floor\n") {
+			t.Fatal("the floor name must depend on the release only", override)
+		}
+		if !strings.Contains(out, `== "pq" &&`) || !strings.Contains(out, "app.kubernetes.io/component") {
+			t.Fatal("the Deployment policy must match the release labels", override)
+		}
+	}
+}

@@ -272,7 +272,7 @@ listener is set with `proxy.tls.pq.requirePQ`, `proxy.tls.pq.profile` and
 `proxy.tls.pq.allowDowngrade`, which need `proxy.security.tlsSecretRef`. A
 standalone Helm proxy policy needs Kubernetes 1.30 or later, because the
 chart installs ValidatingAdmissionPolicies and a kept `ProxyTLSFloor` object, whose CRD you apply
-before upgrading an existing install. The chart also guards the operator's floor ConfigMaps with
+before upgrading an existing install. A downgrade needs the allow annotation on the floor first. The chart also guards the operator's floor ConfigMaps with
 `operator.proxyTLSFloorGuard.enabled`. See
 [Post-quantum key exchange](../../../docs/kafka-authentication.md#post-quantum-key-exchange)
 for the profiles, the limits and the downgrade rules.
