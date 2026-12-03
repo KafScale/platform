@@ -50,19 +50,34 @@ func TestProxyTLSPolicyFailsClosed(t *testing.T) {
 			t.Fatal("proxy started with", tc)
 		}
 	}
+	p := newTestPKI(t)
+	proxySecurityEnv(t, p)
+	security, err := loadProxySecurity()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv(authn.TLSRequirePQEnv, "")
 	t.Setenv(authn.TLSProfileEnv, authn.TLSProfileStrict)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	t.Setenv("KAFSCALE_PROXY_LFS_ENABLED", "true")
-	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_ADDR", ":0")
-	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", "true")
-	if _, err := loadProxyTLSObserver(canceled, logger, nil); err == nil {
+	if _, err := loadProxyTLSObserver(canceled, logger, security); err == nil {
 		t.Fatal("proxy started without a passing self test")
 	}
-	observer, err = loadProxyTLSObserver(ctx, logger, nil)
+	t.Setenv("KAFSCALE_PROXY_LFS_ENABLED", "true")
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_ADDR", ":0")
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", "")
+	if _, err := loadProxyTLSObserver(ctx, logger, security); err == nil || !strings.Contains(err.Error(), "LFS HTTP listener has no TLS") {
+		t.Fatal("policy accepted with plaintext LFS HTTP", err)
+	}
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_ADDR", "")
+	observer, err = loadProxyTLSObserver(ctx, logger, security)
 	if err != nil || observer.Policy().Profile != authn.TLSProfileStrict {
-		t.Fatal("LFS HTTPS listener", err)
+		t.Fatal("Kafka TLS listener", err)
+	}
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_ADDR", ":0")
+	t.Setenv("KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", "true")
+	if _, err := loadProxyTLSObserver(ctx, logger, nil); err == nil || !strings.Contains(err.Error(), "Kafka listener has no TLS") {
+		t.Fatal("policy accepted with plaintext Kafka", err)
 	}
 }
 

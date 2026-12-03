@@ -18,9 +18,10 @@ package authn
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -310,6 +311,23 @@ func mldsaCertificate(t *testing.T) *x509.Certificate {
 	return cert
 }
 
+func signedCertificate(t *testing.T, serial int64, cn string, pub, parentKey any, parent *x509.Certificate) *x509.Certificate {
+	t.Helper()
+	template := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: cn}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour)}
+	if parent == nil {
+		parent = template
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, pub, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
 func TestClassicalCertificateWarnsOncePerCertificate(t *testing.T) {
 	observer, logs := newTestObserver(t, PQPolicy{Profile: TLSProfileHybridCNSA})
 	cert, _, err := selfTestCertificate()
@@ -326,29 +344,78 @@ func TestClassicalCertificateWarnsOncePerCertificate(t *testing.T) {
 		t.Fatal("classical certificate warning", logs.String())
 	}
 	observer.Observe(tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.SecP384r1MLKEM1024, CipherSuite: tls.TLS_AES_256_GCM_SHA384, PeerCertificates: []*x509.Certificate{cert.Leaf}}, ListenerKafka)
-	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 1 {
-		t.Fatal("known certificate counted again")
+	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 2 {
+		t.Fatal("peer certificate should be counted without sharing the server dedup set")
 	}
 	mldsaLeaf := mldsaCertificate(t)
 	if !IsMLDSA(mldsaLeaf) {
 		t.Fatal("ML-DSA certificate not detected")
 	}
 	observer.CheckServerCertificates([]tls.Certificate{{Leaf: mldsaLeaf}}, ListenerKafka)
-	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 1 {
+	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 2 {
 		t.Fatal("ML-DSA certificate counted as classical")
 	}
-	plain, _ := newTestObserver(t, PQPolicy{})
-	plain.checkCertificate(cert.Leaf, "peer", ListenerKafka)
-	for i := 0; len(plain.certs) < maxTrackedCerts; i++ {
-		plain.certs[sha256.Sum256([]byte{byte(i), byte(i >> 8)})] = struct{}{}
-	}
-	other, _, err := selfTestCertificate()
+}
+
+func TestMLDSALooksAtPublicKey(t *testing.T) {
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain.checkCertificate(other.Leaf, "peer", ListenerKafka)
-	if testutil.ToFloat64(plain.weak.WithLabelValues("classical_cert")) != 1 {
-		t.Fatal("certificate tracking is not bounded")
+	classicalKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsaCA := signedCertificate(t, 1, "mldsa-ca", mldsaKey.PublicKey(), mldsaKey, nil)
+	classicalCA := signedCertificate(t, 2, "classical-ca", classicalKey.Public(), classicalKey, nil)
+	mldsaLeafClassicalIssuer := signedCertificate(t, 3, "mldsa-leaf", mldsaKey.PublicKey(), classicalKey, classicalCA)
+	classicalLeafMLDSAIssuer := signedCertificate(t, 4, "classical-leaf", classicalKey.Public(), mldsaKey, mldsaCA)
+	if IsMLDSA(nil) || isMLDSASignature(nil) || isMLDSASignature(classicalCA) {
+		t.Fatal("nil or classical issuer treated as ML-DSA")
+	}
+	if !IsMLDSA(mldsaLeafClassicalIssuer) {
+		t.Fatal("ML-DSA leaf signed by a classical CA treated as classical")
+	}
+	if IsMLDSA(classicalLeafMLDSAIssuer) {
+		t.Fatal("classical leaf signed by an ML-DSA CA treated as ML-DSA")
+	}
+	observer, logs := newTestObserver(t, PQPolicy{Profile: TLSProfileHybridCNSA})
+	observer.checkCertificate(mldsaLeafClassicalIssuer, "server", ListenerKafka)
+	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 0 {
+		t.Fatal("ML-DSA leaf counted as classical_cert")
+	}
+	if !strings.Contains(logs.String(), "classical_issuer_signature") {
+		t.Fatal("missing classical issuer signature log", logs.String())
+	}
+	observer.checkCertificate(classicalLeafMLDSAIssuer, "server", ListenerKafka)
+	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 1 {
+		t.Fatal("classical leaf with an ML-DSA issuer not counted")
+	}
+}
+
+func TestServerCertificateStillReportedAfterPeerHandshakes(t *testing.T) {
+	observer, _ := newTestObserver(t, PQPolicy{})
+	peer, _, err := selfTestCertificate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		observer.checkCertificate(peer.Leaf, "peer", ListenerKafka)
+	}
+	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 8 {
+		t.Fatal("peer certificates should be counted on every check")
+	}
+	server, _, err := selfTestCertificate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer.CheckServerCertificates([]tls.Certificate{server}, ListenerKafka)
+	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 9 {
+		t.Fatal("server certificate skipped after peer certificates")
+	}
+	observer.CheckServerCertificates([]tls.Certificate{server}, ListenerKafka)
+	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_cert")) != 9 {
+		t.Fatal("server certificate counted twice")
 	}
 }
 

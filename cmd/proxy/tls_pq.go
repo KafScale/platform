@@ -32,8 +32,12 @@ import (
 
 const tlsLogInterval = time.Minute
 
+func lfsHTTPEnabled() bool {
+	return envBoolDefault("KAFSCALE_PROXY_LFS_ENABLED", false) && strings.TrimSpace(os.Getenv("KAFSCALE_LFS_PROXY_HTTP_ADDR")) != ""
+}
+
 func lfsHTTPTLSEnabled() bool {
-	return envBoolDefault("KAFSCALE_PROXY_LFS_ENABLED", false) && strings.TrimSpace(os.Getenv("KAFSCALE_LFS_PROXY_HTTP_ADDR")) != "" && lfsEnvBoolDefault("KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", false)
+	return lfsHTTPEnabled() && lfsEnvBoolDefault("KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", false)
 }
 
 func loadProxyTLSObserver(ctx context.Context, logger *slog.Logger, security *proxySecurity) (*authn.TLSObserver, error) {
@@ -42,8 +46,13 @@ func loadProxyTLSObserver(ctx context.Context, logger *slog.Logger, security *pr
 		return nil, err
 	}
 	kafkaTLS := security != nil && security.tls.CertFile != ""
-	if policy.Enforced() && !kafkaTLS && !lfsHTTPTLSEnabled() {
-		return nil, errors.New(authn.TLSProfileEnv + " or " + authn.TLSRequirePQEnv + " is set, but the proxy has no TLS listener to apply it to")
+	if policy.Enforced() {
+		switch {
+		case !kafkaTLS:
+			return nil, errors.New(authn.TLSProfileEnv + " or " + authn.TLSRequirePQEnv + " is set, but the Kafka listener has no TLS certificate")
+		case lfsHTTPEnabled() && !lfsHTTPTLSEnabled():
+			return nil, errors.New(authn.TLSProfileEnv + " or " + authn.TLSRequirePQEnv + " is set, but the LFS HTTP listener has no TLS certificate")
+		}
 	}
 	if err := policy.SelfTest(ctx); err != nil {
 		return nil, err

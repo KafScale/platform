@@ -42,7 +42,6 @@ const (
 	ClassicalCertNotice  = "the certificate is classical, so the server identity is not quantum resistant"
 	ListenerKafka        = "kafka"
 	ListenerLFSHTTP      = "lfs_http"
-	maxTrackedCerts      = 1024
 )
 
 type PQPolicy struct {
@@ -116,6 +115,13 @@ func GroupName(group tls.CurveID) string {
 }
 
 func IsMLDSA(cert *x509.Certificate) bool {
+	return cert != nil && cert.PublicKeyAlgorithm == x509.MLDSA
+}
+
+func isMLDSASignature(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
 	switch cert.SignatureAlgorithm {
 	case x509.MLDSA44, x509.MLDSA65, x509.MLDSA87:
 		return true
@@ -124,26 +130,26 @@ func IsMLDSA(cert *x509.Certificate) bool {
 }
 
 type TLSObserver struct {
-	policy     PQPolicy
-	logger     *slog.Logger
-	handshakes *prometheus.CounterVec
-	weak       *prometheus.CounterVec
-	rejected   *prometheus.CounterVec
-	limiter    *logLimiter
-	mu         sync.Mutex
-	certs      map[[sha256.Size]byte]struct{}
-	conns      sync.Map
+	policy      PQPolicy
+	logger      *slog.Logger
+	handshakes  *prometheus.CounterVec
+	weak        *prometheus.CounterVec
+	rejected    *prometheus.CounterVec
+	limiter     *logLimiter
+	mu          sync.Mutex
+	serverCerts map[[sha256.Size]byte]struct{}
+	conns       sync.Map
 }
 
 func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration) *TLSObserver {
 	return &TLSObserver{
-		policy:     policy,
-		logger:     logger,
-		handshakes: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Completed proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
-		weak:       prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_weak_total", Help: "Accepted proxy TLS sessions or certificates with weaker cryptography, by reason."}, []string{"reason"}),
-		rejected:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_rejected_total", Help: "Proxy TLS handshakes rejected by the post-quantum policy, by reason."}, []string{"reason"}),
-		limiter:    &logLimiter{interval: interval, now: time.Now, last: map[string]time.Time{}, suppressed: map[string]int{}},
-		certs:      map[[sha256.Size]byte]struct{}{},
+		policy:      policy,
+		logger:      logger,
+		handshakes:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Completed proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
+		weak:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_weak_total", Help: "Accepted proxy TLS sessions or certificates with weaker cryptography, by reason."}, []string{"reason"}),
+		rejected:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_rejected_total", Help: "Proxy TLS handshakes rejected by the post-quantum policy, by reason."}, []string{"reason"}),
+		limiter:     &logLimiter{interval: interval, now: time.Now, last: map[string]time.Time{}, suppressed: map[string]int{}},
+		serverCerts: map[[sha256.Size]byte]struct{}{},
 	}
 }
 
@@ -224,23 +230,29 @@ func (o *TLSObserver) CheckServerCertificates(certs []tls.Certificate, listener 
 
 func (o *TLSObserver) checkCertificate(leaf *x509.Certificate, role, listener string) {
 	if IsMLDSA(leaf) {
+		if !isMLDSASignature(leaf) {
+			o.log(slog.LevelWarn, "issuer:"+listener+":"+role, "proxy TLS certificate issuer signature is classical", "detail", "classical_issuer_signature", "listener", listener, "role", role, "subject", leaf.Subject.String(), "signature_algorithm", leaf.SignatureAlgorithm.String())
+		}
+		return
+	}
+	if role == "peer" {
+		o.weak.WithLabelValues("classical_cert").Inc()
+		o.log(slog.LevelWarn, "weak:"+listener+":classical_cert:peer", "weak proxy TLS cryptography", "listener", listener, "reason", "classical_cert", "detail", "the leaf certificate key is not ML-DSA", "role", role, "subject", leaf.Subject.String(), "public_key_algorithm", leaf.PublicKeyAlgorithm.String())
 		return
 	}
 	sum := sha256.Sum256(leaf.Raw)
 	o.mu.Lock()
-	_, seen := o.certs[sum]
-	if !seen && len(o.certs) < maxTrackedCerts {
-		o.certs[sum] = struct{}{}
-	} else {
-		seen = true
+	_, seen := o.serverCerts[sum]
+	if !seen {
+		o.serverCerts[sum] = struct{}{}
 	}
 	o.mu.Unlock()
 	if seen {
 		return
 	}
 	o.weak.WithLabelValues("classical_cert").Inc()
-	o.logger.Warn("weak proxy TLS cryptography", "reason", "classical_cert", "detail", "the leaf certificate signature is not ML-DSA", "listener", listener, "role", role, "subject", leaf.Subject.String(), "signature_algorithm", leaf.SignatureAlgorithm.String())
-	if role == "server" && o.policy.Profile != "" {
+	o.logger.Warn("weak proxy TLS cryptography", "reason", "classical_cert", "detail", "the leaf certificate key is not ML-DSA", "listener", listener, "role", role, "subject", leaf.Subject.String(), "public_key_algorithm", leaf.PublicKeyAlgorithm.String(), "signature_algorithm", leaf.SignatureAlgorithm.String())
+	if o.policy.Profile != "" {
 		o.logger.Warn("TLS profile "+o.policy.Profile+" is set but "+ClassicalCertNotice, "listener", listener, "subject", leaf.Subject.String(), "public_key_algorithm", leaf.PublicKeyAlgorithm.String())
 	}
 }
