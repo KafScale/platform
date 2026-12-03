@@ -114,3 +114,4 @@ records.txt
 # Browser demo test artifacts
 lfs-client-sdk/js-browser/demo/test-results/
 /broker
+/cmd/broker/broker

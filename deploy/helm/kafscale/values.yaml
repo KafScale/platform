@@ -69,6 +69,7 @@ operator:
     prefix: ""
     # Leaves the probe objects in place instead of deleting them. Use with a bucket policy that denies deletes, such as Object Lock.
     skipDelete: false
+  brokerTerminationGracePeriodSeconds: 60
   etcdReplicas: 3
   etcdStorageSize: ""
   etcdStorageClass: ""

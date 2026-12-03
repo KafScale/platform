@@ -47,8 +47,14 @@ func (h *handler) deleteTopic(ctx context.Context, name string) error {
 
 func (h *handler) dropTopicLogs(topic string) {
 	h.logMu.Lock()
+	dropped := h.logs[topic]
 	delete(h.logs, topic)
 	h.logMu.Unlock()
+	for _, plog := range dropped {
+		if plog != nil {
+			plog.Close()
+		}
+	}
 }
 
 func (h *handler) startTopicDeleteWatch(ctx context.Context) {

@@ -23,6 +23,13 @@ v2.0.1 and v2.1.0 as well, except for the Go module path described in [Go types]
 the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201-to-v210),
 and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210-to-v220).
 
+## Upgrading from v2.2.0 to v2.3.0
+
+- Upgrading the operator restarts brokers once, one at a time, to apply the new
+  60 second shutdown grace period. Set
+  `operator.brokerTerminationGracePeriodSeconds` before the upgrade if you want
+  a different value. See [Produce and Fetch responses](protocol.md#produce-and-fetch-responses).
+
 ## Upgrading from v2.1.0 to v2.2.0
 
 - Managed etcd snapshots move to the cluster bucket (`spec.s3.bucket`) under

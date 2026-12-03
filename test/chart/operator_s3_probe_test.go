@@ -31,3 +31,15 @@ func TestOperatorS3ProbeValues(t *testing.T) {
 		t.Fatalf("probe env = %v", env)
 	}
 }
+
+func TestOperatorBrokerTerminationGraceEnv(t *testing.T) {
+	chart := filepath.Join("..", "..", "deploy", "helm", "kafscale")
+	const name = "KAFSCALE_OPERATOR_BROKER_TERMINATION_GRACE_SECONDS"
+	if got := envMap(renderOperatorDeployment(t, chart), name)[name]; got != "60" {
+		t.Fatalf("default grace period env = %q, want 60", got)
+	}
+	got := envMap(renderOperatorDeployment(t, chart, "--set", "operator.brokerTerminationGracePeriodSeconds=120"), name)[name]
+	if got != "120" {
+		t.Fatalf("grace period env = %q, want 120", got)
+	}
+}

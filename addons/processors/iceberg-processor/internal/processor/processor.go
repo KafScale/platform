@@ -423,7 +423,8 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 		}
 
 		start := time.Now()
-		if err := p.sink.Write(ctx, records); err != nil {
+		skipped, err := p.sink.Write(ctx, records)
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -444,7 +445,10 @@ func (p *Processor) processPartition(ctx context.Context, work partitionWork, le
 		}
 		committed = highest
 		last := records[len(records)-1]
-		metrics.RecordsTotal.WithLabelValues(seg.Topic, "written").Add(float64(len(records)))
+		if skipped > 0 {
+			metrics.RecordsTotal.WithLabelValues(seg.Topic, "missing_required").Add(float64(skipped))
+		}
+		metrics.RecordsTotal.WithLabelValues(seg.Topic, "written").Add(float64(len(records) - skipped))
 		metrics.BatchesTotal.WithLabelValues(seg.Topic).Inc()
 		metrics.LastOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(highest))
 		metrics.WatermarkOffset.WithLabelValues(seg.Topic, fmt.Sprintf("%d", seg.Partition)).Set(float64(highest))

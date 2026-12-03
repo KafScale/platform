@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -242,6 +243,25 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
+const (
+	operatorBrokerTerminationGraceEnv    = "KAFSCALE_OPERATOR_BROKER_TERMINATION_GRACE_SECONDS"
+	defaultBrokerTerminationGraceSeconds = 60
+	brokerShutdownReserveSeconds         = 30
+	brokerShutdownFlushEnv               = "KAFSCALE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS"
+)
+
+func brokerTerminationGraceSeconds() int64 {
+	parsed, err := strconv.ParseInt(strings.TrimSpace(os.Getenv(operatorBrokerTerminationGraceEnv)), 10, 64)
+	if err != nil || parsed <= brokerShutdownReserveSeconds {
+		return defaultBrokerTerminationGraceSeconds
+	}
+	return parsed
+}
+
+func brokerShutdownFlushSeconds() int64 {
+	return brokerTerminationGraceSeconds() - brokerShutdownReserveSeconds
+}
+
 func (r *ClusterReconciler) reconcileBrokerDeployment(ctx context.Context, cluster *kafscalev1.KafscaleCluster, endpoints []string) error {
 	if err := validateKafkaSecurity(cluster.Spec.Security); err != nil {
 		return err
@@ -276,6 +296,8 @@ func (r *ClusterReconciler) reconcileBrokerDeployment(ctx context.Context, clust
 		setS3CredentialsChecksum(&sts.Spec.Template, s3Checksum, s3ChecksumKnown)
 		sts.Spec.Template.Spec.Affinity = workloadAffinity(cluster.Spec.Brokers.Affinity, labels)
 		sts.Spec.Template.Spec.SecurityContext = restrictedPodSecurityContext(false)
+		grace := brokerTerminationGraceSeconds()
+		sts.Spec.Template.Spec.TerminationGracePeriodSeconds = &grace
 		sts.Spec.Template.Spec.Containers = []corev1.Container{
 			r.brokerContainer(cluster, endpoints),
 		}
@@ -398,6 +420,7 @@ func (r *ClusterReconciler) brokerContainer(cluster *kafscalev1.KafscaleCluster,
 		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
 		{Name: "KAFSCALE_BROKER_PORT", Value: fmt.Sprintf("%d", brokerPort)},
 		{Name: "KAFSCALE_METRICS_ADDR", Value: ":9093"},
+		{Name: brokerShutdownFlushEnv, Value: strconv.FormatInt(brokerShutdownFlushSeconds(), 10)},
 	}
 	if brokerHost != "" {
 		env = append(env, corev1.EnvVar{Name: "KAFSCALE_BROKER_HOST", Value: brokerHost})

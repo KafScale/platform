@@ -1070,6 +1070,22 @@ func filterSegments(parsed kafsql.Query, segments []discovery.SegmentRef, timeMi
 	return out
 }
 
+func recordMatches(parsed kafsql.Query, record decoder.Record, timeMin *int64, timeMax *int64) bool {
+	if timeMin != nil && record.Timestamp < *timeMin {
+		return false
+	}
+	if timeMax != nil && record.Timestamp > *timeMax {
+		return false
+	}
+	if parsed.OffsetMin != nil && record.Offset < *parsed.OffsetMin {
+		return false
+	}
+	if parsed.OffsetMax != nil && record.Offset > *parsed.OffsetMax {
+		return false
+	}
+	return parsed.Key == nil || string(record.Key) == *parsed.Key
+}
+
 func estimateBytes(segments []discovery.SegmentRef) int64 {
 	total := int64(0)
 	for _, segment := range segments {
@@ -1504,16 +1520,7 @@ func (s *Server) handleSelect(ctx context.Context, backend *pgproto3.Backend, pa
 	var tailRows []rowResult
 	segmentsScanned, err := scanSegments(ctx, dec, candidates, s.readConcurrency(), s.readLimiter, s.footerReporter(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
-			if timeMin != nil && record.Timestamp < *timeMin {
-				continue
-			}
-			if timeMax != nil && record.Timestamp > *timeMax {
-				continue
-			}
-			if parsed.OffsetMin != nil && record.Offset < *parsed.OffsetMin {
-				continue
-			}
-			if parsed.OffsetMax != nil && record.Offset > *parsed.OffsetMax {
+			if !recordMatches(parsed, record, timeMin, timeMax) {
 				continue
 			}
 			bytesScanned += int64(len(record.Key) + len(record.Value))
@@ -1872,16 +1879,7 @@ func (s *Server) handleAggregateSelect(ctx context.Context, backend *pgproto3.Ba
 	bytesScanned := int64(0)
 	segmentsScanned, err := scanSegments(ctx, dec, segments, s.readConcurrency(), s.readLimiter, s.footerReporter(), func(segment discovery.SegmentRef, records []decoder.Record) (bool, error) {
 		for _, record := range records {
-			if timeMin != nil && record.Timestamp < *timeMin {
-				continue
-			}
-			if timeMax != nil && record.Timestamp > *timeMax {
-				continue
-			}
-			if parsed.OffsetMin != nil && record.Offset < *parsed.OffsetMin {
-				continue
-			}
-			if parsed.OffsetMax != nil && record.Offset > *parsed.OffsetMax {
+			if !recordMatches(parsed, record, timeMin, timeMax) {
 				continue
 			}
 			bytesScanned += int64(len(record.Key) + len(record.Value))
@@ -2376,8 +2374,8 @@ func (s *Server) handleJoinSelect(ctx context.Context, backend *pgproto3.Backend
 	if parsed.TimeWindow == "" || parsed.Last == "" {
 		return queryResult{}, errors.New("join requires within <duration> and last <duration>")
 	}
-	if parsed.Partition != nil || parsed.OffsetMin != nil || parsed.OffsetMax != nil {
-		return queryResult{}, errors.New("join does not support partition or offset filters")
+	if parsed.Partition != nil || parsed.OffsetMin != nil || parsed.OffsetMax != nil || parsed.Key != nil || parsed.TsMin != nil || parsed.TsMax != nil {
+		return queryResult{}, errors.New("join does not support partition, offset, key or timestamp filters")
 	}
 	if hasAggregates(parsed.Select) {
 		return queryResult{}, errors.New("join does not support aggregates")

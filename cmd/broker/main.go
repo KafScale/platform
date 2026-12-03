@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,45 +65,48 @@ const (
 )
 
 type handler struct {
-	apiVersions          []kmsg.ApiVersionsResponseApiKey
-	store                metadata.Store
-	s3                   storage.S3Client
-	cache                *cache.SegmentCache
-	logs                 map[string]map[int32]*storage.PartitionLog
-	logTokens            map[metadata.PartitionID]uint64
-	logMu                sync.RWMutex
-	logInit              singleflight.Group
-	logConfig            storage.PartitionLogConfig
-	timeIndexBatches     int32
-	coordinator          *broker.GroupCoordinator
-	leaseManager         *metadata.PartitionLeaseManager
-	groupLeaseManager    *metadata.GroupLeaseManager
-	retentionSweepLease  *metadata.LeaseManager
-	s3Health             *broker.S3HealthMonitor
-	s3Namespace          string
-	brokerInfo           protocol.MetadataBroker
-	logger               *slog.Logger
-	autoCreateTopics     bool
-	autoCreatePartitions int32
-	allowAdminAPIs       bool
-	traceKafka           bool
-	produceRate          *throughputTracker
-	fetchRate            *throughputTracker
-	produceLatency       *histogram
-	consumerLag          *lagMetrics
-	startTime            time.Time
-	cpuTracker           *cpuTracker
-	cacheSize            int
-	readAhead            int
-	segmentBytes         int
-	flushInterval        time.Duration
-	flushOnAck           bool
-	adminMetrics         *adminMetrics
-	authorizer           *acl.Authorizer
-	authMetrics          *authMetrics
-	authLogMu            sync.Mutex
-	authLogLast          map[string]time.Time
-	s3sem                *semaphore.Weighted
+	apiVersions           []kmsg.ApiVersionsResponseApiKey
+	store                 metadata.Store
+	s3                    storage.S3Client
+	cache                 *cache.SegmentCache
+	logs                  map[string]map[int32]*storage.PartitionLog
+	logTokens             map[metadata.PartitionID]uint64
+	logMu                 sync.RWMutex
+	logInit               singleflight.Group
+	logConfig             storage.PartitionLogConfig
+	timeIndexBatches      int32
+	coordinator           *broker.GroupCoordinator
+	leaseManager          *metadata.PartitionLeaseManager
+	groupLeaseManager     *metadata.GroupLeaseManager
+	retentionSweepLease   *metadata.LeaseManager
+	s3Health              *broker.S3HealthMonitor
+	s3Namespace           string
+	brokerInfo            protocol.MetadataBroker
+	logger                *slog.Logger
+	autoCreateTopics      bool
+	autoCreatePartitions  int32
+	allowAdminAPIs        bool
+	traceKafka            bool
+	produceRate           *throughputTracker
+	fetchRate             *throughputTracker
+	produceLatency        *histogram
+	consumerLag           *lagMetrics
+	startTime             time.Time
+	cpuTracker            *cpuTracker
+	cacheSize             int
+	readAhead             int
+	segmentBytes          int
+	flushInterval         time.Duration
+	handoverFlushFailures atomic.Int64
+	shutdown              context.Context
+	shuttingDown          atomic.Bool
+	flushOnAck            bool
+	adminMetrics          *adminMetrics
+	authorizer            *acl.Authorizer
+	authMetrics           *authMetrics
+	authLogMu             sync.Mutex
+	authLogLast           map[string]time.Time
+	s3sem                 *semaphore.Weighted
 }
 
 type etcdAvailability interface {
@@ -749,6 +753,9 @@ func (h *handler) metricsHandler(w http.ResponseWriter, r *http.Request) {
 	if h.consumerLag != nil {
 		h.consumerLag.WritePrometheus(&buf)
 	}
+	fmt.Fprintln(&buf, "# HELP kafscale_broker_handover_flush_failures_total Partition handovers that released a partition with buffered records still unflushed.")
+	fmt.Fprintln(&buf, "# TYPE kafscale_broker_handover_flush_failures_total counter")
+	fmt.Fprintf(&buf, "kafscale_broker_handover_flush_failures_total %d\n", h.handoverFlushFailures.Load())
 	h.writeRuntimeMetrics(&buf)
 	h.adminMetrics.writePrometheus(&buf)
 	h.authMetrics.writePrometheus(&buf)
@@ -1153,7 +1160,11 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 	var producedMessages int64
 	principal := principalFromContext(ctx, header)
 
-	leaseErrors := h.acquirePartitionLeases(ctx, req)
+	shuttingDown := h.shuttingDown.Load()
+	var leaseErrors map[metadata.PartitionID]error
+	if !shuttingDown {
+		leaseErrors = h.acquirePartitionLeases(ctx, req)
+	}
 
 	for _, topic := range req.Topics {
 		if h.traceKafka {
@@ -1175,6 +1186,13 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 			continue
 		}
 		for _, part := range topic.Partitions {
+			if shuttingDown {
+				p := kmsg.NewProduceResponseTopicPartition()
+				p.Partition = part.Partition
+				p.ErrorCode = protocol.NOT_LEADER_OR_FOLLOWER
+				partitionResponses = append(partitionResponses, p)
+				continue
+			}
 			if !h.etcdAvailable() {
 				p := kmsg.NewProduceResponseTopicPartition()
 				p.Partition = part.Partition
@@ -2328,7 +2346,10 @@ func (h *handler) loadPartitionLog(ctx context.Context, topic string, partition 
 			if err != nil {
 				return nil, err
 			}
+			var plog *storage.PartitionLog
 			cfg := storage.PartitionLogOptions{PartitionLogConfig: h.logConfig, TimeIndexIntervalBatches: h.timeIndexBatches}
+			cfg.OnFenced = func() { h.dropConflictingPartitionLog(topic, partition, plog) }
+			cfg.OnReleaseFlushFailed = func(error) { h.handoverFlushFailures.Add(1) }
 			if h.leaseManager != nil {
 				cfg.CheckOwnership = func() error {
 					if h.leaseManager.OwnershipToken(topic, partition) != token {
@@ -2340,12 +2361,12 @@ func (h *handler) loadPartitionLog(ctx context.Context, topic string, partition 
 			cfg.CommitOffsets = func(cbCtx context.Context, artifact *storage.SegmentArtifact) error {
 				err := h.updateLeasedLogOffsets(cbCtx, topic, storageName, partition, artifact.LastOffset, token)
 				if err != nil {
-					h.dropPartitionLog(topic, partition, token)
+					h.evictPartitionLog(topic, partition, plog)
 					h.logger.Error("update offsets failed", "error", err, "topic", topic, "partition", partition)
 				}
 				return err
 			}
-			plog := storage.NewPartitionLogWithOptions(h.s3Namespace, storageName, partition, nextOffset, h.s3, h.cache, cfg, nil, h.recordS3Op, h.s3sem)
+			plog = storage.NewPartitionLogWithOptions(h.s3Namespace, storageName, partition, nextOffset, h.s3, h.cache, cfg, nil, h.recordS3Op, h.s3sem)
 			lastOffset, err := plog.RestoreFromS3(ctx)
 			if err != nil {
 				h.logger.Error("restore partition log from S3 failed", "topic", topic, "partition", partition, "error", err)
@@ -2428,7 +2449,7 @@ func newHandler(store metadata.Store, s3Client storage.S3Client, brokerInfo prot
 	throughputWindow := time.Duration(parseEnvInt("KAFSCALE_THROUGHPUT_WINDOW_SEC", 60)) * time.Second
 	s3Namespace := envOrDefault("KAFSCALE_S3_NAMESPACE", "default")
 	segmentBytes := parseEnvInt("KAFSCALE_SEGMENT_BYTES", 4<<20)
-	flushInterval := time.Duration(parseEnvInt("KAFSCALE_FLUSH_INTERVAL_MS", 500)) * time.Millisecond
+	flushInterval := flushIntervalFromEnv(logger)
 	flushOnAck := parseEnvBool("KAFSCALE_PRODUCE_SYNC_FLUSH", true)
 	// 0 or negative disables the S3 concurrency limit (no semaphore, default HTTP pool).
 	s3Concurrency := parseEnvInt("KAFSCALE_S3_CONCURRENCY", defaultS3Concurrency)
@@ -2627,6 +2648,7 @@ func main() {
 	store := buildStore(ctx, brokerInfo, logger)
 	s3Client := buildS3Client(ctx, logger)
 	handler := newHandler(store, s3Client, brokerInfo, logger)
+	handler.shutdown = ctx
 	if err := handler.runStartupChecks(ctx); err != nil {
 		logger.Error("startup checks failed", "error", err)
 		os.Exit(1)
@@ -2658,6 +2680,8 @@ func main() {
 	// this broker drains. Clearing ownership tokens fences in-flight appends,
 	// even on cached logs. Fenced produces return NOT_LEADER_OR_FOLLOWER so
 	// clients retry on the new owner.
+	handler.shuttingDown.Store(true)
+	handler.shutdownFlush(srv.Wait, shutdownDrainTimeout, shutdownFlushTimeoutFromEnv(logger))
 	if handler.leaseManager != nil {
 		handler.leaseManager.ReleaseAll()
 	}
@@ -3297,11 +3321,16 @@ func (h *handler) cachedPartitionLog(topic string, partition int32, token uint64
 
 func (h *handler) dropPartitionLog(topic string, partition int32, token uint64) {
 	h.logMu.Lock()
-	defer h.logMu.Unlock()
 	id := metadata.PartitionID{Topic: topic, Partition: partition}
+	var dropped *storage.PartitionLog
 	if h.logTokens[id] == token {
+		dropped = h.logs[topic][partition]
 		delete(h.logs[topic], partition)
 		delete(h.logTokens, id)
+	}
+	h.logMu.Unlock()
+	if dropped != nil {
+		dropped.Close()
 	}
 }
 

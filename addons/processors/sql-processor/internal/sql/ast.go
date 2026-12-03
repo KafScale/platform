@@ -45,6 +45,7 @@ type Query struct {
 	Partition *int32
 	OffsetMin *int64
 	OffsetMax *int64
+	Key       *string
 	TsMin     *int64
 	TsMax     *int64
 

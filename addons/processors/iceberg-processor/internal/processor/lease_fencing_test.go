@@ -65,10 +65,10 @@ type blockingSink struct {
 	resume  chan struct{}
 }
 
-func (s *blockingSink) Write(ctx context.Context, records []sink.Record) error {
+func (s *blockingSink) Write(ctx context.Context, records []sink.Record) (int, error) {
 	close(s.entered)
 	<-s.resume
-	return nil
+	return 0, nil
 }
 
 func (s *blockingSink) Close(ctx context.Context) error { return nil }
