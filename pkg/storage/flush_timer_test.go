@@ -630,12 +630,15 @@ func TestDrainAndReleaseStopsWhenCancelled(t *testing.T) {
 	appendUnflushed(t, log, 1)
 	released := 0
 	log.DrainAndRelease(ctx, func() { released++ })
-	if released != 1 || reported != 0 || s3.attempts.Load() != 1 {
+	if released != 0 || reported != 0 || s3.attempts.Load() != 1 {
 		t.Fatalf("released %d times, reported %d, attempts %d", released, reported, s3.attempts.Load())
+	}
+	if log.bufferedSize() == 0 {
+		t.Fatal("a cancelled handover dropped the buffered records")
 	}
 }
 
-func TestDrainAndReleaseWithACancelledContextSkipsTheFlush(t *testing.T) {
+func TestDrainAndReleaseWithACancelledContextKeepsTheLeaseAndTheBuffer(t *testing.T) {
 	s3 := &toggleUploadS3{MemoryS3Client: NewMemoryS3Client()}
 	log := flushTimerLog(t, s3, time.Hour, nil, nil)
 	appendUnflushed(t, log, 1)
@@ -644,12 +647,18 @@ func TestDrainAndReleaseWithACancelledContextSkipsTheFlush(t *testing.T) {
 	s3.attempts.Store(0)
 	released := 0
 	log.DrainAndRelease(ctx, func() { released++ })
-	if released != 1 || s3.attempts.Load() != 0 {
-		t.Fatalf("released %d times, attempts %d", released, s3.attempts.Load())
+	if released != 0 || s3.attempts.Load() != 0 || log.bufferedSize() == 0 {
+		t.Fatalf("released %d times, attempts %d, buffered %d", released, s3.attempts.Load(), log.bufferedSize())
+	}
+	if err := log.Flush(context.Background()); err != nil {
+		t.Fatalf("flush after the cancelled handover: %v", err)
+	}
+	if log.bufferedSize() != 0 || s3.attempts.Load() != 1 {
+		t.Fatalf("buffered %d, attempts %d", log.bufferedSize(), s3.attempts.Load())
 	}
 }
 
-func TestDrainAndReleaseReleasesWhenCancelledWhileWaitingForTheLock(t *testing.T) {
+func TestDrainAndReleaseCancelledWhileWaitingForTheLockDoesNotRelease(t *testing.T) {
 	log := flushTimerLog(t, NewMemoryS3Client(), time.Hour, nil, nil)
 	log.appendMu.Lock()
 	defer log.appendMu.Unlock()
@@ -657,7 +666,7 @@ func TestDrainAndReleaseReleasesWhenCancelledWhileWaitingForTheLock(t *testing.T
 	cancel()
 	released := 0
 	log.DrainAndRelease(ctx, func() { released++ })
-	if released != 1 {
+	if released != 0 {
 		t.Fatalf("release ran %d times", released)
 	}
 }

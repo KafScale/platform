@@ -359,12 +359,14 @@ func (l *PartitionLog) AppendBatches(ctx context.Context, batches []RecordBatch,
 // another append can start. The caller must block new lease acquisitions first.
 func (l *PartitionLog) DrainAndRelease(ctx context.Context, release func()) {
 	if err := l.appendMu.LockContext(ctx); err != nil {
-		release()
 		return
 	}
 	defer l.appendMu.Unlock()
 	if l.bufferedSize() > 0 {
 		l.flushBeforeRelease(ctx)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	l.mu.Lock()
 	l.stopFlushTimerLocked()
@@ -406,7 +408,7 @@ func (l *PartitionLog) flushBeforeRelease(parent context.Context) {
 		delay *= 2
 	}
 	if parent.Err() != nil {
-		l.logger().Warn("flush before release was cancelled", "topic", l.topic, "partition", l.partition)
+		l.logger().Warn("flush before release was cancelled, the partition keeps its lease for the shutdown flush", "topic", l.topic, "partition", l.partition)
 		return
 	}
 	l.logger().Error("buffered records were not flushed before releasing the partition", "topic", l.topic, "partition", l.partition, "error", err)

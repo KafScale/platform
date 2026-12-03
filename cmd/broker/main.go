@@ -1160,7 +1160,11 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 	var producedMessages int64
 	principal := principalFromContext(ctx, header)
 
-	leaseErrors := h.acquirePartitionLeases(ctx, req)
+	shuttingDown := h.shuttingDown.Load()
+	var leaseErrors map[metadata.PartitionID]error
+	if !shuttingDown {
+		leaseErrors = h.acquirePartitionLeases(ctx, req)
+	}
 
 	for _, topic := range req.Topics {
 		if h.traceKafka {
@@ -1182,7 +1186,7 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 			continue
 		}
 		for _, part := range topic.Partitions {
-			if h.shuttingDown.Load() {
+			if shuttingDown {
 				p := kmsg.NewProduceResponseTopicPartition()
 				p.Partition = part.Partition
 				p.ErrorCode = protocol.NOT_LEADER_OR_FOLLOWER

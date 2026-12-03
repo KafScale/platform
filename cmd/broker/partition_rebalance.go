@@ -107,6 +107,9 @@ func (h *handler) rebalancePartitions(ctx context.Context, listening func(contex
 			if !reachable {
 				continue
 			}
+			if ctx.Err() != nil {
+				return released
+			}
 			h.leaseManager.Handover(*topic.Topic, part.Partition, hold)
 			released++
 			h.logger.Info("handed partition to preferred broker", "topic", *topic.Topic, "partition", part.Partition, "broker", part.Leader)
