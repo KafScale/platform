@@ -49,7 +49,11 @@ type commandCompletion struct {
 	err  error
 }
 
-var startedCommands sync.Map
+var (
+	startedCommands  sync.Map
+	brokerBinaryMu   sync.Mutex
+	brokerBinaryPath string
+)
 
 // One goroutine owns Wait, so startup failures, crash tests and cleanup can all
 // observe exit without racing Wait or leaving a failed child behind.
@@ -87,6 +91,28 @@ func stopStartedCommand(cmd *exec.Cmd) {
 	}
 }
 
+func brokerBinary(ctx context.Context, t *testing.T) string {
+	t.Helper()
+	brokerBinaryMu.Lock()
+	defer brokerBinaryMu.Unlock()
+	if brokerBinaryPath != "" {
+		return brokerBinaryPath
+	}
+	dir, err := os.MkdirTemp("", "kafscale-e2e-broker-")
+	if err != nil {
+		t.Fatalf("broker build dir: %v", err)
+	}
+	bin := filepath.Join(dir, "kafscale-broker")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, "./cmd/broker")
+	cmd.Dir = repoRoot(t)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build broker: %v\n%s", err, out)
+	}
+	brokerBinaryPath = bin
+	return bin
+}
+
 func startBrokerProcess(t *testing.T, ctx context.Context, addresses brokerAddresses, env, endpoints []string, logName string) (*exec.Cmd, *brokerLogBuffer, brokerAddresses) {
 	t.Helper()
 	var writer io.Writer = mustLogFile(t, logName)
@@ -95,10 +121,10 @@ func startBrokerProcess(t *testing.T, ctx context.Context, addresses brokerAddre
 	}
 	brokerEnv := append(os.Environ(), env...)
 	brokerID := fixtureBrokerID(brokerEnv)
+	bin := brokerBinary(ctx, t)
 	factory := func(addresses brokerAddresses) *exec.Cmd {
-		cmd := exec.CommandContext(ctx, "go", "run", filepath.Join(repoRoot(t), "cmd", "broker"))
+		cmd := exec.CommandContext(ctx, bin)
 		configureProcessGroup(cmd)
-		// Cancellation must also stop the broker spawned by go run.
 		cmd.Cancel = func() error { return signalProcessGroup(cmd, os.Kill) }
 		cmd.Env = append([]string(nil), brokerEnv...)
 		// Readiness consumes the successful metrics bind signal, logged at info.
