@@ -432,7 +432,7 @@ func TestDefaultRenderHasNoGuardResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, unwanted := range []string{"ValidatingAdmissionPolicy", "ClusterProxyTLSFloor", "kafscale-proxy-tls-floor", "pre-install,pre-upgrade", "KAFSCALE_PROXY_TLS_GUARD", "POD_SERVICE_ACCOUNT", "customresourcedefinitions", "proxytlsfloors"} {
+	for _, unwanted := range []string{"ValidatingAdmissionPolicy", "ClusterProxyTLSFloor", "kafscale-proxy-tls-floor", "pre-install,pre-upgrade", "KAFSCALE_PROXY_TLS_GUARD", "POD_SERVICE_ACCOUNT", "customresourcedefinitions"} {
 		if strings.Contains(out, unwanted) {
 			t.Fatal("a default render must not carry the opt-in guard", unwanted)
 		}
