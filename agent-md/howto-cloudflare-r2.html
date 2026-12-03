@@ -5,7 +5,7 @@ permalink: /howto/cloudflare-r2/index.md
 ---
 # How to run KafScale on Cloudflare R2
 
-> Run diskless Kafka on Cloudflare R2: 10 GB of storage free each month and no egress fees. Bucket, token, Secret, Helm values, etcd snapshots, Iceberg tables in R2 Data Catalog, what was tested for KafScale v2.2.0, and the free tier limits.
+> Run diskless Kafka on Cloudflare R2: 10 GB of storage free each month and no egress fees. Bucket, token, Secret, Helm values, etcd snapshots, Iceberg tables in R2 Data Catalog, SQL over HTTP from a Cloudflare Worker and Container, what was tested for KafScale v2.2.0, and the free tier limits.
 
 Canonical page: https://kafscale.io/howto/cloudflare-r2/
 # How to run KafScale on Cloudflare R2
@@ -20,7 +20,7 @@ Build a planet scale data lake with KafScale on Cloudflare.
 
 ## Stream your backend data straight to the apps you run on Cloudflare
 
-KafScale can feed the apps you already run on Cloudflare. The records live in R2, and a small consumer you run is the link: it reads a topic and writes an index, the latest state or embeddings to [R2](https://developers.cloudflare.com/r2/), [Workers KV](https://developers.cloudflare.com/kv/) or [Vectorize](https://developers.cloudflare.com/vectorize/). A [Worker](https://developers.cloudflare.com/workers/) or a [Pages](https://developers.cloudflare.com/pages/) app then serves that data at the edge. Workers cannot speak the Kafka protocol directly, so they cannot consume from the KafScale proxy themselves.
+KafScale can feed the apps you already run on Cloudflare. The records live in R2, and a small consumer you run is the link: it reads a topic and writes an index, the latest state or embeddings to [R2](https://developers.cloudflare.com/r2/), [Workers KV](https://developers.cloudflare.com/kv/) or [Vectorize](https://developers.cloudflare.com/vectorize/). A [Worker](https://developers.cloudflare.com/workers/) or a [Pages](https://developers.cloudflare.com/pages/) app then serves that data at the edge. Workers cannot speak the Kafka protocol directly, so they cannot consume from the KafScale proxy themselves. They can query the same records in R2: [step 7](#7-query-topics-over-http-from-a-cloudflare-worker) runs the SQL processor as a Cloudflare Container and returns counts over HTTP.
 
 ### Web3 indexing
 
@@ -365,6 +365,554 @@ Keep values that are not JSON, or that miss a `required` column, out of a mapped
 
 DuckDB needs no S3 keys. It reads the table files with the credentials the catalog hands out.
 
+## 7. Query topics over HTTP from a Cloudflare Worker
+
+A Worker cannot speak the Kafka protocol, but it can run the [KafScale SQL processor](/processors/sql/) as a [Cloudflare Container](https://developers.cloudflare.com/containers/) and query the same R2 bucket over HTTP. The container lists topics with S3 discovery, so it does not need etcd or a path to the brokers.
+
+Cloudflare Containers need the [Workers Paid](https://developers.cloudflare.com/workers/platform/pricing/) plan, which is $5 per month.
+
+You need Node.js and Docker. Sign in to Wrangler with `npx wrangler login`, or load a Cloudflare API token with Workers and Containers edit from a file only you can read:
+
+```bash
+set -a; . ./cf.env; set +a
+```
+
+Use the R2 access key from step 1. Object Read only is enough, because this path only reads the bucket. Recreate the key file if you removed it in step 2, and add the endpoint:
+
+```bash
+umask 077
+cat > r2.env <<'ENV'
+AWS_ACCESS_KEY_ID=<access key id>
+AWS_SECRET_ACCESS_KEY=<secret access key>
+R2_ENDPOINT=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+ENV
+```
+
+Fill in the values with an editor. Do not put them on a command line.
+
+### 7.1 Start from the Containers template
+
+```bash
+npm create cloudflare@latest -- kafscale-demo-sql --template=cloudflare/templates/containers-template
+cd kafscale-demo-sql
+```
+
+Delete `container_src/` and `Dockerfile`. You do not build a container from this template. You push the KafScale SQL processor image instead.
+
+### 7.2 Build the SQL processor image and push it
+
+In the `kafscale` checkout from step 3:
+
+```bash
+cd addons/processors/sql-processor
+docker build --platform linux/amd64 -t kafscale-demo-sql:v2.2.0 .
+```
+
+Then, from the Worker project, push that image to the Cloudflare registry. `<ACCOUNT_ID>` is the host part of your R2 endpoint:
+
+```bash
+export CLOUDFLARE_ACCOUNT_ID=<ACCOUNT_ID>
+npx wrangler containers push kafscale-demo-sql:v2.2.0
+```
+
+The push prints a digest. Pin that digest in the next step. A v2.2.0 QA run printed this (the local tag on that run was a commit id, not `v2.2.0`):
+
+```text
+mainb5324d2: digest: sha256:0bd0bf527f61dd8c1d54f9c6840fa96d74f2aff676918c971d40470108633a28 size: 856
+Pushed image: registry.cloudflare.com/<ACCOUNT_ID>/kafscale-demo-sql:mainb5324d2
+```
+
+### 7.3 Point the Worker at the image
+
+Replace `wrangler.jsonc` with this, using your account id, the digest from the push, and your bucket name:
+
+```jsonc
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kafscale-demo-sql",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-10-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "vars": {
+    "KAFSQL_S3_BUCKET": "kafscale-data",
+    "KAFSQL_S3_NAMESPACE": "kafscale"
+  },
+  "containers": [
+    {
+      "class_name": "KafsqlContainer",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "base": { "image": "registry.cloudflare.com/<ACCOUNT_ID>/kafscale-demo-sql@sha256:<DIGEST>" }
+      }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "class_name": "KafsqlContainer", "name": "KAFSQL" }]
+  },
+  "exports": {
+    "KafsqlContainer": { "type": "durable-object", "storage": "sqlite" }
+  }
+}
+```
+
+### 7.4 Replace the Worker source
+
+Replace `src/index.ts` with the file below. On the first request it starts a `standard-1` container with `KAFSQL_METADATA_DISCOVERY=s3` and password auth, waits until metrics on port 9090 are up, then runs fixed SQL over the Postgres protocol on port 5432 and returns JSON. The routes accept only valid topic names. They do not run SQL from the URL.
+
+The container is started with:
+
+```ts
+container.start({
+  image: container.images.base,
+  instance: "standard-1",
+  enableInternet: true,
+  env: {
+    KAFSQL_S3_BUCKET: this.env.KAFSQL_S3_BUCKET,
+    KAFSQL_S3_NAMESPACE: this.env.KAFSQL_S3_NAMESPACE,
+    KAFSQL_S3_ENDPOINT: this.env.R2_ENDPOINT,
+    KAFSQL_S3_REGION: "auto",
+    KAFSQL_S3_PATH_STYLE: "true",
+    KAFSQL_METADATA_DISCOVERY: "s3",
+    KAFSQL_SERVER_AUTH_USERNAME: "kafsql",
+    KAFSQL_SERVER_AUTH_PASSWORD: this.env.KAFSQL_PASSWORD,
+    KAFSQL_DISCOVERY_CACHE_TTL_SECONDS: "2",
+    KAFSQL_RESULT_CACHE_TTL_SECONDS: "1",
+    AWS_ACCESS_KEY_ID: this.env.AWS_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY: this.env.AWS_SECRET_ACCESS_KEY,
+  },
+});
+```
+
+`enableInternet` is on so the container can reach R2. The SQL processor reads `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from the environment, and it listens on `:5432` with metrics on `:9090` by default.
+
+Full `src/index.ts`:
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import { Hono } from "hono";
+
+const PG_PORT = 5432;
+const METRICS_PORT = 9090;
+const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
+const TOPIC_RE = /^[A-Za-z0-9._-]{1,249}$/;
+
+type Rows = { columns: string[]; rows: (string | null)[][] };
+
+class PgError extends Error {}
+
+function decodeBytea(v: string | null): string | null {
+	if (!v || !v.startsWith("\\x")) return v;
+	const hex = v.slice(2);
+	const bytes = new Uint8Array(hex.length / 2);
+	for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+	return new TextDecoder().decode(bytes);
+}
+
+class PgConn {
+	private reader: ReadableStreamDefaultReader<Uint8Array>;
+	private writer: WritableStreamDefaultWriter<Uint8Array>;
+	private buf = new Uint8Array(0);
+	private enc = new TextEncoder();
+	private dec = new TextDecoder();
+
+	constructor(private socket: Socket) {
+		this.reader = socket.readable.getReader();
+		this.writer = socket.writable.getWriter();
+	}
+
+	private async fill(n: number): Promise<void> {
+		while (this.buf.length < n) {
+			const { value, done } = await this.reader.read();
+			if (done) throw new PgError("connection closed by server");
+			const next = new Uint8Array(this.buf.length + value.length);
+			next.set(this.buf);
+			next.set(value, this.buf.length);
+			this.buf = next;
+		}
+	}
+
+	private async readMessage(): Promise<{ type: string; body: Uint8Array }> {
+		await this.fill(5);
+		const type = String.fromCharCode(this.buf[0]);
+		const len = new DataView(this.buf.buffer, this.buf.byteOffset + 1, 4).getInt32(0);
+		await this.fill(1 + len);
+		const body = this.buf.slice(5, 1 + len);
+		this.buf = this.buf.slice(1 + len);
+		return { type, body };
+	}
+
+	private frame(type: string | null, payload: Uint8Array): Uint8Array {
+		const head = type ? 5 : 4;
+		const out = new Uint8Array(head + payload.length);
+		const dv = new DataView(out.buffer);
+		if (type) out[0] = type.charCodeAt(0);
+		dv.setInt32(type ? 1 : 0, 4 + payload.length);
+		out.set(payload, head);
+		return out;
+	}
+
+	private cstr(s: string): Uint8Array {
+		const b = this.enc.encode(s);
+		const out = new Uint8Array(b.length + 1);
+		out.set(b);
+		return out;
+	}
+
+	private errorText(body: Uint8Array): string {
+		let i = 0;
+		const fields: Record<string, string> = {};
+		while (i < body.length && body[i] !== 0) {
+			const code = String.fromCharCode(body[i]);
+			let j = i + 1;
+			while (body[j] !== 0) j++;
+			fields[code] = this.dec.decode(body.slice(i + 1, j));
+			i = j + 1;
+		}
+		return `${fields["S"] ?? "ERROR"} ${fields["C"] ?? ""} ${fields["M"] ?? ""}`.trim();
+	}
+
+	async startup(user: string, password: string): Promise<void> {
+		const params = [...this.cstr("user"), ...this.cstr(user), ...this.cstr("database"), ...this.cstr("kfs"), 0];
+		const payload = new Uint8Array(4 + params.length);
+		new DataView(payload.buffer).setInt32(0, 196608);
+		payload.set(params, 4);
+		await this.writer.write(this.frame(null, payload));
+		for (;;) {
+			const m = await this.readMessage();
+			if (m.type === "R") {
+				const code = new DataView(m.body.buffer, m.body.byteOffset, 4).getInt32(0);
+				if (code === 3) await this.writer.write(this.frame("p", this.cstr(password)));
+				else if (code !== 0) throw new PgError(`unsupported auth method ${code}`);
+			} else if (m.type === "E") {
+				throw new PgError(this.errorText(m.body));
+			} else if (m.type === "Z") {
+				return;
+			}
+		}
+	}
+
+	async query(sql: string): Promise<Rows> {
+		await this.writer.write(this.frame("Q", this.cstr(sql)));
+		const result: Rows = { columns: [], rows: [] };
+		let err: string | null = null;
+		for (;;) {
+			const m = await this.readMessage();
+			const dv = new DataView(m.body.buffer, m.body.byteOffset, m.body.length);
+			if (m.type === "T") {
+				const n = dv.getInt16(0);
+				let p = 2;
+				result.columns = [];
+				for (let i = 0; i < n; i++) {
+					let e = p;
+					while (m.body[e] !== 0) e++;
+					result.columns.push(this.dec.decode(m.body.slice(p, e)));
+					p = e + 1 + 18;
+				}
+			} else if (m.type === "D") {
+				const n = dv.getInt16(0);
+				let p = 2;
+				const row: (string | null)[] = [];
+				for (let i = 0; i < n; i++) {
+					const len = dv.getInt32(p);
+					p += 4;
+					if (len < 0) row.push(null);
+					else {
+						row.push(this.dec.decode(m.body.slice(p, p + len)));
+						p += len;
+					}
+				}
+				result.rows.push(row);
+			} else if (m.type === "E") {
+				err = this.errorText(m.body);
+			} else if (m.type === "Z") {
+				if (err) throw new PgError(err);
+				return result;
+			}
+		}
+	}
+
+	async close(): Promise<void> {
+		try {
+			await this.writer.write(this.frame("X", new Uint8Array(0)));
+		} catch {}
+		try {
+			await this.socket.close();
+		} catch {}
+	}
+}
+
+export class KafsqlContainer extends DurableObject<Env> {
+	private starting: Promise<void> | undefined;
+
+	constructor(ctx: DurableObjectState, env: Env) {
+		super(ctx, env);
+		const container = ctx.container;
+		if (container?.running) {
+			void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS));
+		}
+	}
+
+	private async ensureStarted(): Promise<void> {
+		const container = this.ctx.container!;
+		if (!container.running) {
+			container.start({
+				image: container.images.base,
+				instance: "standard-1",
+				enableInternet: true,
+				env: {
+					KAFSQL_S3_BUCKET: this.env.KAFSQL_S3_BUCKET,
+					KAFSQL_S3_NAMESPACE: this.env.KAFSQL_S3_NAMESPACE,
+					KAFSQL_S3_ENDPOINT: this.env.R2_ENDPOINT,
+					KAFSQL_S3_REGION: "auto",
+					KAFSQL_S3_PATH_STYLE: "true",
+					KAFSQL_METADATA_DISCOVERY: "s3",
+					KAFSQL_SERVER_AUTH_USERNAME: "kafsql",
+					KAFSQL_SERVER_AUTH_PASSWORD: this.env.KAFSQL_PASSWORD,
+					KAFSQL_DISCOVERY_CACHE_TTL_SECONDS: "2",
+					KAFSQL_RESULT_CACHE_TTL_SECONDS: "1",
+					AWS_ACCESS_KEY_ID: this.env.AWS_ACCESS_KEY_ID,
+					AWS_SECRET_ACCESS_KEY: this.env.AWS_SECRET_ACCESS_KEY,
+				},
+			});
+			this.ctx.waitUntil(container.monitor().catch((e: unknown) => console.error("container exited", e)));
+		}
+		await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+		const metrics = container.getTcpPort(METRICS_PORT);
+		for (let attempt = 0; attempt < 150; attempt++) {
+			try {
+				const r = await metrics.fetch("http://container/metrics", { signal: AbortSignal.timeout(1000) });
+				await r.body?.cancel();
+				if (r.ok) return;
+			} catch {}
+			await scheduler.wait(200);
+		}
+		throw new Error("KAFSQL did not become ready");
+	}
+
+	private async withConn<T>(fn: (c: PgConn) => Promise<T>): Promise<T> {
+		this.starting ??= this.ensureStarted().finally(() => {
+			this.starting = undefined;
+		});
+		await this.starting;
+		const socket = this.ctx.container!.getTcpPort(PG_PORT).connect(`container:${PG_PORT}`);
+		await socket.opened;
+		const conn = new PgConn(socket);
+		try {
+			await conn.startup("kafsql", this.env.KAFSQL_PASSWORD);
+			return await fn(conn);
+		} finally {
+			await conn.close();
+		}
+	}
+
+	async counts(window: string): Promise<Record<string, unknown>> {
+		const started = Date.now();
+		return this.withConn(async (c) => {
+			const topics = (await c.query("SHOW TOPICS;")).rows.map((r) => r[0] as string).filter((t) => TOPIC_RE.test(t));
+			const counts: Record<string, number> = {};
+			let total = 0;
+			for (const t of topics.sort()) {
+				const r = await c.query(`SELECT count(*) FROM ${t} LAST ${window};`);
+				const n = Number(r.rows[0]?.[0] ?? 0);
+				counts[t] = n;
+				total += n;
+			}
+			return { source: "KAFSQL on Cloudflare Containers, reading R2", window, topics: counts, total, query_ms: Date.now() - started, at: new Date().toISOString() };
+		});
+	}
+
+	async count(topic: string, window: string): Promise<Record<string, unknown>> {
+		const started = Date.now();
+		return this.withConn(async (c) => {
+			const r = await c.query(`SELECT count(*) FROM ${topic} LAST ${window};`);
+			return { topic, window, count: Number(r.rows[0]?.[0] ?? 0), query_ms: Date.now() - started, at: new Date().toISOString() };
+		});
+	}
+
+	async partitions(topic: string, window: string): Promise<Record<string, unknown>> {
+		return this.withConn(async (c) => {
+			const r = await c.query(`SELECT _partition, count(*) AS records, max(_offset) AS max_offset FROM ${topic} LAST ${window} GROUP BY _partition;`);
+			return { topic, window, columns: r.columns, rows: r.rows };
+		});
+	}
+
+	async tail(topic: string, n: number): Promise<Record<string, unknown>> {
+		return this.withConn(async (c) => {
+			const r = await c.query(`SELECT _partition, _offset, _ts, _key, _value FROM ${topic} TAIL ${n};`);
+			return { topic, columns: r.columns, rows: r.rows.map((row) => row.map(decodeBytea)) };
+		});
+	}
+}
+
+const app = new Hono<{ Bindings: Env }>();
+const sql = (env: Env) => env.KAFSQL.getByName("kafsql");
+const windowOf = (w: string | undefined) => (w && /^[0-9]{1,4}[smhd]$/.test(w) ? w : "24h");
+
+app.get("/", (c) =>
+	c.text(
+		"KafScale demo: SQL over R2 from a Cloudflare Container\n" +
+			"GET /counts            record count per topic\n" +
+			"GET /count/:topic      record count for one topic\n" +
+			"GET /partitions/:topic count and max offset per partition\n" +
+			"GET /tail/:topic       last 5 records\n",
+	),
+);
+
+app.get("/counts", async (c) => c.json(await sql(c.env).counts(windowOf(c.req.query("window")))));
+
+app.get("/count/:topic", async (c) => {
+	const topic = c.req.param("topic");
+	if (!TOPIC_RE.test(topic)) return c.json({ error: "invalid topic name" }, 400);
+	return c.json(await sql(c.env).count(topic, windowOf(c.req.query("window"))));
+});
+
+app.get("/partitions/:topic", async (c) => {
+	const topic = c.req.param("topic");
+	if (!TOPIC_RE.test(topic)) return c.json({ error: "invalid topic name" }, 400);
+	return c.json(await sql(c.env).partitions(topic, windowOf(c.req.query("window"))));
+});
+
+app.get("/tail/:topic", async (c) => {
+	const topic = c.req.param("topic");
+	if (!TOPIC_RE.test(topic)) return c.json({ error: "invalid topic name" }, 400);
+	return c.json(await sql(c.env).tail(topic, 5));
+});
+
+app.onError((error, c) => {
+	console.error("request failed:", error);
+	return c.json({ error: error instanceof PgError ? error.message : "query failed, check the Worker logs" }, 502);
+});
+
+export default app;
+```
+
+### 7.5 Deploy with a secrets file
+
+The secrets file holds the R2 keys, the R2 endpoint and a generated SQL password. It is built from `r2.env`, so nothing is typed on the command line:
+
+```bash
+( set -a; . ./r2.env; set +a; umask 077
+  python3 -c 'import json,os,secrets; json.dump({"R2_ENDPOINT":os.environ["R2_ENDPOINT"],"AWS_ACCESS_KEY_ID":os.environ["AWS_ACCESS_KEY_ID"],"AWS_SECRET_ACCESS_KEY":os.environ["AWS_SECRET_ACCESS_KEY"],"KAFSQL_PASSWORD":secrets.token_hex(16)},open("worker-secrets.json","w"))' )
+npx wrangler deploy --secrets-file worker-secrets.json
+rm worker-secrets.json
+```
+
+```text
+├ Preparing base for Cloudflare Containers
+│   registry.cloudflare.com/<ACCOUNT_ID>/kafscale-demo-sql@sha256:0bd0bf527f61dd8c1d54f9c6840fa96d74f2aff676918c971d40470108633a28
+│
+├ base is ready to run
+│   registry.cloudflare.com/<ACCOUNT_ID>/kafscale-demo-sql@sha256:0bd0bf527f61dd8c1d54f9c6840fa96d74f2aff676918c971d40470108633a28
+│
+Total Upload: 87.52 KiB / gzip: 21.74 KiB
+Durable Object exports reconciliation:
+  Created: KafsqlContainer
+Worker Startup Time: 3 ms
+Your Worker has access to the following bindings:
+Binding                                             Resource
+env.KAFSQL (KafsqlContainer)                        Durable Object
+env.KAFSQL_S3_BUCKET ("kafscale-r2-test")           Environment Variable
+env.KAFSQL_S3_NAMESPACE ("kafscale")                Environment Variable
+env.R2_ENDPOINT ("(hidden)")                        Environment Variable
+env.AWS_ACCESS_KEY_ID ("(hidden)")                  Environment Variable
+env.AWS_SECRET_ACCESS_KEY ("(hidden)")              Environment Variable
+env.KAFSQL_PASSWORD ("(hidden)")                    Environment Variable
+The following containers are available:
+- KafsqlContainer (durable_object)
+Uploaded kafscale-demo-sql (14.64 sec)
+Deployed kafscale-demo-sql triggers (0.82 sec)
+  https://kafscale-demo-sql.<your-subdomain>.workers.dev
+Current Version ID: 7cac4e6e-850c-400f-bae1-549250392490
+```
+
+The QA run used bucket `kafscale-r2-test`. Your deploy will show the bucket name you set in `wrangler.jsonc`.
+
+### 7.6 Query the topics over HTTP
+
+The first request after a deploy starts the container and takes a few seconds. On v2.2.0, counting a 3000-record topic through the Worker took about 5.6 s. Smaller topics, after the first query, took about 0.5 to 1.2 s.
+
+Use the Worker URL from the deploy output. The six-record `orders` topic from step 5 will return a count of 6. The output below is from the 3000-record v2.2.0 run.
+
+```bash
+export WORKER_URL=https://kafscale-demo-sql.<your-subdomain>.workers.dev
+curl -s "$WORKER_URL/"
+```
+
+```text
+KafScale demo: SQL over R2 from a Cloudflare Container
+GET /counts            record count per topic
+GET /count/:topic      record count for one topic
+GET /partitions/:topic count and max offset per partition
+GET /tail/:topic       last 5 records
+```
+
+```bash
+curl -s "$WORKER_URL/count/orders"
+```
+
+A 3000-record topic on that run, for example `kcatkill`, looked like this:
+
+```json
+{"topic":"kcatkill","window":"24h","count":3000,"query_ms":5617,"at":"2026-12-02T13:01:09.301Z"}
+```
+
+A smaller topic on the same run:
+
+```json
+{"topic":"smoke","window":"24h","count":1000,"query_ms":490,"at":"2026-12-02T13:01:15.649Z"}
+```
+
+```bash
+curl -s "$WORKER_URL/counts"
+curl -s "$WORKER_URL/partitions/orders"
+curl -s "$WORKER_URL/tail/orders"
+```
+
+From the same 3000-record run, partitions and one tailed row for `liveorders`:
+
+```bash
+curl -s "$WORKER_URL/partitions/liveorders" | jq -c .rows
+```
+
+```text
+[["0","757","756"],["1","762","761"],["2","751","750"],["3","730","729"]]
+```
+
+```bash
+curl -s "$WORKER_URL/tail/liveorders" | jq -c '.rows[0]'
+```
+
+```text
+["3","725","2026-12-02 08:40:09.823","o2982","{\"order_id\":2982,\"status\":\"new\",\"amount\":603.50,\"region\":\"eu\"}"]
+```
+
+### 7.7 Tear down the demo Worker
+
+Delete only the demo Worker `kafscale-demo-sql`, its container application and its registry image. Do not delete other Workers in the account.
+
+```bash
+npx wrangler delete kafscale-demo-sql
+npx wrangler containers images delete kafscale-demo-sql:v2.2.0
+```
+
+On the QA run, `wrangler delete` stopped on an unrelated permission check, and `wrangler containers delete` did not accept the id from `wrangler containers list`. These API calls did work. The token goes in a header file, so it never appears on the command line. Only delete a container application whose name starts with `kafscale-demo-sql`:
+
+```bash
+( set -a; . ./cf.env; set +a; umask 077; printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" > cf.hdr )
+API=https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>
+curl -s -X DELETE -H @cf.hdr "$API/workers/scripts/kafscale-demo-sql?force=true"
+curl -s -H @cf.hdr "$API/containers/applications" | jq -c '[.result[] | {id, name}]'
+curl -s -X DELETE -H @cf.hdr "$API/containers/applications/<CONTAINER_APP_ID>"
+npx wrangler containers images delete kafscale-demo-sql:v2.2.0
+rm cf.hdr
+```
+
+```text
+[{"id":"<CONTAINER_APP_ID>","name":"kafscale-demo-sql-kafsqlcontainer"}]
+{"success":true,"errors":[]}
+```
+
 ## Credentials and immutable data
 
 ### Which token each part needs
@@ -383,8 +931,9 @@ No long-lived token can write without also being able to overwrite and delete. T
 - **Brokers, the LFS proxy and the etcd snapshot jobs:** Object Read & Write, scoped to the KafScale bucket, as in step 1.
 - **Iceberg processor writing to R2 Data Catalog (now Basin Catalog):** its own Admin Read & Write token in its own Secret, as in [step 6](#6-write-topics-to-iceberg-tables-in-r2-data-catalog). Cloudflare's [catalog guide](https://developers.cloudflare.com/basin-catalog/manage-catalogs/#authenticate-your-iceberg-engine) needs it to create tables and commit. The catalog hands out S3 credentials for the table files based on this token, so treat it like a key to the whole bucket. Brokers and readers never get it.
 - **Readers such as DuckDB or a dashboard:** read-only catalog access plus object read on the bucket. That's Admin Read only in the dashboard, or Workers R2 Data Catalog Read with Workers R2 Storage Bucket Item Read when you create the token through the API.
+- **SQL processor in a Cloudflare Worker (step 7):** Object Read only on the bucket is enough. You can use the token from step 1, or a tighter Object Read only token. Put the keys and the R2 endpoint in a Wrangler secrets file, never on the command line.
 
-Anyone holding an Admin Read & Write token can remove a lock rule. Never give one to brokers or readers, and give the Iceberg processor its own token. Keep every token in a Kubernetes Secret created from a file, as in step 2, and never put one on a command line or in `helm --set`.
+Anyone holding an Admin Read & Write token can remove a lock rule. Never give one to brokers or readers, and give the Iceberg processor its own token. Keep every token in a Kubernetes Secret created from a file, as in step 2, or in a Wrangler secrets file, as in step 7, and never put one on a command line or in `helm --set`.
 
 ### Stricter: temporary credentials without delete
 
@@ -430,7 +979,7 @@ Don't lock these:
 
 ## What was tested
 
-Steps 2 to 6 above, with their output, were run on 2026-12-02 with the released v2.2.0 images and the Helm chart from the `v2.2.0` tag: kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, 3 operator-managed etcd pods, one R2 bucket, Apache Kafka CLI 4.3.1, kcat 1.7.1 and DuckDB 2.0.1. The bucket was emptied afterwards.
+Steps 2 to 7 above, with their output, were run on 2026-12-02 with the released v2.2.0 images and the Helm chart from the `v2.2.0` tag: kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, 3 operator-managed etcd pods, one R2 bucket, Apache Kafka CLI 4.3.1, kcat 1.7.1, DuckDB 2.0.1, and the SQL processor running as a Cloudflare Container behind a Worker. The bucket was emptied afterwards.
 
 The release QA runs for v2.2.0 on main (commits `40c3533` and `5a1f3da`), on 2026-12-01: images and Helm charts built from main, kind (`kubeProxyMode: nftables`), 2 brokers, 2 proxy replicas, operator-managed etcd, one R2 bucket.
 
@@ -449,6 +998,7 @@ The release QA runs for v2.2.0 on main (commits `40c3533` and `5a1f3da`), on 202
 | Iceberg processor, 3 replicas, `manages_locations: true`, 12,000 records on 4 partitions and 1,000 on 2 partitions | 12,000 and 1,000 rows in R2 Data Catalog. No lost or duplicated record IDs, and the order amounts add up to the input. Queried with DuckDB |
 | 3 replicas committing to one table at once | R2 answered with 409 conflicts. 15 commits went through on a retry and 9 batches were retried on the next poll |
 | Table files read with the catalog's credentials | DuckDB read every row with only the catalog token, no S3 keys |
+| SQL processor as a Cloudflare Container behind a Worker, `KAFSQL_METADATA_DISCOVERY=s3`, password auth | 3000-record topics counted 3000 through the Worker, about 5.6 s per count. Smaller topics took about 0.5 to 1.2 s after the first query. The first request after a deploy starts the container and takes a few seconds |
 
 
 ## Checksums
@@ -509,3 +1059,4 @@ Class A includes `PutObject` and `ListObjects`, and a `PutObject` that gets `412
 - [Connect your S3](/s3-connection/)
 - [Operations](/operations/): flush policy, etcd snapshots, `kafscale-cli prune`
 - [How to work with Kafka tools and KafScale](/kafka-tools/)
+- [KafScale SQL processor](/processors/sql/)
