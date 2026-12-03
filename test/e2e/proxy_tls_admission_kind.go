@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
 )
@@ -49,22 +50,31 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	})
 
 	chart := filepath.Join(repoRoot(t), "deploy", "helm", "kafscale")
-	rendered := runCmdGetOutput(t, ctx, "helm", "template", release, chart,
+	helmArgs := []string{
+		"template", release, chart,
 		"--namespace", ns,
-		"--show-only", "templates/proxy-tls-admission.yaml",
-		"--show-only", "templates/proxy-deployment.yaml",
 		"--set", "proxy.enabled=true",
 		"--set", "proxy.replicaCount=0",
 		"--set", "proxy.security.tlsSecretRef=tls",
 		"--set", "proxy.security.identitySecretRef=identity",
-		"--set", "proxy.tls.pq.profile="+authn.TLSProfileStrict,
+		"--set", "proxy.tls.pq.profile=" + authn.TLSProfileStrict,
 		"--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy",
-	)
-	manifest := filepath.Join(t.TempDir(), "proxy-tls.yaml")
-	if err := os.WriteFile(manifest, []byte(rendered), 0o600); err != nil {
+	}
+	admission := runCmdGetOutput(t, ctx, "helm", append(helmArgs, "--show-only", "templates/proxy-tls-admission.yaml")...)
+	admissionPath := filepath.Join(t.TempDir(), "proxy-tls-admission.yaml")
+	if err := os.WriteFile(admissionPath, []byte(admission), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runCmdGetOutput(t, ctx, "kubectl", "apply", "-n", ns, "-f", manifest)
+	runCmdGetOutput(t, ctx, "kubectl", "apply", "-n", ns, "-f", admissionPath)
+	waitForValidatingAdmissionPolicy(t, ctx, vapName+"-dep")
+	waitForValidatingAdmissionPolicy(t, ctx, vapName+"-floor")
+
+	deployment := runCmdGetOutput(t, ctx, "helm", append(helmArgs, "--show-only", "templates/proxy-deployment.yaml")...)
+	deploymentPath := filepath.Join(t.TempDir(), "proxy-tls-deployment.yaml")
+	if err := os.WriteFile(deploymentPath, []byte(deployment), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCmdGetOutput(t, ctx, "kubectl", "apply", "-n", ns, "-f", deploymentPath)
 
 	deploy := release + "-kafscale-proxy"
 	out, err := exec.CommandContext(ctx, "kubectl", "-n", ns, "set", "env", "deployment/"+deploy, authn.TLSProfileEnv+"="+authn.TLSProfileHybridCNSA).CombinedOutput()
@@ -78,6 +88,27 @@ func testProxyTLSHelmAdmission(t *testing.T, ctx context.Context) {
 	if !strings.Contains(message, "denied") && !strings.Contains(strings.ToLower(message), "validatingadmission") && !strings.Contains(message, "cannot be weaker") {
 		t.Fatalf("downgrade failed for an unexpected reason:\n%s", out)
 	}
+}
+
+func waitForValidatingAdmissionPolicy(t *testing.T, ctx context.Context, name string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	var last string
+	for time.Now().Before(deadline) {
+		raw, err := exec.CommandContext(ctx, "kubectl", "get", "validatingadmissionpolicy", name, "-o", "json").CombinedOutput()
+		last = string(raw)
+		if err == nil && strings.Contains(last, `"typeChecking"`) {
+			if strings.Contains(last, `"expressionWarnings"`) && !strings.Contains(last, `"expressionWarnings":[]`) && !strings.Contains(last, `"expressionWarnings": []`) {
+				t.Fatalf("validating admission policy %s has type-check warnings:\n%s", name, last)
+			}
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for validating admission policy %s type checking:\n%s", name, last)
 }
 
 func kubeServerVersion(t *testing.T, ctx context.Context) (int, int) {

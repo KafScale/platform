@@ -68,11 +68,9 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
   variables:
     - name: allow
-      expression: 'object.metadata.?annotations["kafscale.io/pq-allow-downgrade"].orValue("") == "true"'
-    - name: containers
-      expression: 'object.spec.template.spec.containers.filter(c, c.name == "proxy")'
+      expression: 'has(object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
     - name: env
-      expression: 'size(variables.containers) == 0 ? [] : variables.containers[0].?env.orValue([])'
+      expression: 'object.spec.template.spec.containers.exists(c, c.name == "proxy" && has(c.env)) ? object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env : []'
     - name: profile
       expression: 'variables.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? variables.env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : ""'
     - name: requirePQ
@@ -80,15 +78,15 @@ spec:
     - name: rank
       expression: 'variables.profile == "pq-strict" ? 2 : (variables.profile == "hybrid-cnsa" ? 1 : 0)'
     - name: floorProfile
-      expression: 'params.data[?"profile"].orValue("")'
+      expression: 'has(params.data) && ("profile" in params.data) ? params.data["profile"] : ""'
     - name: floorRequire
-      expression: 'params.data[?"requirePQ"].orValue("false") == "true"'
+      expression: 'has(params.data) && ("requirePQ" in params.data) && params.data["requirePQ"] == "true"'
     - name: floorRank
       expression: 'variables.floorProfile == "pq-strict" ? 2 : (variables.floorProfile == "hybrid-cnsa" ? 1 : 0)'
   validations:
     - expression: 'variables.allow || (variables.rank >= variables.floorRank && (variables.requirePQ || !variables.floorRequire))'
       message: 'proxy TLS policy cannot be weaker than the floor ConfigMap unless the Deployment annotation kafscale.io/pq-allow-downgrade is "true"'
-    - expression: 'request.operation != "UPDATE" || variables.allow || ((object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : "") == "pq-strict" ? 2 : ((object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : "") == "hybrid-cnsa" ? 1 : 0)) >= ((oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : "") == "pq-strict" ? 2 : ((oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE") ? oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")[0].value : "") == "hybrid-cnsa" ? 1 : 0)) && ((object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ") ? object.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ")[0].value == "true" : false) || !(oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].?env.orValue([]).exists(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ") ? oldObject.spec.template.spec.containers.filter(c, c.name == "proxy")[0].env.filter(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ")[0].value == "true" : false))'
+    - expression: 'request.operation != "UPDATE" || variables.allow || (variables.rank >= (oldObject.spec.template.spec.containers.exists(c, c.name == "proxy" && has(c.env) && c.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE" && e.value == "pq-strict")) ? 2 : (oldObject.spec.template.spec.containers.exists(c, c.name == "proxy" && has(c.env) && c.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE" && e.value == "hybrid-cnsa")) ? 1 : 0)) && (variables.requirePQ || !oldObject.spec.template.spec.containers.exists(c, c.name == "proxy" && has(c.env) && c.env.exists(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ" && e.value == "true"))))'
       message: 'proxy TLS policy cannot be weaker than the previous Deployment unless the Deployment annotation kafscale.io/pq-allow-downgrade is "true"'
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -138,17 +136,17 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
   variables:
     - name: allow
-      expression: 'object.metadata.?annotations["kafscale.io/pq-allow-downgrade"].orValue("") == "true"'
+      expression: 'has(object.metadata.annotations) && object.metadata.annotations["kafscale.io/pq-allow-downgrade"] == "true"'
     - name: profile
-      expression: 'object.data[?"profile"].orValue("")'
+      expression: 'has(object.data) && ("profile" in object.data) ? object.data["profile"] : ""'
     - name: requirePQ
-      expression: 'object.data[?"requirePQ"].orValue("false") == "true"'
+      expression: 'has(object.data) && ("requirePQ" in object.data) && object.data["requirePQ"] == "true"'
     - name: rank
       expression: 'variables.profile == "pq-strict" ? 2 : (variables.profile == "hybrid-cnsa" ? 1 : 0)'
     - name: oldProfile
-      expression: 'oldObject.data[?"profile"].orValue("")'
+      expression: 'has(oldObject.data) && ("profile" in oldObject.data) ? oldObject.data["profile"] : ""'
     - name: oldRequire
-      expression: 'oldObject.data[?"requirePQ"].orValue("false") == "true"'
+      expression: 'has(oldObject.data) && ("requirePQ" in oldObject.data) && oldObject.data["requirePQ"] == "true"'
     - name: oldRank
       expression: 'variables.oldProfile == "pq-strict" ? 2 : (variables.oldProfile == "hybrid-cnsa" ? 1 : 0)'
   validations:
