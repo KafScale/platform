@@ -107,7 +107,7 @@ func TestEtcdDiscoveryExcludesDeletedSegments(t *testing.T) {
 	}))
 	defer server.Close()
 	s3client := s3.NewFromConfig(aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}, RetryMaxAttempts: 1}, func(o *s3.Options) { o.BaseEndpoint = aws.String(server.URL); o.UsePathStyle = true })
-	listing := &s3Lister{client: s3client, bucket: "test"}
+	listing := &s3Lister{client: s3client, bucket: "test", verified: newVerifiedSegments(maxVerifiedSegments)}
 	l := &etcdLister{client: cli, s3: listing, strict: true}
 	if _, err := l.ListCompleted(ctx); err == nil {
 		t.Fatal("strict discovery accepted missing snapshot")

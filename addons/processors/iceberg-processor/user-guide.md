@@ -237,6 +237,12 @@ Validation fetches schemas from `schema.registry.base_url/<topic>.json`.
 - `etcd`: requires `etcd.endpoints` and skips S3 topic listing.
 - `s3`: ignores etcd and relies on S3 listing only.
 
+Every mode lists only the topics named in `mappings`, so other topics in the
+bucket cost nothing on a poll. A segment whose footer has been verified is
+remembered while it stays in the listing, so a poll reads footers only for
+segments it has not seen before. A new mapped topic is picked up on the next
+poll.
+
 ## Offsets and Leases
 
 Offsets are tracked per topic partition with a TTL lease:

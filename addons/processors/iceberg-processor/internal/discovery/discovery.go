@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	processorconfig "github.com/KafScale/platform/v2/addons/processors/iceberg-processor/internal/config"
@@ -33,6 +34,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
+
+const maxVerifiedSegments = 500000
 
 const segmentFooterMagic = "END!"
 const metadataSnapshotKey = "/kafscale/metadata/snapshot"
@@ -106,16 +109,101 @@ func newS3Lister(cfg processorconfig.Config) (*s3Lister, error) {
 	})
 
 	return &s3Lister{
-		client: client,
-		bucket: cfg.S3.Bucket,
-		prefix: normalizePrefix(cfg.S3.Namespace),
+		client:   client,
+		bucket:   cfg.S3.Bucket,
+		prefix:   normalizePrefix(cfg.S3.Namespace),
+		topics:   mappedTopics(cfg.Mappings),
+		verified: newVerifiedSegments(maxVerifiedSegments),
 	}, nil
 }
 
+func mappedTopics(mappings []processorconfig.Mapping) map[string]bool {
+	topics := make(map[string]bool, len(mappings))
+	for _, mapping := range mappings {
+		if mapping.Topic != "" {
+			topics[mapping.Topic] = true
+		}
+	}
+	return topics
+}
+
+type s3API interface {
+	s3.ListObjectsV2APIClient
+	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+}
+
 type s3Lister struct {
-	client *s3.Client
-	bucket string
-	prefix string
+	client   s3API
+	bucket   string
+	prefix   string
+	topics   map[string]bool
+	verified *verifiedSegments
+}
+
+type verifiedSegments struct {
+	mu   sync.Mutex
+	max  int
+	keys map[string]struct{}
+}
+
+func newVerifiedSegments(max int) *verifiedSegments {
+	return &verifiedSegments{max: max, keys: make(map[string]struct{})}
+}
+
+func (v *verifiedSegments) has(key string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	_, ok := v.keys[key]
+	return ok
+}
+
+func (v *verifiedSegments) add(key string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if len(v.keys) < v.max {
+		v.keys[key] = struct{}{}
+	}
+}
+
+func (v *verifiedSegments) retain(live map[string]struct{}) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for key := range v.keys {
+		if _, ok := live[key]; !ok {
+			delete(v.keys, key)
+		}
+	}
+}
+
+func (l *s3Lister) listPrefixes() []string {
+	if len(l.topics) == 0 {
+		return []string{l.prefix}
+	}
+	names := make([]string, 0, len(l.topics))
+	for name := range l.topics {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	prefixes := make([]string, 0, 2*len(names))
+	for _, name := range names {
+		prefixes = append(prefixes, l.prefix+name+"/", l.prefix+name+"@")
+	}
+	return prefixes
+}
+
+func (l *s3Lister) wantsTopic(name string) bool {
+	return len(l.topics) == 0 || l.topics[name]
+}
+
+func (l *s3Lister) footerVerified(ctx context.Context, key string) (bool, error) {
+	if l.verified.has(key) {
+		return true, nil
+	}
+	ok, err := l.hasFooterMagic(ctx, key)
+	if err == nil && ok {
+		l.verified.add(key)
+	}
+	return ok, err
 }
 
 func (l *s3Lister) ListCompleted(ctx context.Context) ([]SegmentRef, error) {
@@ -124,53 +212,61 @@ func (l *s3Lister) ListCompleted(ctx context.Context) ([]SegmentRef, error) {
 
 func (l *s3Lister) listCompleted(ctx context.Context, filter map[string]map[int32]struct{}) ([]SegmentRef, error) {
 	entries := make(map[segmentKey]*segmentEntry)
-	input := &s3.ListObjectsV2Input{
-		Bucket: aws.String(l.bucket),
-		Prefix: aws.String(l.prefix),
-	}
-	paginator := s3.NewListObjectsV2Paginator(l.client, input)
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list objects: %w", err)
-		}
-
-		for _, obj := range page.Contents {
-			key := aws.ToString(obj.Key)
-			parsed, kind, ok := parseSegmentKey(l.prefix, key)
-			if !ok {
-				continue
-			}
-			if filter != nil && !filterAllows(filter, topicName(parsed.topic), parsed.partition) {
-				continue
+	for _, listPrefix := range l.listPrefixes() {
+		paginator := s3.NewListObjectsV2Paginator(l.client, &s3.ListObjectsV2Input{
+			Bucket: aws.String(l.bucket),
+			Prefix: aws.String(listPrefix),
+		})
+		for paginator.HasMorePages() {
+			page, err := paginator.NextPage(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("list objects: %w", err)
 			}
 
-			entry := entries[parsed]
-			if entry == nil {
-				entry = &segmentEntry{}
-				entries[parsed] = entry
-			}
-			if kind == "kfs" {
-				entry.kfsKey = key
-			} else {
-				entry.indexKey = key
+			for _, obj := range page.Contents {
+				key := aws.ToString(obj.Key)
+				parsed, kind, ok := parseSegmentKey(l.prefix, key)
+				if !ok {
+					continue
+				}
+				name := topicName(parsed.topic)
+				if !l.wantsTopic(name) {
+					continue
+				}
+				if filter != nil && !filterAllows(filter, name, parsed.partition) {
+					continue
+				}
+
+				entry := entries[parsed]
+				if entry == nil {
+					entry = &segmentEntry{}
+					entries[parsed] = entry
+				}
+				if kind == "kfs" {
+					entry.kfsKey = key
+				} else {
+					entry.indexKey = key
+				}
 			}
 		}
 	}
 
 	segments := make([]SegmentRef, 0, len(entries))
+	live := make(map[string]struct{}, len(entries))
 	for key, entry := range entries {
 		if entry.kfsKey == "" || entry.indexKey == "" {
 			continue
 		}
+		live[entry.kfsKey] = struct{}{}
 
-		ok, err := l.hasFooterMagic(ctx, entry.kfsKey)
+		ok, err := l.footerVerified(ctx, entry.kfsKey)
 		if err != nil || !ok {
 			continue
 		}
 
 		segments = append(segments, newSegmentRef(key, entry))
 	}
+	l.verified.retain(live)
 
 	sort.Slice(segments, func(i, j int) bool {
 		if segments[i].StorageTopic != segments[j].StorageTopic {
