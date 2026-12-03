@@ -98,6 +98,7 @@ type lfsModule struct {
 	httpTLSConfig        *tls.Config
 	httpTLSCertFile      string
 	httpTLSKeyFile       string
+	tlsObserver          *authn.TLSObserver
 	uploadSessionTTL     time.Duration
 	uploadMu             sync.Mutex
 	uploadSessions       map[string]*uploadSession

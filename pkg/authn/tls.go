@@ -34,6 +34,7 @@ type TLSOptions struct {
 	KeyFile        string
 	ClientCAFile   string
 	PrincipalsFile string
+	Observer       *TLSObserver
 }
 
 func (o TLSOptions) Config() (*tls.Config, map[string]string, error) {
@@ -107,6 +108,10 @@ func (o TLSOptions) Authenticate(ctx context.Context, conn net.Conn) (net.Conn, 
 			return err
 		}
 	}
+	if o.Observer != nil {
+		o.Observer.CheckServerCertificates(config.Certificates, ListenerKafka)
+		o.Observer.Configure(config, ListenerKafka)
+	}
 	deadline := time.Now().Add(handshakeTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -122,6 +127,9 @@ func (o TLSOptions) Authenticate(ctx context.Context, conn net.Conn) (net.Conn, 
 	}
 	if err := secured.SetDeadline(time.Time{}); err != nil {
 		return nil, "", err
+	}
+	if o.Observer != nil {
+		o.Observer.Observe(secured.ConnectionState(), ListenerKafka)
 	}
 	return secured, principal, nil
 }

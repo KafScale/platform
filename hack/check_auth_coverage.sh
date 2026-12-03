@@ -14,10 +14,12 @@ import sys
 required = {
     'pkg/authn/forward.go',
     'pkg/authn/tls.go',
+    'pkg/authn/pq.go',
     'pkg/acl/acl.go',
     'pkg/metadata/consumer_group_delete.go',
     'pkg/broker/conn_context.go',
     'cmd/proxy/security.go',
+    'cmd/proxy/tls_pq.go',
     'cmd/proxy/metadata_errors.go',
     'cmd/proxy/handshake.go',
     'cmd/proxy/lfs_authorization.go',
@@ -25,6 +27,7 @@ required = {
     'cmd/broker/identity.go',
     'cmd/broker/offset_fetch.go',
     'pkg/operator/kafka_security.go',
+    'pkg/operator/proxy_tls_pq.go',
     'pkg/operator/kafka_acl_rollout.go',
     'pkg/operator/secret_cache.go',
 }
