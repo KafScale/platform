@@ -433,7 +433,7 @@ func TestStartupChecksWarnAboutTheOperatorNamespace(t *testing.T) {
 			return boom
 		}
 		return c.Get(ctx, key, obj, opts...)
-	}}); !strings.Contains(got, "could not read the KafscaleCluster CRD") {
+	}}, clusterCRDWith(true)); !strings.Contains(got, "could not read the KafscaleCluster CRD") {
 		t.Fatal(got)
 	}
 	t.Setenv(proxyOperatorNamespaceEnvKey, " px ")

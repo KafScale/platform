@@ -85,12 +85,12 @@ func RunProxyTLSFloorJob(ctx context.Context, c client.Client, opts FloorJobOpti
 	if err := installCRD(ctx, c, clusterProxyTLSFloorCRD, opts.Timeout, true); err != nil {
 		return err
 	}
+	log := ctrl.Log.WithName("proxy-tls-floor")
 	if opts.ApplyClusterCRD {
-		if err := installCRD(ctx, c, kafscaleClusterCRD, opts.Timeout, false); err != nil {
+		if err := upgradeKafscaleCRDs(ctx, c, log, opts.Timeout); err != nil {
 			return err
 		}
 	}
-	log := ctrl.Log.WithName("proxy-tls-floor")
 	if opts.OperatorNamespace != "" {
 		risks, err := NamespaceRisks(ctx, c, IsolationScope{Namespace: opts.OperatorNamespace, OperatorUser: opts.OperatorUser, TrustedSubjects: opts.TrustedSubjects})
 		if err != nil {
@@ -195,10 +195,14 @@ func installCRD(ctx context.Context, c client.Client, data []byte, timeout time.
 			return err
 		}
 	}
+	return waitCRDEstablished(ctx, c, desired.GetName(), timeout, probeFloor)
+}
+
+func waitCRDEstablished(ctx context.Context, c client.Client, name string, timeout time.Duration, probeFloor bool) error {
 	return wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, timeout, true, func(ctx context.Context) (bool, error) {
 		crd := &unstructured.Unstructured{}
 		crd.SetGroupVersionKind(floorCRDGVK)
-		if err := c.Get(ctx, client.ObjectKey{Name: desired.GetName()}, crd); err != nil {
+		if err := c.Get(ctx, client.ObjectKey{Name: name}, crd); err != nil {
 			return false, nil
 		}
 		conditions, _, _ := unstructured.NestedSlice(crd.Object, "status", "conditions")
@@ -396,7 +400,7 @@ func ParseFloorJobArgs(args []string) (FloorJobOptions, error) {
 	set.StringVar(&secrets, "secrets", "", "comma separated Secret names the proxy mounts")
 	set.Var(&annotations, "service-annotation", "proxy Service annotation as key=value, repeatable")
 	set.BoolVar(&opts.AllowDowngrade, "allow-downgrade", false, "annotate the floor so it can be lowered")
-	set.BoolVar(&opts.ApplyClusterCRD, "apply-cluster-crd", false, "apply the embedded KafscaleCluster CRD")
+	set.BoolVar(&opts.ApplyClusterCRD, "apply-cluster-crd", false, "apply the embedded KafscaleCluster and KafscaleTopic CRDs with server-side apply")
 	set.BoolVar(&opts.AllowSharedNamespace, "allow-shared-namespace", false, "accept a proxy namespace that is not isolated")
 	set.StringVar(&opts.Deployment, "deployment", "", "name of the proxy Deployment")
 	set.StringVar(&podLabels, "pod-labels", "", "comma separated key=value labels of the proxy pods")

@@ -63,6 +63,7 @@ type ClusterReconciler struct {
 	Recorder  events.EventRecorder
 
 	snapshotAccess *snapshotAccessCache
+	crdSchema      *crdSchemaCache
 }
 
 func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *ClusterReconciler {
@@ -72,6 +73,7 @@ func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *Clust
 		Publisher:      publisher,
 		Recorder:       mgr.GetEventRecorder("kafscale-operator"),
 		snapshotAccess: &snapshotAccessCache{},
+		crdSchema:      &crdSchemaCache{},
 	}
 }
 
@@ -145,7 +147,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := r.updateStatus(ctx, &cluster, metav1.ConditionFalse, "EtcdUnavailable", "Etcd metadata publish failed"); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: publishRequeueDelay}, nil
+		return ctrl.Result{RequeueAfter: crdRecheckDelay(&cluster, publishRequeueDelay)}, nil
 	}
 	setClusterCondition(&cluster.Status.Conditions, metav1.Condition{
 		Type:               "EtcdAvailable",
@@ -158,12 +160,12 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := r.updateStatus(ctx, &cluster, metav1.ConditionFalse, reason, message); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: notReadyRequeueDelay(r.requeueDelay(req.NamespacedName, snapshotRecheck))}, nil
+		return ctrl.Result{RequeueAfter: crdRecheckDelay(&cluster, notReadyRequeueDelay(r.requeueDelay(req.NamespacedName, snapshotRecheck)))}, nil
 	}
 	if err := r.updateStatus(ctx, &cluster, metav1.ConditionTrue, "Ready", "Reconciled"); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: r.requeueDelay(req.NamespacedName, snapshotRecheck)}, nil
+	return ctrl.Result{RequeueAfter: crdRecheckDelay(&cluster, r.requeueDelay(req.NamespacedName, snapshotRecheck))}, nil
 }
 
 func (r *ClusterReconciler) reconcileClusterSetup(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (EtcdResolution, error) {

@@ -21,6 +21,8 @@ Upgrade one release at a time, in order. Each page tells you what changes, what 
 
 **S3 storage layout is stable from KafScale 2.3.** From v2.3.0 (to be tagged), KafScale does not change the S3 layout of a running cluster, except when a serious issue forces a change. Then the release ships a clear migration and calls it out in its upgrade notes. Read the [storage layout promise](storage-layout.md).
 
+**2.2.0 to 2.3.0: a plain upgrade is the migration, security is a separate opt-in.** v2.3.0 does not enable security automatically. Step 1 is the plain `helm upgrade`, which makes the cluster 2.3.0 with its data, offsets and storage layout. Step 2 is optional and one way: enable the quantum guard, whose hook Job upgrades the KafScale CRDs and enforces the proxy TLS policy. Until you do that, or apply the CRDs by hand, the operator reports `KafscaleClusterCRDCurrent=False` on every cluster, which is expected. See [2.2 to 2.3](v2.2.0-to-v2.3.0.md).
+
 ## Choose your hop
 
 | You are on | You are going to | Guide | S3 layout change | Can you go back? |
@@ -35,7 +37,7 @@ Upgrade one release at a time, in order. Each page tells you what changes, what 
 - Use Helm 3.14 or later.
 - Run the commands from a checkout of the release you are upgrading to.
 - Upgrade the chart with `--reset-then-reuse-values`. It keeps your values and takes the chart defaults for new keys.
-- Helm does not upgrade the `crds/` directory. Apply the CRDs when the hop page says so. From v2.3.0, `helm upgrade` stops with an error when the installed KafscaleCluster CRD is too old.
+- Helm does not upgrade the `crds/` directory. Apply the CRDs when the hop page says so.
 - If you set image tags yourself, change them to the new version.
 - Take an etcd snapshot, and check that the data bucket is the one you expect. Do not rename a running cluster's bucket or prefix.
 

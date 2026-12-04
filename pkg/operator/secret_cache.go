@@ -28,7 +28,7 @@ import (
 // EndpointSlice reads of the proxy guard go straight to the API server, so no
 // cluster-wide watch is opened for them.
 func SecretClientOptions() client.Options {
-	return client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.Namespace{}, &discoveryv1.EndpointSlice{}}}}
+	return client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.Namespace{}, &discoveryv1.EndpointSlice{}, &metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: floorCRDGVK.GroupVersion().String(), Kind: floorCRDGVK.Kind}}}}}
 }
 
 // SecretWatchTransform keeps names and resource versions for ACL event routing.

@@ -26,7 +26,7 @@ import (
 )
 
 func RunProxyStartupChecks(ctx context.Context, reader client.Reader, log logr.Logger) {
-	if condition, found := clusterCRDCondition(ctx, reader); found && condition.Status != metav1.ConditionTrue {
+	if condition, found := clusterCRDCondition(ctx, reader, nil); found && condition.Status != metav1.ConditionTrue {
 		log.Info("WARNING: " + condition.Message)
 	}
 	if !proxyTLSGuardEnabled() {

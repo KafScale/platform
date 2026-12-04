@@ -53,8 +53,6 @@
 {{- $podLabels := list }}
 {{- $selector := fromYaml (include "kafscale.componentSelectorLabels" (dict "root" . "component" "proxy")) }}
 {{- range $key := keys $selector | sortAlpha }}{{ $podLabels = append $podLabels (printf "%s=%s" $key (get $selector $key)) }}{{ end }}
-{{- $crds := list "clusterproxytlsfloors.kafscale.io" }}
-{{- if $operatorGuard }}{{ $crds = append $crds "kafscaleclusters.kafscale.io" }}{{ end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -83,8 +81,14 @@ rules:
     verbs: ["create"]
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
-    resourceNames: {{ $crds | toJson }}
+    resourceNames: ["clusterproxytlsfloors.kafscale.io"]
     verbs: ["get", "update"]
+{{- if $operatorGuard }}
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    resourceNames: ["kafscaleclusters.kafscale.io", "kafscaletopics.kafscale.io"]
+    verbs: ["get", "patch"]
+{{- end }}
   - apiGroups: ["kafscale.io"]
     resources: ["clusterproxytlsfloors"]
     resourceNames: {{ list "kafscale-crd-probe" $floorName | toJson }}

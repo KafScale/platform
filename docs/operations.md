@@ -1503,6 +1503,8 @@ spec:
 
 ## Upgrades & rollbacks
 
+- v2.3.0 does not enable security automatically. A plain `helm upgrade` from 2.2.0 makes the cluster 2.3.0 with its data, offsets and storage layout, and the guard stays off. Enabling the quantum guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs and the proxy TLS policy is enforced. Until then, or until you apply the CRDs by hand, the operator sets `KafscaleClusterCRDCurrent=False` with the reason `KafscaleClusterCRDOutdated` on every cluster, emits a Warning Event and logs a WARNING. That is expected. See [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md).
+
 - Use `helm upgrade --install` with the desired image tags. Each restarted broker releases its partition and group leases on shutdown and the other brokers take them over. The BrokerControl `DrainPartitions` RPC is not implemented.
 - Helm installs CRDs on the first installation but does not upgrade CRDs from
   `crds/`. Before upgrading the chart or applying a cluster with `spec.security`,
@@ -1519,11 +1521,6 @@ spec:
   old schema may already have been pruned; upgrading the CRD does not restore
   them. See [Kafka proxy authentication](kafka-authentication.md) for the full
   configuration and rotation procedure.
-- `helm upgrade` stops with an error when the installed KafscaleCluster CRD has
-  no `spec.proxy.tls.pq` or `spec.lfsProxy.namespace`. The operator sets the
-  condition `KafscaleClusterCRDCurrent` on every cluster. It is False with the
-  reason `KafscaleClusterCRDOutdated` when the served CRD lacks fields the
-  operator reads, and the operator then emits a Warning Event and logs a WARNING.
 - Upgrading to a version with the consumer group index needs no manual step. Brokers on the old and new versions can run side by side: a group created or deleted by an old broker is fixed up by the next full scan, at most an hour later, and until then it is only swept late. Rolling back leaves the `/kafscale/consumer-groups/` keys in place, and older brokers ignore them.
 - Rollbacks can be performed with `helm rollback kafscale <REVISION>` which restores the previous deployment and service versions.  Brokers are stateless so the recovery window is short.
 

@@ -21,6 +21,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -37,54 +39,77 @@ const (
 	crdCurrentCondition  = "KafscaleClusterCRDCurrent"
 	crdCheckFailedReason = "KafscaleClusterCRDCheckFailed"
 	crdCurrentMessage    = "the served KafscaleCluster CRD has every field this operator reads"
+	crdApplyCommand      = "kubectl apply --server-side --force-conflicts --field-manager=kafscale-crd-upgrade -f deploy/helm/kafscale/crds/"
+	crdRecheckInterval   = time.Minute
 )
 
-func crdOutdatedMessage(gaps []string) string {
-	return fmt.Sprintf("the served KafscaleCluster CRD is older than this operator and has no %s, so the API server drops a value set in these fields and the operator never sees it; apply the CRDs of this release with kubectl apply --server-side --force-conflicts -f deploy/helm/kafscale/crds/ and set the fields again", strings.Join(gaps, ", "))
+var embeddedClusterSchema = sync.OnceValues(func() (map[string]any, error) {
+	return decodeCRD(kafscaleClusterCRD)
+})
+
+type crdSchemaCache struct {
+	mu   sync.Mutex
+	key  string
+	gaps []string
 }
 
-func crdSchemaGaps(served *unstructured.Unstructured, data []byte) ([]string, error) {
-	desired := map[string]any{}
-	if err := yaml.Unmarshal(data, &desired); err != nil {
+func (c *crdSchemaCache) lookup(key string) ([]string, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gaps, c.key == key
+}
+
+func (c *crdSchemaCache) store(key string, gaps []string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.key, c.gaps = key, gaps
+}
+
+func decodeCRD(data []byte) (map[string]any, error) {
+	crd := map[string]any{}
+	if err := yaml.Unmarshal(data, &crd); err != nil {
 		return nil, fmt.Errorf("decode the embedded CRD: %w", err)
 	}
-	have := map[string]map[string]any{}
-	for _, version := range crdVersions(served.Object) {
-		have[stringField(version, "name")] = openAPISchema(version)
-	}
+	return crd, nil
+}
+
+func crdOutdatedMessage(gaps []string) string {
+	return fmt.Sprintf("the served KafscaleCluster CRD is older than this operator and has no %s, so the API server drops a value set in these fields and the operator never sees it; apply the CRDs of this release with %s and set the fields again", strings.Join(gaps, ", "), crdApplyCommand)
+}
+
+func crdSchemaGaps(wanted, served map[string]any) []string {
+	have := servedVersions(served)
 	gaps := map[string]bool{}
-	for _, version := range crdVersions(desired) {
-		name := stringField(version, "name")
-		schema, found := have[name]
+	for name, schema := range servedVersions(wanted) {
+		got, found := have[name]
 		if !found {
 			gaps["version "+name] = true
 			continue
 		}
-		schemaGaps("", openAPISchema(version), schema, gaps)
+		schemaGaps("", schema, got, gaps)
 	}
-	return slices.Sorted(maps.Keys(gaps)), nil
+	return slices.Sorted(maps.Keys(gaps))
 }
 
-func crdVersions(crd map[string]any) []map[string]any {
+func servedVersions(crd map[string]any) map[string]map[string]any {
 	spec, _ := crd["spec"].(map[string]any)
 	entries, _ := spec["versions"].([]any)
-	versions := make([]map[string]any, 0, len(entries))
+	versions := map[string]map[string]any{}
 	for _, entry := range entries {
 		version, _ := entry.(map[string]any)
-		versions = append(versions, version)
+		if served, _ := version["served"].(bool); served {
+			name, _ := version["name"].(string)
+			schema, _ := version["schema"].(map[string]any)
+			versions[name], _ = schema["openAPIV3Schema"].(map[string]any)
+		}
 	}
 	return versions
-}
-
-func stringField(object map[string]any, key string) string {
-	value, _ := object[key].(string)
-	return value
-}
-
-func openAPISchema(version map[string]any) map[string]any {
-	schema, _ := version["schema"].(map[string]any)
-	openAPI, _ := schema["openAPIV3Schema"].(map[string]any)
-	return openAPI
 }
 
 func schemaGaps(path string, want, have map[string]any, gaps map[string]bool) {
@@ -111,17 +136,36 @@ func schemaGaps(path string, want, have map[string]any, gaps map[string]bool) {
 	}
 }
 
-func clusterCRDCondition(ctx context.Context, reader client.Reader) (metav1.Condition, bool) {
-	condition := metav1.Condition{Type: crdCurrentCondition, Status: metav1.ConditionTrue, Reason: crdCurrentCondition, Message: crdCurrentMessage, LastTransitionTime: metav1.Now()}
+func servedClusterCRDGaps(ctx context.Context, reader client.Reader) ([]string, error) {
+	embedded, err := embeddedClusterSchema()
+	if err != nil {
+		return nil, err
+	}
 	crd := &unstructured.Unstructured{}
 	crd.SetGroupVersionKind(floorCRDGVK)
-	err := reader.Get(ctx, client.ObjectKey{Name: kafscaleClusterCRDName}, crd)
+	if err := reader.Get(ctx, client.ObjectKey{Name: kafscaleClusterCRDName}, crd); err != nil {
+		return nil, err
+	}
+	return crdSchemaGaps(embedded, crd.Object), nil
+}
+
+func clusterCRDCondition(ctx context.Context, reader client.Reader, cache *crdSchemaCache) (metav1.Condition, bool) {
+	condition := metav1.Condition{Type: crdCurrentCondition, Status: metav1.ConditionTrue, Reason: crdCurrentCondition, Message: crdCurrentMessage, LastTransitionTime: metav1.Now()}
+	served := &metav1.PartialObjectMetadata{}
+	served.SetGroupVersionKind(floorCRDGVK)
+	err := reader.Get(ctx, client.ObjectKey{Name: kafscaleClusterCRDName}, served)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return condition, false
 	}
 	var gaps []string
 	if err == nil {
-		gaps, err = crdSchemaGaps(crd, kafscaleClusterCRD)
+		key := fmt.Sprintf("%s/%d", served.UID, served.Generation)
+		var hit bool
+		if gaps, hit = cache.lookup(key); !hit {
+			if gaps, err = servedClusterCRDGaps(ctx, reader); err == nil {
+				cache.store(key, gaps)
+			}
+		}
 	}
 	switch {
 	case err != nil:
@@ -133,7 +177,7 @@ func clusterCRDCondition(ctx context.Context, reader client.Reader) (metav1.Cond
 }
 
 func (r *ClusterReconciler) syncCRDCondition(ctx context.Context, cluster *kafscalev1.KafscaleCluster) {
-	condition, found := clusterCRDCondition(ctx, r.Client)
+	condition, found := clusterCRDCondition(ctx, r.Client, r.crdSchema)
 	if !found {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, crdCurrentCondition)
 		return
@@ -149,4 +193,12 @@ func (r *ClusterReconciler) syncCRDCondition(ctx context.Context, cluster *kafsc
 	if r.Recorder != nil {
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, proxyCRDOutdatedReason, "Reconcile", "%s", condition.Message)
 	}
+}
+
+func crdRecheckDelay(cluster *kafscalev1.KafscaleCluster, delay time.Duration) time.Duration {
+	condition := meta.FindStatusCondition(cluster.Status.Conditions, crdCurrentCondition)
+	if condition == nil || condition.Status == metav1.ConditionTrue || (delay > 0 && delay <= crdRecheckInterval) {
+		return delay
+	}
+	return crdRecheckInterval
 }

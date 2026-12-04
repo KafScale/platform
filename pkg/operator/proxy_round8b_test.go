@@ -42,12 +42,22 @@ func clusterCRDWith(field bool) *unstructured.Unstructured {
 	crd := &unstructured.Unstructured{}
 	_ = yaml.Unmarshal(kafscaleClusterCRD, &crd.Object)
 	crd.SetGroupVersionKind(floorCRDGVK)
+	_ = unstructured.SetNestedSlice(crd.Object, []any{map[string]any{"type": "Established", "status": "True"}}, "status", "conditions")
 	if !field {
-		for _, version := range crdVersions(crd.Object) {
-			delete(schemaAt(openAPISchema(version), "spec", "lfsProxy"), "namespace")
+		for _, schema := range fixtureSchemas(crd) {
+			delete(schemaAt(schema, "spec", "lfsProxy"), "namespace")
 		}
 	}
 	return crd
+}
+
+func fixtureSchemas(crd *unstructured.Unstructured) []map[string]any {
+	versions, _ := crd.Object["spec"].(map[string]any)["versions"].([]any)
+	var schemas []map[string]any
+	for _, entry := range versions {
+		schemas = append(schemas, entry.(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any))
+	}
+	return schemas
 }
 
 func schemaAt(schema map[string]any, path ...string) map[string]any {

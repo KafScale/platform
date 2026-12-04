@@ -68,7 +68,7 @@ Rules:
 
 ### 1. Upgrade the CRDs (existing installations)
 
-Helm does not upgrade schemas stored under the chart's `crds/` directory.
+Helm does not upgrade schemas stored under the chart's `crds/` directory. With `operator.proxyTLSFloorGuard.enabled=true` the hook Job applies them. Otherwise apply them yourself. Until they are current the operator sets `KafscaleClusterCRDCurrent=False` on every cluster, with a Warning Event and a log line.
 Apply the CRDs before you install the new operator or add `spec.security`:
 
 ```sh
@@ -76,8 +76,6 @@ kubectl apply --server-side --force-conflicts --field-manager=kafscale-crd-upgra
 kubectl wait --for=condition=Established crd/kafscaleclusters.kafscale.io
 kubectl explain kafscalecluster.spec.security --api-version=kafscale.io/v1
 ```
-
-`helm upgrade` stops with an error when the installed KafscaleCluster CRD has no `spec.proxy.tls.pq` or `spec.lfsProxy.namespace`. The operator also sets the condition `KafscaleClusterCRDCurrent` on every cluster. It is False with the reason `KafscaleClusterCRDOutdated` when the served CRD lacks fields the operator reads, and the message names them. The operator then emits a Warning Event and logs a WARNING.
 
 Then:
 
@@ -423,21 +421,22 @@ The same commands are in the [support appendix](upgrade/v2.2.0-to-v2.3.0.md#stan
 
 ### Upgrading to 2.3.0
 
-A plain upgrade of a 2.2.0 install with default values does not enable the guard and cannot fail on it. You still apply the CRDs first, as in Stage A of [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md). The guard itself adds no extra step until you opt in.
+v2.3.0 does not enable security automatically. A plain `helm upgrade` of a 2.2.0 install with default values makes the cluster 2.3.0, does not enable the guard and cannot fail on it. Enabling the guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs. Until then, or until you apply the CRDs by hand, the operator reports `KafscaleClusterCRDCurrent=False` on every cluster, which is expected. See [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md).
 
 #### Upgrade with default values
 
-- The chart renders no floor CRD, Job, policy or floor, and the operator checks nothing new. The operator ClusterRole gains read access to `clusterproxytlsfloors` and the other floor kinds, which is harmless. Brokers scale as before, and the proxy stays in its current namespace. You still apply the KafscaleCluster and KafscaleTopic CRDs first, because Helm does not upgrade the `crds/` directory. Without that apply, the API server drops `spec.proxy.tls.pq` and `spec.lfsProxy.namespace`. `helm upgrade` stops with an error until the CRDs are applied, and the operator sets `KafscaleClusterCRDCurrent` to False on every cluster.
+- The chart renders no floor CRD, Job, policy or floor. The operator ClusterRole gains read access to `clusterproxytlsfloors` and the other floor kinds, and `get` on the `kafscaleclusters.kafscale.io` CRD, which is harmless. Brokers scale as before, and the proxy stays in its current namespace.
+- Helm does not upgrade the `crds/` directory, so the cluster keeps serving the 2.2.0 KafscaleCluster schema and the API server drops `spec.proxy.tls.pq` and `spec.lfsProxy.namespace`. The operator compares the served CRD with the schema it was built with and sets the condition `KafscaleClusterCRDCurrent` on every cluster. It is False with the reason `KafscaleClusterCRDOutdated`, names the missing fields and the `kubectl apply` command, and the operator emits a Warning Event and logs a WARNING, also at start. `Ready` does not change. While it is False or Unknown the operator rechecks every minute, so it turns True without a change to the cluster once the CRDs are current.
 #### Opting in
 
-- Opt in with `operator.proxyTLSFloorGuard.enabled=true` (operator) or a `proxy.tls.pq` policy (Helm). The `ClusterProxyTLSFloor` CRD is applied by the hook Job (pre and post install and upgrade) and by nothing you run. The `serviceAccount` check, the dedicated namespace check and the `spec.ports` requirement apply only then.
+- Opt in with `operator.proxyTLSFloorGuard.enabled=true` (operator) or a `proxy.tls.pq` policy (Helm). The `ClusterProxyTLSFloor` CRD is applied by the hook Job (pre and post install and upgrade) and by nothing you run. With the operator guard the hook Job also applies the KafscaleCluster and KafscaleTopic CRDs of this release with server-side apply and the field manager `kafscale-crd-upgrade`, waits until they are established, and keeps a served CRD that is newer. For those two CRDs it may only get and patch them by name. The `serviceAccount` check, the dedicated namespace check and the `spec.ports` requirement apply only then.
 #### Hook Job
 
 - The hook Job runs as `pre-install`, `pre-upgrade`, `post-install` and `post-upgrade` hooks and is idempotent. The pre hooks write the floor before the proxy exists, and the post hooks record the Service addresses after it exists. With a policy set and a `LoadBalancer` Service on a cluster with no load balancer controller, a post hook waits up to 2m for an address that never arrives, then logs a warning and succeeds, so set `helm --timeout` above 2m (the Helm default is 5m). It never lowers a floor and never replaces a newer CRD.
 #### Shared or dedicated namespace
 
 - When the hook Job finds that the proxy namespace is also a broker namespace (a live KafscaleCluster or a `proxy.etcdEndpoints` namespace is the proxy namespace), it reports the broker namespace risk and fails. Secret names that overlap do not matter for this check. Set `proxy.guard.allowSharedNamespace=true` to accept it. The Job then logs a WARNING and writes no Secret names to the floor, so the Secret protection no longer applies in that namespace. If the floor already names Secrets, because the cluster was created after the install, broker Pods that mount those Secrets stay denied until the next `helm upgrade` runs the Job and clears the names.
-- Opt in to a dedicated proxy namespace by annotating the Namespace and setting `spec.lfsProxy.namespace` or `proxy.namespace`. Helm does not upgrade the `crds/` directory, so with the operator guard on the hook Job applies the KafscaleCluster CRD of this release. Without the guard, apply it first, otherwise the API server prunes `spec.lfsProxy.namespace` and `spec.lfsProxy.allowSharedNamespace`: `kubectl apply --server-side --force-conflicts -f deploy/helm/kafscale/crds/kafscaleclusters.yaml`. Changing the namespace of a proxy removes the old objects, the operator does that itself.
+- Opt in to a dedicated proxy namespace by annotating the Namespace and setting `spec.lfsProxy.namespace` or `proxy.namespace`. Helm does not upgrade the `crds/` directory, so with the operator guard on the hook Job applies the KafscaleCluster CRD of this release. Without the guard, apply it first, otherwise the API server prunes `spec.lfsProxy.namespace` and `spec.lfsProxy.allowSharedNamespace`: `kubectl apply --server-side --force-conflicts --field-manager=kafscale-crd-upgrade -f deploy/helm/kafscale/crds/`. Changing the namespace of a proxy removes the old objects, the operator does that itself.
 
 ## Rotation and reload
 
