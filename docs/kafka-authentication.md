@@ -261,7 +261,7 @@ The proxy health port serves these counters on `/metrics` when the Kafka listene
 
 `kafscale_proxy_tls_rejected_total` reasons are `classical_fallback` (no ML-KEM group was offered or negotiated) and `profile_mismatch` (the client offered ML-KEM groups, but not the one the profile requires).
 
-A rejected handshake logs one WARN, `proxy TLS handshake rejected by the post-quantum policy`, with `listener`, `reason`, `remote_addr`, `client_groups`, `profile` and `require_pq`. The Kafka listener does not log `client authentication failed` for it, and the LFS HTTPS listener does not log the `http: TLS handshake error` line for it. Other handshake errors are still logged as before.
+A rejected handshake logs one WARN, `proxy TLS handshake rejected by the post-quantum policy`, with `listener`, `reason`, `remote_addr`, `client_groups`, `profile` and `require_pq`. The Kafka listener does not log `client authentication failed` for it, and the LFS HTTPS listener drops the matching `http: TLS handshake error` line. Other LFS HTTP server errors are logged as `lfs http connection error` with `reason` (`tls_handshake` or `other`) and, for a handshake error, the parsed `remote_addr`. The raw error text is never logged.
 
 Each handshake also logs `negotiated_group` and `pq=true` or `pq=false` at info level.
 
