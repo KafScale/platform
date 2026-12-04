@@ -232,12 +232,17 @@ Keep `client.crt` and `client.key` on the machine that runs the client. Store `c
 
 ## 3. Install with the policy
 
-On an existing install, apply the CRDs first. Helm does not upgrade CRDs from `crds/`. Without `proxytlsfloors.yaml`, an upgrade that sets a policy fails, which is the safe direction.
+On an existing install, apply the `KafscaleCluster` CRD first. Helm does not upgrade CRDs from `crds/`. Without that apply, the API server drops `spec.proxy.tls.pq`. The `ClusterProxyTLSFloor` CRD is installed by a Helm hook Job when you set a `proxy.tls.pq` policy, or when you enable the operator guard. You do not apply that CRD by hand.
+
+The guard is off by default (`operator.proxyTLSFloorGuard.enabled=false`). Enabling it is a one-way move to 2.3.0 with quantum resistant proxy key exchange. Turning the flag off later leaves the cluster on 2.3.0 with the extra security in place. See [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/).
+
+Before you raise a policy, check the proxy logs and metrics for weak certificates and clients, as in [step 5](#5-check-the-metrics-and-the-warnings). Do not raise the policy while `kafscale_proxy_tls_weak_total{reason="classical_kex"}` is still climbing, unless those clients are meant to be cut off.
+
+If the proxy runs in a dedicated namespace, that Namespace needs the administrator annotation `kafscale.io/proxy-for`. Services that set `spec.externalIPs` need the Namespace label `kafscale.io/allow-external-ips: "true"`, or you must remove the field, once a floor is active.
 
 ```bash
 git clone --branch v2.3.0 --depth 1 https://github.com/KafScale/platform.git kafscale
 kubectl apply --server-side -f kafscale/deploy/helm/kafscale/crds/kafscaleclusters.yaml
-kubectl apply --server-side -f kafscale/deploy/helm/kafscale/crds/proxytlsfloors.yaml
 ```
 
 Add this to your Helm values, for example `values-pq.yaml`, next to the operator and etcd settings you already have:
@@ -268,24 +273,24 @@ spec:
       app.kubernetes.io/instance: kafscale
 ```
 
-Raise the policy in stages. Each stage can be applied without `allowDowngrade`, because it is stricter than the one before.
+Raise the policy in steps. Each step can be applied without `allowDowngrade`, because it is stricter than the one before. These steps are not the Stage A and Stage B of the [2.2 to 2.3 upgrade guide](/upgrade/v2.2.0-to-v2.3.0/).
 
-**Stage A: watch first, no policy.**
+**Watch first, no policy.**
 
 ```bash
 helm upgrade --install kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml
 ```
 
-Let your real clients connect for a while, then look at the handshake counters in [step 5](#5-check-the-metrics-and-the-warnings). If a classical group such as `X25519` shows up, find that client and upgrade it before you go on.
+Let your real clients connect for a while, then look at the handshake counters and the weak-TLS warnings in [step 5](#5-check-the-metrics-and-the-warnings). If a classical group such as `X25519` shows up, or `kafscale_proxy_tls_weak_total{reason="classical_kex"}` is still climbing, find that client and upgrade it before you go on.
 
-**Stage B: require an ML-KEM group.**
+**Require an ML-KEM group.**
 
 ```bash
 helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml \
   --set proxy.tls.pq.requirePQ=true
 ```
 
-**Stage C: hybrid-cnsa.** Accepts only SecP384r1MLKEM1024 on TLS 1.3. Go 1.27 clients offer it by default. OpenSSL and Java clients need it set explicitly.
+**hybrid-cnsa.** Accepts only SecP384r1MLKEM1024 on TLS 1.3. Go 1.26 and later clients offer it by default. OpenSSL and Java clients need it set explicitly.
 
 ```bash
 helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml \
@@ -293,7 +298,7 @@ helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yam
   --set proxy.tls.pq.profile=hybrid-cnsa
 ```
 
-**Stage D: pq-strict.** Accepts only pure ML-KEM-1024 on TLS 1.3. Clients must offer it by itself. Java clients cannot yet.
+**pq-strict.** Accepts only pure ML-KEM-1024 on TLS 1.3. Clients must offer it by itself. Java clients cannot yet.
 
 ```bash
 helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml \
@@ -456,7 +461,7 @@ kafscale_proxy_tls_weak_total{reason="weak_suite"} 5
 
 What each line tells you:
 
-- `handshakes_total` by `group` is the inventory. After stage C, only `SecP384r1MLKEM1024` should appear.
+- `handshakes_total` by `group` is the inventory. After hybrid-cnsa, only `SecP384r1MLKEM1024` should appear.
 - `rejected_total{reason="classical_fallback"}` counts clients that offered no ML-KEM group. `profile_mismatch` counts clients that offered ML-KEM groups, but not the one the profile requires. A steady count means a client still needs an upgrade.
 - `weak_total{reason="classical_cert"}` rises because the certificates are classical. Expect it until post-quantum certificates exist.
 - `weak_total{reason="weak_suite"}` counts sessions that used `TLS_AES_128_GCM_SHA256`. Go cannot make the proxy refuse AES-128, so the proxy counts it instead.
@@ -557,7 +562,7 @@ spec:
 
 ## 7. Lower the policy on purpose
 
-A policy is a floor, and lowering it takes a deliberate step. Use this to move from `pq-strict` to `hybrid-cnsa`, to drop `requirePQ`, or to turn the policy off.
+A policy is a floor, and lowering it takes a deliberate step. Use this to move from `pq-strict` to `hybrid-cnsa`, or to drop `requirePQ`, as a consented downgrade of the TLS requirement. This is not a removal of the guard and not a rollback to 2.2. Enabling the guard is a one-way move. Turning `operator.proxyTLSFloorGuard.enabled` off leaves the cluster on 2.3.0 with the extra security in place. KafScale does not offer a way to turn the policy off completely as a normal step. If support asks you to remove the objects, use the [support appendix](/upgrade/v2.2.0-to-v2.3.0/#appendix-removing-the-guard-objects-support-only).
 
 **Operator-managed proxy.** Change the policy and set `allowDowngrade` in the same update, then set it back:
 
@@ -574,11 +579,11 @@ Without `allowDowngrade`, the API server rejects the first patch. With it, the o
 kubectl -n kafscale get events --field-selector reason=ProxyTLSDowngrade
 ```
 
-**Standalone Helm proxy.** This takes two steps by two kinds of user. First, someone who can write `ProxyTLSFloor` objects, normally a cluster administrator, marks the floor as allowed to move down:
+**Standalone Helm proxy.** This takes two steps by two kinds of user. The floor is a cluster scoped `ClusterProxyTLSFloor`, created by the hook Job. First, someone who can write `ClusterProxyTLSFloor` objects, normally a cluster administrator, marks the floor as allowed to move down:
 
 ```bash
-kubectl -n kafscale get proxytlsfloors
-kubectl -n kafscale annotate proxytlsfloor <floor-name> kafscale.io/pq-allow-downgrade=true
+kubectl get clusterproxytlsfloors -l app.kubernetes.io/instance=kafscale,app.kubernetes.io/component=proxy-tls-floor
+kubectl annotate clusterproxytlsfloor <floor-name> kafscale.io/pq-allow-downgrade=true
 ```
 
 Then the release owner runs the upgrade with `allowDowngrade`:
@@ -593,17 +598,15 @@ helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yam
 Without the first step, the API server denies the Deployment update, even when `allowDowngrade` is set. After the change, close both doors:
 
 ```bash
-kubectl -n kafscale annotate proxytlsfloor <floor-name> kafscale.io/pq-allow-downgrade-
+kubectl annotate clusterproxytlsfloor <floor-name> kafscale.io/pq-allow-downgrade-
 helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml \
   --set proxy.tls.pq.requirePQ=true \
   --set proxy.tls.pq.profile=hybrid-cnsa
 ```
 
-To turn the policy off completely, run one upgrade with `proxy.tls.pq.allowDowngrade=true` and no `requirePQ` or profile. The floor becomes empty, and later upgrades pass.
-
 Things to know before you rely on this:
 
-- A cluster administrator can still delete the policies or their bindings. Restrict who may change `admissionregistration.k8s.io` objects. The guard also depends on Kubernetes 1.30 or later, and on `operator.proxyTLSFloorGuard.enabled` staying `true` for the operator's floor ConfigMaps.
+- A cluster administrator can still delete the policies or their bindings. Restrict who may change `admissionregistration.k8s.io` objects. The operator guard is off by default. Enabling `operator.proxyTLSFloorGuard.enabled` needs Kubernetes 1.30 or later, and it is a one-way move.
 - `helm rollback` to a revision that had `allowDowngrade=true` applies that downgrade again.
 - Someone who can create Pods or edit the Service in the namespace can put an unguarded workload behind the proxy.
 - The details and the Kubernetes issues behind them are in [the downgrade section](/quantum-resistant/#downgrades-and-who-can-make-one) and in [mTLS authentication](/kafka-authentication/#post-quantum-key-exchange).
@@ -613,8 +616,8 @@ Things to know before you rely on this:
 | Symptom | Check |
 | --- | --- |
 | The proxy pod exits at startup | Read its log. It refuses to start for an unknown profile (`cnsa2` is reserved and not accepted), for `requirePQ` or a profile with no `tlsSecretRef` certificate, and when the startup self-test cannot meet the policy, for example with `GODEBUG=tlsmlkem=0` |
-| `helm upgrade` fails when a policy is set | Apply `crds/proxytlsfloors.yaml` first, on Kubernetes 1.30 or later |
-| Every client is rejected after a stage | A client offers no accepted group. Read `rejected_total` and the `client_groups` field in the log. Go back one stage, upgrade the client, then try again |
+| `helm upgrade` fails when a policy is set | Apply the `KafscaleCluster` CRD first. The `ClusterProxyTLSFloor` CRD is installed by the hook Job, on Kubernetes 1.30 or later |
+| Every client is rejected after a stage | A client offers no accepted group. Read `rejected_total` and the `client_groups` field in the log. Go back one step, upgrade the client, then try again |
 | OpenSSL or kcat rejects the group name | The client's OpenSSL is older than 3.5. Check `openssl version` and `ldd "$(command -v kcat)"` |
 | Java clients cannot connect with `pq-strict` | JEP 527 lists hybrid groups only. Use `hybrid-cnsa` and set `jdk.tls.namedGroups` to `SecP384r1MLKEM1024` on a JDK with JEP 527, or use another client |
 | `classical_cert` warnings | Expected. The certificates are classical |

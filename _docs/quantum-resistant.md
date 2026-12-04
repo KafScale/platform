@@ -14,7 +14,7 @@ schema:
   author: {"@type": Organization, name: KafScale, url: "https://kafscale.io"}
   publisher: {"@type": Organization, name: KafScale, url: "https://kafscale.io"}
 schema_extra:
-  - {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Is KafScale quantum resistant?", "acceptedAnswer": {"@type": "Answer", "text": "Not fully yet. Since v2.3.0 the proxy logs, counts and can enforce post-quantum key exchange on its Kafka and LFS HTTPS listeners, and TLS listeners already negotiate hybrid X25519MLKEM768 by default. Certificates are still classical, and traffic between the proxy, brokers, etcd and the console is not encrypted yet. Being the first quantum resistant Kafka-compatible system is an aim, not a claim."}}, {"@type": "Question", "name": "Does KafScale support post-quantum TLS?", "acceptedAnswer": {"@type": "Answer", "text": "Yes, for key exchange. The KafScale proxy offers the hybrid group X25519MLKEM768 by default, and v2.3.0 adds the profiles hybrid-cnsa (SecP384r1MLKEM1024) and pq-strict (ML-KEM-1024 only). Certificates and signatures are classical, so identity is not post-quantum yet."}}, {"@type": "Question", "name": "How do I require post-quantum key exchange in KafScale?", "acceptedAnswer": {"@type": "Answer", "text": "Set KAFSCALE_PROXY_TLS_REQUIRE_PQ to true, or set a profile, with proxy.tls.pq.requirePQ and proxy.tls.pq.profile in Helm, or spec.proxy.tls.pq on a KafscaleCluster. The proxy then rejects clients that offer no accepted ML-KEM group, and it refuses to start if the policy cannot be met."}}, {"@type": "Question", "name": "What is the difference between hybrid-cnsa and pq-strict?", "acceptedAnswer": {"@type": "Answer", "text": "hybrid-cnsa accepts only SecP384r1MLKEM1024, a hybrid of P-384 and ML-KEM-1024. pq-strict accepts only pure ML-KEM-1024, with no classical part, and clients must offer it explicitly. Both require TLS 1.3. Neither enforces AES-256, because Go fixes the TLS 1.3 cipher suites, so the proxy counts AES-128 sessions as weak_suite."}}, {"@type": "Question", "name": "Can someone lower the post-quantum setting by accident?", "acceptedAnswer": {"@type": "Answer", "text": "Not with a normal edit. A downgrade needs allowDowngrade in the same change, and on Helm installs an admission policy and a ProxyTLSFloor object block lowering the policy unless it is marked as allowed. A cluster administrator can still remove those policies."}}]}
+  - {"@type": "FAQPage", "mainEntity": [{"@type": "Question", "name": "Is KafScale quantum resistant?", "acceptedAnswer": {"@type": "Answer", "text": "Not fully yet. Since v2.3.0 the proxy logs, counts and can enforce post-quantum key exchange on its Kafka and LFS HTTPS listeners, and TLS listeners already negotiate hybrid X25519MLKEM768 by default. Certificates are still classical, and traffic between the proxy, brokers, etcd and the console is not encrypted yet. Being the first quantum resistant Kafka-compatible system is an aim, not a claim."}}, {"@type": "Question", "name": "Does KafScale support post-quantum TLS?", "acceptedAnswer": {"@type": "Answer", "text": "Yes, for key exchange. The KafScale proxy offers the hybrid group X25519MLKEM768 by default, and v2.3.0 adds the profiles hybrid-cnsa (SecP384r1MLKEM1024) and pq-strict (ML-KEM-1024 only). Certificates and signatures are classical, so identity is not post-quantum yet."}}, {"@type": "Question", "name": "How do I require post-quantum key exchange in KafScale?", "acceptedAnswer": {"@type": "Answer", "text": "Set KAFSCALE_PROXY_TLS_REQUIRE_PQ to true, or set a profile, with proxy.tls.pq.requirePQ and proxy.tls.pq.profile in Helm, or spec.proxy.tls.pq on a KafscaleCluster. The proxy then rejects clients that offer no accepted ML-KEM group, and it refuses to start if the policy cannot be met."}}, {"@type": "Question", "name": "What is the difference between hybrid-cnsa and pq-strict?", "acceptedAnswer": {"@type": "Answer", "text": "hybrid-cnsa accepts only SecP384r1MLKEM1024, a hybrid of P-384 and ML-KEM-1024. pq-strict accepts only pure ML-KEM-1024, with no classical part, and clients must offer it explicitly. Both require TLS 1.3. Neither enforces AES-256, because Go fixes the TLS 1.3 cipher suites, so the proxy counts AES-128 sessions as weak_suite."}}, {"@type": "Question", "name": "Can someone lower the post-quantum setting by accident?", "acceptedAnswer": {"@type": "Answer", "text": "Not with a normal edit. A downgrade needs allowDowngrade in the same change, and on Helm installs an admission policy and a ClusterProxyTLSFloor object block lowering the policy unless it is marked as allowed. A cluster administrator can still remove those policies."}}]}
 ---
 
 # Is KafScale quantum resistant?
@@ -109,9 +109,9 @@ With `requirePQ` or a profile set, there is no fallback. If a certificate or key
 A policy is a floor. Lowering it takes a deliberate step.
 
 - **Operator-managed proxy.** The API server rejects a lower `spec.proxy.tls.pq` (for example `pq-strict` to `hybrid-cnsa`, `requirePQ` from `true` to `false`, or removing the block) unless `allowDowngrade` is `true` in the same update. The operator also refuses a weaker spec on create after a delete. It keeps the stored floor, sets the `ProxyTLSPolicyDowngradeBlocked` condition and emits an Event. When a downgrade is applied, it emits a `ProxyTLSDowngrade` Warning Event. Set `allowDowngrade` back to `false` afterwards.
-- **Standalone Helm proxy.** The chart installs a ValidatingAdmissionPolicy and a `ProxyTLSFloor` object (`kafscale.io/v1`, in `deploy/helm/kafscale/crds/proxytlsfloors.yaml`) that hold the floor. Lowering is a two-step change. First a user who can write `ProxyTLSFloor` objects annotates the floor with `kafscale.io/pq-allow-downgrade: "true"`. Then you run `helm upgrade` with `proxy.tls.pq.allowDowngrade=true`. Namespace editors cannot write that CRD, so they cannot do the first step.
-- **Operator floor ConfigMaps.** `operator.proxyTLSFloorGuard.enabled` (default `true`, Kubernetes 1.30 or later) guards the floor ConfigMaps the operator keeps. Without it, or on an older cluster, there is no guard.
-- **Existing installs.** Helm does not upgrade CRDs from `crds/`. Apply `proxytlsfloors.yaml` (and the updated `kafscaleclusters.yaml`) before `helm upgrade`. Without it, an upgrade that sets a policy fails, which is the safe direction.
+- **Standalone Helm proxy.** The chart installs a ValidatingAdmissionPolicy and a cluster scoped `ClusterProxyTLSFloor` object (`kafscale.io/v1`). The Helm hook Job installs that CRD. You do not apply it by hand. Lowering is a consented downgrade of the TLS requirement, not a removal of the guard. First a user who can write `ClusterProxyTLSFloor` objects annotates the floor with `kafscale.io/pq-allow-downgrade: "true"`. Then you run `helm upgrade` with `proxy.tls.pq.allowDowngrade=true`. Namespace editors cannot write that CRD, so they cannot do the first step.
+- **Operator proxy TLS floor guard.** `operator.proxyTLSFloorGuard.enabled` is off by default. Enabling it needs Kubernetes 1.30 or later, and it is a one-way move to 2.3.0 with quantum resistant proxy key exchange. Turning the flag off later leaves the cluster on 2.3.0 with the extra security in place. A dedicated proxy namespace needs the administrator annotation `kafscale.io/proxy-for`. While a floor is active, `spec.externalIPs` is denied on every Service unless the Namespace is labelled `kafscale.io/allow-external-ips: "true"`. See [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/).
+- **Existing installs.** Helm does not upgrade CRDs from `crds/`. Apply the updated `kafscaleclusters.yaml` before `helm upgrade`. Without it, the API server drops `spec.proxy.tls.pq`. The `ClusterProxyTLSFloor` CRD is installed by the hook Job.
 - **Fail closed.** If the floor is missing, the policy denies writes to the proxy Deployment. A namespace that holds a floor stays in `Terminating` until an administrator removes the policy bindings.
 
 What this does not stop:
@@ -303,14 +303,15 @@ The last line is the point of this page. Key exchange is post-quantum, and the c
 
 ### Require post-quantum and watch it work
 
-1. Set `proxy.tls.pq.requirePQ: true` in your Helm values, or `spec.proxy.tls.pq.requirePQ: true` on the cluster, then run `helm upgrade` or `kubectl apply`. On an existing Helm install, apply the CRDs first:
+1. Check the proxy logs and metrics for weak certificates and clients before you set a policy. The health port is 9094 by default and serves `/metrics`. Look for `msg="weak proxy TLS cryptography"` with `reason=classical_kex`, and do not raise the policy while `kafscale_proxy_tls_weak_total{reason="classical_kex"}` is still climbing, unless those clients are meant to be cut off. The exact strings and metric names are in [Logs and metrics](/kafka-authentication/#logs-and-metrics) and in Stage B of [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/).
+
+2. Set `proxy.tls.pq.requirePQ: true` in your Helm values, or `spec.proxy.tls.pq.requirePQ: true` on the cluster, then run `helm upgrade` or `kubectl apply`. The operator path also needs `operator.proxyTLSFloorGuard.enabled=true` if you want the floor guard. That enablement is one way. On an existing Helm install, apply the `KafscaleCluster` CRD first. The `ClusterProxyTLSFloor` CRD is installed by the hook Job:
 
    ```bash
    kubectl apply --server-side -f deploy/helm/kafscale/crds/kafscaleclusters.yaml
-   kubectl apply --server-side -f deploy/helm/kafscale/crds/proxytlsfloors.yaml
    ```
 
-2. Connect with a classical-only client:
+3. Connect with a classical-only client:
 
    ```bash
    openssl s_client -connect kafka.example.org:9092 -servername kafka.example.org \
@@ -324,7 +325,7 @@ The last line is the point of this page. Key exchange is post-quantum, and the c
    Negotiated TLS1.3 group: <NULL>
    ```
 
-3. Read the counters from the proxy health port:
+4. Read the counters from the proxy health port:
 
    ```bash
    kubectl -n kafscale port-forward \
@@ -360,7 +361,7 @@ hybrid-cnsa accepts only SecP384r1MLKEM1024, a hybrid of P-384 and ML-KEM-1024. 
 
 ### Can someone lower the post-quantum setting by accident?
 
-Not with a normal edit. A downgrade needs allowDowngrade in the same change, and on Helm installs an admission policy and a ProxyTLSFloor object block lowering the policy unless it is marked as allowed. A cluster administrator can still remove those policies.
+Not with a normal edit. A downgrade needs allowDowngrade in the same change, and on Helm installs an admission policy and a ClusterProxyTLSFloor object block lowering the policy unless it is marked as allowed. A cluster administrator can still remove those policies.
 
 ## Related
 
