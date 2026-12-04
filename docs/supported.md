@@ -21,7 +21,7 @@ KafScale uses S3-compatible object storage as its source of truth. While designe
 
 The Kubernetes examples below use `apiVersion: kafscale.io/v1`. `kafscale.io/v1alpha1`
 is still accepted but deprecated; see
-[CRD API version v1](upgrade-compatibility.md#crd-api-version-v1).
+[CRD API version v1](upgrade/v1-to-v2.0.1.md#crd-api-version-v1).
 
 ## Compatibility Matrix
 

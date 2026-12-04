@@ -45,7 +45,7 @@ func TestExamplesUseKafscaleV1(t *testing.T) {
 				return nil
 			}
 			rel, _ := filepath.Rel(root, path)
-			if rel == "docs/upgrade-compatibility.md" || strings.HasPrefix(rel, "docs/releases/") || strings.Contains(rel, "node_modules") {
+			if rel == "docs/upgrade-compatibility.md" || strings.HasPrefix(rel, "docs/upgrade/") || strings.HasPrefix(rel, "docs/releases/") || strings.Contains(rel, "node_modules") {
 				return nil
 			}
 			body, err := os.ReadFile(path)
@@ -93,8 +93,26 @@ func TestExampleSourceIncludesExtensionlessFiles(t *testing.T) {
 	}
 }
 
+func readUpgradeGuide(t *testing.T) string {
+	t.Helper()
+	root := repoRoot(t)
+	paths, err := filepath.Glob(filepath.Join(root, "docs", "upgrade", "*.md"))
+	if err != nil || len(paths) == 0 {
+		t.Fatal("docs/upgrade has no pages", err)
+	}
+	var text strings.Builder
+	for _, path := range paths {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text.Write(body)
+	}
+	return text.String()
+}
+
 func TestUpgradeGuideDocumentsV1Migration(t *testing.T) {
-	text := readRepoDoc(t, "docs/upgrade-compatibility.md")
+	text := readUpgradeGuide(t)
 	for _, want := range []string{
 		"## CRD API version v1",
 		"kubectl apply --server-side --force-conflicts --field-manager=kafscale-crd-upgrade -f deploy/helm/kafscale/crds/",
@@ -114,7 +132,7 @@ func TestUpgradeGuideDocumentsV1Migration(t *testing.T) {
 		"A chart rollback must keep the 2.0 CRDs.",
 	} {
 		if !strings.Contains(text, want) {
-			t.Errorf("docs/upgrade-compatibility.md does not contain %q", want)
+			t.Errorf("docs/upgrade does not contain %q", want)
 		}
 	}
 }
@@ -162,7 +180,7 @@ func TestGoModulePathIsV2(t *testing.T) {
 }
 
 func TestUpgradeGuideKeepsNewChartDefaults(t *testing.T) {
-	text := readRepoDoc(t, "docs/upgrade-compatibility.md")
+	text := readUpgradeGuide(t)
 	for _, want := range []string{
 		"helm upgrade --install kafscale deploy/helm/kafscale --namespace kafscale --reset-then-reuse-values",
 		"helm get values kafscale --namespace kafscale -o yaml > kafscale-values.yaml",
@@ -170,11 +188,11 @@ func TestUpgradeGuideKeepsNewChartDefaults(t *testing.T) {
 		"Helm 3.14",
 	} {
 		if !strings.Contains(text, want) {
-			t.Errorf("docs/upgrade-compatibility.md does not contain %q", want)
+			t.Errorf("docs/upgrade does not contain %q", want)
 		}
 	}
 	if strings.Contains(text, "--namespace kafscale --reuse-values") {
-		t.Error("docs/upgrade-compatibility.md upgrades from 1.x with --reuse-values, which drops the 2.0 chart defaults")
+		t.Error("docs/upgrade upgrades from 1.x with --reuse-values, which drops the 2.0 chart defaults")
 	}
 	for _, doc := range []string{"docs/quickstart.md", "docs/operations.md", "deploy/helm/README.md", "deploy/helm/kafscale/README.md"} {
 		if !strings.Contains(readRepoDoc(t, doc), "- Helm 3.14+") {

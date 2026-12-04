@@ -297,6 +297,7 @@ spec:
 - The guard is off by default. Without `operator.proxyTLSFloorGuard.enabled=true` the chart installs no policy, no floor and no hook Job, and the operator starts no extra check. A plain `helm upgrade` or operator upgrade from 2.2.0 with default values behaves as before. A `spec.proxy.tls.pq` policy without the guard works from the spec and the Deployment annotation and never fails on a missing CRD, but the floor that survives deleting and recreating the cluster resource exists only when the CRD is installed, which the guard does. See [Upgrading to 2.3.0](#upgrading-to-230).
 #### Enabling the guard
 
+- Enabling the guard is a one-way move to 2.3.0 with post-quantum key exchange enforcement. Turning the flag off later leaves the cluster on 2.3.0 with the extra security in place, and KafScale does not offer a rollback to 2.2 after it. See [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md).
 - Enabling the guard (`operator.proxyTLSFloorGuard.enabled=true`, Kubernetes 1.30 or later) sets `KAFSCALE_PROXY_TLS_GUARD=true` on the operator. The operator then needs the `ClusterProxyTLSFloor` CRD. The chart installs and upgrades that CRD with a Helm hook Job (pre-install, pre-upgrade, post-install and post-upgrade), which runs `kafscale-operator proxy-tls-floor` with a ClusterRole that can only get, create and update `customresourcedefinitions` and `clusterproxytlsfloors` and get named floors. Nothing has to be applied by hand.
 #### Admission policies
 
@@ -358,13 +359,10 @@ kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"proxy":{"tls":{
 kubectl delete kafscalecluster CLUSTER
 ```
 
-- Remove the guard completely. Delete the policy bindings first, which needs the right to change `admissionregistration.k8s.io` objects, then the floors.
+- Turn the guard flag off. This is not an undo. The policies, bindings and floors stay, so the cluster stays on 2.3.0 with the extra security in place, and nothing else changes. Enabling the guard is a one-way move, see [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md). KafScale support may ask you to remove the guard objects. The steps are in the [support appendix](upgrade/v2.2.0-to-v2.3.0.md#appendix-removing-the-guard-objects-support-only).
 
 ```sh
-helm upgrade RELEASE CHART --namespace NAMESPACE --reuse-values --set operator.proxyTLSFloorGuard.enabled=false
-kubectl delete validatingadmissionpolicybinding -l app.kubernetes.io/instance=RELEASE
-kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance=RELEASE
-kubectl delete clusterproxytlsfloors -l app=kafscale-proxy-tls-floor
+helm upgrade RELEASE CHART --namespace NAMESPACE --reset-then-reuse-values --set operator.proxyTLSFloorGuard.enabled=false
 ```
 
 ### Standalone Helm proxy
@@ -398,11 +396,11 @@ This path covers the Kafka listener and the LFS HTTPS listener, the same as the 
 - The floor is not a Helm object: the hook Job creates it, and `helm uninstall` does not delete it.
 - The proxy Service cannot be deleted while the floor is active unless the Service and the floor both carry `kafscale.io/pq-allow-downgrade=true`.
 - To uninstall and keep a strict floor, annotate the floor and the Service with that key, then run `helm uninstall`, then remove the annotation from the floor so a later install cannot lower it.
-- To uninstall after turning the policy off, run `helm upgrade` once with `proxy.tls.pq.allowDowngrade=true` and no profile, then `helm uninstall`. The Job lowers the floor under the annotation and the chart annotates the proxy Service. Then delete the policy bindings and the floor as in the section above.
+- To uninstall after turning the policy off, run `helm upgrade` once with `proxy.tls.pq.allowDowngrade=true` and no profile, then `helm uninstall`. The Job lowers the floor under the annotation and the chart annotates the proxy Service. Then delete the policy bindings and the floor as in the [support appendix](upgrade/v2.2.0-to-v2.3.0.md#appendix-removing-the-guard-objects-support-only).
 
 ### Upgrading to 2.3.0
 
-A plain upgrade of a 2.2.0 install with default values needs no manual step and cannot fail on the proxy TLS guard.
+A plain upgrade of a 2.2.0 install with default values needs no manual step and cannot fail on the proxy TLS guard. The full steps are in [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md).
 
 #### Upgrade with default values
 
