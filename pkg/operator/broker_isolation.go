@@ -17,13 +17,17 @@ package operator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -33,8 +37,12 @@ import (
 const (
 	brokerNamespaceCondition      = "BrokerNamespaceIsolated"
 	brokerNamespaceRiskReason     = "BrokerNamespaceNotIsolated"
+	brokerPolicyRiskReason        = "BrokerNetworkPolicyNotOwned"
+	brokerKeyRotationReason       = "ForwardingKeyRotationRequired"
 	proxyIdentitySecretAnnotation = "kafscale.io/identity-secret"
 )
+
+var keyFingerprintPattern = regexp.MustCompile(`\[key fingerprint ([0-9a-f]+|none)\]`)
 
 var statefulSetPodLabels = []string{"controller-revision-hash", "statefulset.kubernetes.io/pod-name", "apps.kubernetes.io/pod-index"}
 
@@ -164,20 +172,83 @@ func strayKeyPodRisks(ctx context.Context, c client.Reader, cluster *kafscalev1.
 	return risks, nil
 }
 
-func brokerNamespaceRisks(ctx context.Context, c client.Reader, cluster *kafscalev1.KafscaleCluster) ([]string, error) {
-	risks, err := NamespaceRisks(ctx, c, IsolationScope{Namespace: cluster.Namespace, OperatorUser: operatorUserFromEnv(), TrustedSubjects: trustedSubjectsFromEnv()})
+func brokerNamespaceRisks(ctx context.Context, c client.Reader, cluster *kafscalev1.KafscaleCluster) ([]string, []string, error) {
+	exposures, err := NamespaceRisks(ctx, c, IsolationScope{Namespace: cluster.Namespace, OperatorUser: operatorUserFromEnv(), TrustedSubjects: trustedSubjectsFromEnv()})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	for _, check := range []func(context.Context, client.Reader, *kafscalev1.KafscaleCluster) ([]string, error){strayBrokerPolicyRisks, strayKeyPodRisks} {
-		found, err := check(ctx, c, cluster)
-		if err != nil {
-			return nil, err
+	pods, err := strayKeyPodRisks(ctx, c, cluster)
+	if err != nil {
+		return nil, nil, err
+	}
+	policies, err := strayBrokerPolicyRisks(ctx, c, cluster)
+	if err != nil {
+		return nil, nil, err
+	}
+	exposures = append(exposures, pods...)
+	sort.Strings(exposures)
+	sort.Strings(policies)
+	return exposures, policies, nil
+}
+
+func identityFingerprint(ctx context.Context, c client.Reader, cluster *kafscalev1.KafscaleCluster) (string, error) {
+	secret := &corev1.Secret{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Spec.Security.IdentitySecretRef}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "none", nil
 		}
-		risks = append(risks, found...)
+		return "", err
 	}
-	sort.Strings(risks)
-	return risks, nil
+	keys := make([]string, 0, len(secret.Data))
+	for key := range secret.Data {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	sum := sha256.New()
+	for _, key := range keys {
+		_, _ = fmt.Fprintf(sum, "%d:%s%d:", len(key), key, len(secret.Data[key]))
+		_, _ = sum.Write(secret.Data[key])
+	}
+	return hex.EncodeToString(sum.Sum(nil))[:16], nil
+}
+
+func keyExposedBefore(previous *metav1.Condition) bool {
+	return previous != nil && (previous.Reason == brokerNamespaceRiskReason || previous.Reason == brokerKeyRotationReason)
+}
+
+func rotationMessage(cluster *kafscalev1.KafscaleCluster, fingerprint string) string {
+	return fmt.Sprintf("a subject or Pod that could read the forwarding key Secret %s no longer has access, but it may have kept a copy; rotate the forwarding key on the brokers and the proxies and remove the workloads that subject created [key fingerprint %s]", cluster.Spec.Security.IdentitySecretRef, fingerprint)
+}
+
+func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *kafscalev1.KafscaleCluster, previous *metav1.Condition) (metav1.Condition, bool) {
+	condition := metav1.Condition{Type: brokerNamespaceCondition, Status: metav1.ConditionTrue, Reason: brokerNamespaceCondition, Message: "no non-admin subject can read secrets or write pods, workloads, services or network policies in the cluster namespace, no other pod references the identity Secret, and no other NetworkPolicy selects the broker pods"}
+	exposures, policies, err := brokerNamespaceRisks(ctx, r.Client, cluster)
+	rotation := ""
+	if err == nil && len(exposures) == 0 && keyExposedBefore(previous) && cluster.Spec.Security.IdentitySecretRef != "" {
+		var current string
+		current, err = identityFingerprint(ctx, r.Client, cluster)
+		marked := current
+		if match := keyFingerprintPattern.FindStringSubmatch(previous.Message); previous.Reason == brokerKeyRotationReason && match != nil {
+			marked = match[1]
+		}
+		if err == nil && (current == marked || current == "none") {
+			rotation = rotationMessage(cluster, marked)
+		}
+	}
+	switch {
+	case err != nil && keyExposedBefore(previous):
+		ctrl.LoggerFrom(ctx).Info("WARNING: the broker namespace check failed; the last finding is kept", "cluster", cluster.Name, "error", err.Error())
+		return *previous, false
+	case err != nil:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, proxyCheckFailedReason, err.Error()
+	case len(exposures) > 0:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, brokerNamespaceRiskReason, strings.Join(append(exposures, policies...), "; ")
+	case rotation != "":
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, brokerKeyRotationReason, strings.Join(append([]string{rotation}, policies...), "; ")
+	case len(policies) > 0:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, brokerPolicyRiskReason, strings.Join(policies, "; ")
+	}
+	return condition, true
 }
 
 func (r *ClusterReconciler) syncBrokerNamespaceCondition(ctx context.Context, cluster *kafscalev1.KafscaleCluster) {
@@ -185,17 +256,13 @@ func (r *ClusterReconciler) syncBrokerNamespaceCondition(ctx context.Context, cl
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, brokerNamespaceCondition)
 		return
 	}
-	risks, err := brokerNamespaceRisks(ctx, r.Client, cluster)
-	condition := metav1.Condition{Type: brokerNamespaceCondition, Status: metav1.ConditionTrue, Reason: brokerNamespaceCondition, Message: "no non-admin subject can read secrets or write pods, workloads, services or network policies in the cluster namespace, no other pod uses the forwarding key, and no other NetworkPolicy selects the broker pods"}
-	switch {
-	case err != nil:
-		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, proxyCheckFailedReason, err.Error()
-	case len(risks) > 0:
-		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, brokerNamespaceRiskReason, strings.Join(risks, "; ")
+	previous := meta.FindStatusCondition(cluster.Status.Conditions, brokerNamespaceCondition)
+	condition, fresh := r.brokerNamespaceState(ctx, cluster, previous)
+	if !fresh {
+		return
 	}
 	condition.ObservedGeneration = cluster.Generation
 	condition.LastTransitionTime = metav1.Now()
-	previous := meta.FindStatusCondition(cluster.Status.Conditions, brokerNamespaceCondition)
 	changed := previous == nil || previous.Status != condition.Status || previous.Message != condition.Message
 	meta.SetStatusCondition(&cluster.Status.Conditions, condition)
 	if condition.Status == metav1.ConditionTrue {
