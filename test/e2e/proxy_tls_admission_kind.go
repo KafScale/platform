@@ -390,6 +390,11 @@ spec:
 		k.asOperator("patch", "clusterproxytlsfloor", name, "--type", "merge", "-p", lower)
 		k.asOperator("delete", "clusterproxytlsfloor", name)
 	})
+
+	t.Run("broker namespace", func(t *testing.T) {
+		k.t = t
+		k.brokerNamespace(t)
+	})
 	t.Run("uninstall and reinstall", func(t *testing.T) {
 		k.t = t
 		k.uninstallKeepingFloor()
