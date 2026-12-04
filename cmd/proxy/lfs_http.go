@@ -177,6 +177,7 @@ func (m *lfsModule) startHTTPServer(ctx context.Context, addr string) {
 		IdleTimeout:       m.httpIdleTimeout,
 		ReadHeaderTimeout: m.httpHeaderTimeout,
 		MaxHeaderBytes:    m.httpMaxHeaderBytes,
+		ErrorLog:          lfsHTTPErrorLog(m.tlsObserver, m.logger),
 	}
 	go func() {
 		<-ctx.Done()

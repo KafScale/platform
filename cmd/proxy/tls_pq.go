@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"log/slog"
 	"net/http"
 	"os"
@@ -122,4 +123,26 @@ func (m *lfsModule) configureHTTPTLSObserver() error {
 	m.tlsObserver.CheckServerCertificates([]tls.Certificate{cert}, authn.ListenerLFSHTTP)
 	m.tlsObserver.Configure(m.httpTLSConfig, authn.ListenerLFSHTTP)
 	return nil
+}
+
+const httpHandshakeErrorPrefix = "http: TLS handshake error from "
+
+type httpErrorLogWriter struct {
+	observer *authn.TLSObserver
+	logger   *slog.Logger
+}
+
+func (w httpErrorLogWriter) Write(line []byte) (int, error) {
+	text := strings.TrimSpace(string(line))
+	if rest, ok := strings.CutPrefix(text, httpHandshakeErrorPrefix); ok && w.observer != nil {
+		if addr, _, found := strings.Cut(rest, ": "); found && w.observer.ConsumeRejection(addr) {
+			return len(line), nil
+		}
+	}
+	w.logger.Warn("lfs http connection error", "error", text)
+	return len(line), nil
+}
+
+func lfsHTTPErrorLog(observer *authn.TLSObserver, logger *slog.Logger) *log.Logger {
+	return log.New(httpErrorLogWriter{observer: observer, logger: logger}, "", 0)
 }

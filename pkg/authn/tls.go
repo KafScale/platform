@@ -123,6 +123,9 @@ func (o TLSOptions) Authenticate(ctx context.Context, conn net.Conn) (net.Conn, 
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 	if err := secured.HandshakeContext(handshakeCtx); err != nil {
+		if o.Observer != nil && o.Observer.ConsumeRejection(remoteAddr(conn)) {
+			return nil, "", ErrKeyExchangeRejected
+		}
 		return nil, "", err
 	}
 	if err := secured.SetDeadline(time.Time{}); err != nil {
