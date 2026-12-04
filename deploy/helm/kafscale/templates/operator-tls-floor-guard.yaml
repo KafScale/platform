@@ -74,7 +74,7 @@
     - name: selects
       expression: '(request.operation != "DELETE" && {{ $selects | replace "OBJ" "object" }}) || (request.operation != "CREATE" && {{ $selects | replace "OBJ" "oldObject" }})'
     - name: collector
-      expression: 'request.operation == "DELETE" && (request.userInfo.username == "system:serviceaccount:kube-system:generic-garbage-collector" || (has(namespaceObject.metadata.deletionTimestamp) && namespaceObject.metadata.deletionTimestamp != ""))'
+      expression: 'request.operation == "DELETE" && (request.userInfo.username == "system:serviceaccount:kube-system:generic-garbage-collector" || has(namespaceObject.metadata.deletionTimestamp))'
   validations:
     - expression: '!variables.brokerNS || !variables.floorActive || !variables.selects || variables.operator || variables.admin || variables.collector'
       message: 'only the KafScale operator, a cluster admin, or a trusted subject may write a NetworkPolicy that selects the broker pods of a KafScale cluster while a ClusterProxyTLSFloor is active'
