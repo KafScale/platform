@@ -94,6 +94,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	clearAddressPending(r, req.NamespacedName)
 	initialConditions := append([]metav1.Condition(nil), cluster.Status.Conditions...)
 	r.populateS3CredentialsStatus(ctx, &cluster)
+	r.syncCRDCondition(ctx, &cluster)
 	etcdResolution, err := r.reconcileClusterSetup(ctx, &cluster)
 	if err != nil {
 		r.persistStatusAfterFailure(ctx, &cluster, initialConditions)

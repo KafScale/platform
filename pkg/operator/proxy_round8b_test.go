@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
 )
 
 func gateCluster(proxyNS string) (*kafscalev1.KafscaleCluster, *corev1.Namespace) {
@@ -39,14 +40,23 @@ func gateCluster(proxyNS string) (*kafscalev1.KafscaleCluster, *corev1.Namespace
 
 func clusterCRDWith(field bool) *unstructured.Unstructured {
 	crd := &unstructured.Unstructured{}
+	_ = yaml.Unmarshal(kafscaleClusterCRD, &crd.Object)
 	crd.SetGroupVersionKind(floorCRDGVK)
-	crd.SetName(kafscaleClusterCRDName)
-	properties := map[string]any{}
-	if field {
-		properties["namespace"] = map[string]any{"type": "string"}
+	if !field {
+		for _, version := range crdVersions(crd.Object) {
+			delete(schemaAt(openAPISchema(version), "spec", "lfsProxy"), "namespace")
+		}
 	}
-	crd.Object["spec"] = map[string]any{"versions": []any{map[string]any{"name": "v1", "schema": map[string]any{"openAPIV3Schema": map[string]any{"properties": map[string]any{"spec": map[string]any{"properties": map[string]any{"lfsProxy": map[string]any{"properties": properties}}}}}}}}}
 	return crd
+}
+
+func schemaAt(schema map[string]any, path ...string) map[string]any {
+	for _, name := range path {
+		properties, _ := schema["properties"].(map[string]any)
+		schema, _ = properties[name].(map[string]any)
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	return properties
 }
 
 func everyoneEdits() []client.Object {

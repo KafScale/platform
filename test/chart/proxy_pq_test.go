@@ -443,7 +443,7 @@ func TestDefaultRenderHasNoGuardResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, unwanted := range []string{"ValidatingAdmissionPolicy", "ClusterProxyTLSFloor", "kafscale-proxy-tls-floor", "pre-install,pre-upgrade", "KAFSCALE_PROXY_TLS_GUARD", "POD_SERVICE_ACCOUNT", "customresourcedefinitions"} {
+	for _, unwanted := range []string{"ValidatingAdmissionPolicy", "ClusterProxyTLSFloor", "kafscale-proxy-tls-floor", "pre-install,pre-upgrade", "KAFSCALE_PROXY_TLS_GUARD", "POD_SERVICE_ACCOUNT"} {
 		if strings.Contains(out, unwanted) {
 			t.Fatal("a default render must not carry the opt-in guard", unwanted)
 		}
@@ -475,6 +475,9 @@ func TestOperatorRoleReadsNamespacesWithTheGuardOff(t *testing.T) {
 	}
 	if !strings.Contains(off, get) || strings.Contains(off, list) {
 		t.Fatal("the operator reads the opt-in annotation of a Namespace without the guard, and lists Namespaces only with it")
+	}
+	if !strings.Contains(off, "resources: [\"customresourcedefinitions\"]\n    resourceNames: [\"kafscaleclusters.kafscale.io\"]\n    verbs: [\"get\"]") || strings.Count(off, "customresourcedefinitions") != 1 {
+		t.Fatal("the operator reads only the KafscaleCluster CRD without the guard, to report an outdated schema")
 	}
 	on, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy", "--set", "operator.proxyTLSFloorGuard.enabled=true")
 	if err != nil {

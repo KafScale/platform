@@ -407,6 +407,9 @@ func TestStartupChecksWarnAboutTheOperatorNamespace(t *testing.T) {
 	if got := run(nil, everyoneEdits()...); got != "" {
 		t.Fatal("guard off, silent", got)
 	}
+	if got := run(nil, previousClusterCRD()); !strings.Contains(got, "WARNING") || !strings.Contains(got, "spec.proxy") {
+		t.Fatal("an outdated CRD is logged at start with the guard off", got)
+	}
 	t.Setenv(proxyTLSGuardEnv, "true")
 	t.Setenv(proxyOperatorNamespaceEnvKey, "")
 	if got := run(nil, clusterCRDWith(true)); got != "" {

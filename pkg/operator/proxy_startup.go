@@ -21,11 +21,14 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func RunProxyStartupChecks(ctx context.Context, reader client.Reader, log logr.Logger) {
+	if condition, found := clusterCRDCondition(ctx, reader); found && condition.Status != metav1.ConditionTrue {
+		log.Info("WARNING: " + condition.Message)
+	}
 	if !proxyTLSGuardEnabled() {
 		return
 	}
@@ -37,14 +40,6 @@ func RunProxyStartupChecks(ctx context.Context, reader client.Reader, log logr.L
 		case len(risks) > 0:
 			log.Info("WARNING: the operator namespace is not isolated, so anyone who can run pods or mint tokens there can write the operator ClusterProxyTLSFloor objects", "namespace", namespace, "risks", strings.Join(risks, "; "))
 		}
-	}
-	crd := &unstructured.Unstructured{}
-	crd.SetGroupVersionKind(floorCRDGVK)
-	switch err := reader.Get(ctx, client.ObjectKey{Name: kafscaleClusterCRDName}, crd); {
-	case err != nil:
-		log.Error(err, "could not read the KafscaleCluster CRD")
-	case !crdServesProxyNamespace(crd):
-		log.Info("WARNING: the served KafscaleCluster CRD has no spec.lfsProxy.namespace; proxies of enforced clusters stay held until the chart hook Job applies the current CRD")
 	}
 }
 

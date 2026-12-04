@@ -7,6 +7,7 @@ package chart
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,10 +15,12 @@ import (
 
 	"github.com/KafScale/platform/v2/pkg/authn"
 	"github.com/KafScale/platform/v2/pkg/operator"
+	"github.com/go-logr/logr/funcr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 const upgradeNamespace = admissionNamespace
@@ -76,8 +79,26 @@ func TestProxyPQUpgradeWithDefaultValues(t *testing.T) {
 	if out, err := helmUpgradeWith(t, p, old, nil); err != nil {
 		t.Fatal("the 2.2.0 install must work", err, out)
 	}
+	for _, flags := range [][]string{nil, {"--dry-run=server"}} {
+		if out, err := helmUpgradeWith(t, p, chartDir, flags); err == nil || !strings.Contains(out, "has no spec.proxy.tls.pq or spec.lfsProxy.namespace") || !strings.Contains(out, "kubectl apply --server-side") {
+			t.Fatal("an upgrade over the v2.2.0 CRD must stop and say how to apply the CRDs", flags, err, out)
+		}
+	}
+	if image := deploymentImage(t, p.get(deploymentGVK, upgradeNamespace, "pq-kafscale-operator")); !strings.HasSuffix(image, ":v2.2.0") {
+		t.Fatal("a refused upgrade must change nothing", image)
+	}
+	if out, err := helmUpgradeWith(t, p, chartDir, []string{"--dry-run=server"}, "--set", "operator.proxyTLSFloorGuard.enabled=true"); err != nil {
+		t.Fatal("with the operator guard the hook Job applies the CRD, so the check stands aside", err, out)
+	}
+	if got := startupLog(p); !strings.Contains(got, "has no spec.lfsProxy.allowSharedNamespace, spec.lfsProxy.namespace, spec.proxy") {
+		t.Fatal("the operator names the fields the v2.2.0 CRD drops", got)
+	}
+	applyChartCRDs(t, p)
+	if got := startupLog(p); got != "" {
+		t.Fatal("the operator is silent once the CRDs are applied", got)
+	}
 	if out, err := helmUpgradeWith(t, p, chartDir, nil); err != nil {
-		t.Fatal("a plain helm upgrade with default values must succeed", err, out)
+		t.Fatal("a plain helm upgrade with default values must succeed once the CRDs are applied", err, out)
 	}
 	for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
 		gvk := schema.GroupVersionKind{Group: "admissionregistration.k8s.io", Version: "v1", Kind: kind}
@@ -115,6 +136,45 @@ func TestProxyPQUpgradeWithDefaultValues(t *testing.T) {
 	}
 }
 
+func applyChartCRDs(t *testing.T, p *pqCluster) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(chartDir, "crds", "*.yaml"))
+	if err != nil || len(files) == 0 {
+		t.Fatal("the chart CRDs are missing", err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		desired := &unstructured.Unstructured{}
+		if err := yaml.Unmarshal(data, &desired.Object); err != nil {
+			t.Fatal(err)
+		}
+		live := desired.DeepCopy()
+		if err := p.c.Get(context.Background(), client.ObjectKeyFromObject(desired), live); err != nil {
+			t.Fatal(err)
+		}
+		desired.SetResourceVersion(live.GetResourceVersion())
+		if err := p.c.Update(context.Background(), desired); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func startupLog(p *pqCluster) string {
+	var lines []string
+	operator.RunProxyStartupChecks(context.Background(), p.c, funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{}))
+	return strings.Join(lines, "\n")
+}
+
+func deploymentImage(t *testing.T, deployment *unstructured.Unstructured) string {
+	t.Helper()
+	containers, _, _ := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "containers")
+	image, _ := containers[0].(map[string]any)["image"].(string)
+	return image
+}
+
 func containerEnvOf(t *testing.T, deployment *unstructured.Unstructured) []any {
 	t.Helper()
 	containers, _, err := unstructured.NestedSlice(deployment.Object, "spec", "template", "spec", "containers")
@@ -133,6 +193,7 @@ func TestProxyPQUpgradeWithOptIn(t *testing.T) {
 	if out, err := helmUpgrade(t, p, old); err != nil {
 		t.Fatal("the 2.2.0 install must work", err, out)
 	}
+	applyChartCRDs(t, p)
 
 	strict := []string{"--set", "proxy.tls.pq.profile=" + authn.TLSProfileStrict}
 	hybrid := []string{"--set", "proxy.tls.pq.profile=" + authn.TLSProfileHybridCNSA}

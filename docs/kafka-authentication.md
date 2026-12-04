@@ -77,6 +77,8 @@ kubectl wait --for=condition=Established crd/kafscaleclusters.kafscale.io
 kubectl explain kafscalecluster.spec.security --api-version=kafscale.io/v1
 ```
 
+`helm upgrade` stops with an error when the installed KafscaleCluster CRD has no `spec.proxy.tls.pq` or `spec.lfsProxy.namespace`. The operator also sets the condition `KafscaleClusterCRDCurrent` on every cluster. It is False with the reason `KafscaleClusterCRDOutdated` when the served CRD lacks fields the operator reads, and the message names them. The operator then emits a Warning Event and logs a WARNING.
+
 Then:
 
 - Upgrade the Helm release.
@@ -425,7 +427,7 @@ A plain upgrade of a 2.2.0 install with default values does not enable the guard
 
 #### Upgrade with default values
 
-- The chart renders no floor CRD, Job, policy or floor, and the operator checks nothing new. The operator ClusterRole gains read access to `clusterproxytlsfloors` and the other floor kinds, which is harmless. Brokers scale as before, and the proxy stays in its current namespace. You still apply the KafscaleCluster and KafscaleTopic CRDs first, because Helm does not upgrade the `crds/` directory. Without that apply, the API server drops `spec.proxy.tls.pq` and `spec.lfsProxy.namespace`.
+- The chart renders no floor CRD, Job, policy or floor, and the operator checks nothing new. The operator ClusterRole gains read access to `clusterproxytlsfloors` and the other floor kinds, which is harmless. Brokers scale as before, and the proxy stays in its current namespace. You still apply the KafscaleCluster and KafscaleTopic CRDs first, because Helm does not upgrade the `crds/` directory. Without that apply, the API server drops `spec.proxy.tls.pq` and `spec.lfsProxy.namespace`. `helm upgrade` stops with an error until the CRDs are applied, and the operator sets `KafscaleClusterCRDCurrent` to False on every cluster.
 #### Opting in
 
 - Opt in with `operator.proxyTLSFloorGuard.enabled=true` (operator) or a `proxy.tls.pq` policy (Helm). The `ClusterProxyTLSFloor` CRD is applied by the hook Job (pre and post install and upgrade) and by nothing you run. The `serviceAccount` check, the dedicated namespace check and the `spec.ports` requirement apply only then.

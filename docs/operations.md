@@ -1519,6 +1519,11 @@ spec:
   old schema may already have been pruned; upgrading the CRD does not restore
   them. See [Kafka proxy authentication](kafka-authentication.md) for the full
   configuration and rotation procedure.
+- `helm upgrade` stops with an error when the installed KafscaleCluster CRD has
+  no `spec.proxy.tls.pq` or `spec.lfsProxy.namespace`. The operator sets the
+  condition `KafscaleClusterCRDCurrent` on every cluster. It is False with the
+  reason `KafscaleClusterCRDOutdated` when the served CRD lacks fields the
+  operator reads, and the operator then emits a Warning Event and logs a WARNING.
 - Upgrading to a version with the consumer group index needs no manual step. Brokers on the old and new versions can run side by side: a group created or deleted by an old broker is fixed up by the next full scan, at most an hour later, and until then it is only swept late. Rolling back leaves the `/kafscale/consumer-groups/` keys in place, and older brokers ignore them.
 - Rollbacks can be performed with `helm rollback kafscale <REVISION>` which restores the previous deployment and service versions.  Brokers are stateless so the recovery window is short.
 

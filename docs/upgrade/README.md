@@ -35,7 +35,7 @@ Upgrade one release at a time, in order. Each page tells you what changes, what 
 - Use Helm 3.14 or later.
 - Run the commands from a checkout of the release you are upgrading to.
 - Upgrade the chart with `--reset-then-reuse-values`. It keeps your values and takes the chart defaults for new keys.
-- Helm does not upgrade the `crds/` directory. Apply the CRDs when the hop page says so.
+- Helm does not upgrade the `crds/` directory. Apply the CRDs when the hop page says so. From v2.3.0, `helm upgrade` stops with an error when the installed KafscaleCluster CRD is too old.
 - If you set image tags yourself, change them to the new version.
 - Take an etcd snapshot, and check that the data bucket is the one you expect. Do not rename a running cluster's bucket or prefix.
 
