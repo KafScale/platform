@@ -191,9 +191,7 @@ spec:
 {{- if $operatorUser }}
             - --operator-user={{ $operatorUser }}
 {{- end }}
-{{- with (dig "guard" "trustedSubjects" (list) .Values.proxy) }}
-            - --trusted-subjects={{ join "," . }}
-{{- end }}
+            - --trusted-subjects={{ join "," (append (dig "guard" "trustedSubjects" (list) .Values.proxy) (printf "system:serviceaccount:%s:%s" .Release.Namespace $name)) }}
 {{- if $helmFloor }}
             - --floor-name={{ $floorName }}
             - --instance={{ .Release.Name }}

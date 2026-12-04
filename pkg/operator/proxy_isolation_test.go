@@ -60,6 +60,8 @@ func TestTrustedSubjectTable(t *testing.T) {
 		{"controller manager", user("system:kube-controller-manager"), true},
 		{"scheduler", user("system:kube-scheduler"), true},
 		{"kube-proxy", user("system:kube-proxy"), true},
+		{"API server kubelet client", user("kube-apiserver-kubelet-client"), true},
+		{"API server kubelet client as a group", group("kube-apiserver-kubelet-client"), false},
 		{"anonymous user", user("system:anonymous"), false},
 		{"authenticated as a user", user("system:authenticated"), false},
 		{"masters as a user", user("system:masters"), false},
@@ -102,7 +104,23 @@ func TestRiskyRuleTable(t *testing.T) {
 		rule("list", "secrets"), rule("watch", "secrets"), rule("update", "services/status"), rule("create", "endpoints"),
 		rule("create", "pods/*"), rule("create", "*/exec"), rule("*", "pods/exec"),
 		rule("impersonate", "users"), rule("bind", "clusterroles"), rule("escalate", "roles"), rule("bind", "*"),
+		rule("impersonate", "groups"), rule("impersonate", "serviceaccounts"), rule("impersonate", "uids"),
+		rule("impersonate", "userextras/scopes"), rule("impersonate", "userextras/*"), rule("impersonate", "*"),
+		rule("*", "*"), rule("*", "users"), rule("*", "roles"), rule("*", "clusterroles"),
+		rule("patch", "*/status"), rule("*", "configmaps"),
+		rule("*", "nodes/proxy"), rule("get", "nodes/proxy"), rule("create", "nodes/proxy"), rule("*", "nodes/*"),
+		rule("get", "nodes/*"), rule("create", "*/proxy"), rule("get", "*"),
+		rule("*", "nodes/log", "nodes/metrics", "nodes/proxy", "nodes/stats", "nodes/configz", "nodes/healthz", "nodes/pods"),
 	}
+	for _, resource := range []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings", "mutatingadmissionpolicies", "mutatingadmissionpolicybindings", "validatingwebhookconfigurations", "mutatingwebhookconfigurations", "clusterproxytlsfloors"} {
+		for _, verb := range []string{"*", "create", "update", "patch", "delete", "deletecollection"} {
+			risky = append(risky, rule(verb, resource))
+		}
+	}
+	for _, verb := range []string{"*", "update", "patch"} {
+		risky = append(risky, rule(verb, "certificatesigningrequests/approval"))
+	}
+	risky = append(risky, rule("*", "signers"), rule("approve", "signers"), rule("*", "certificatesigningrequests"))
 	for _, r := range risky {
 		if !riskyRule(r) {
 			t.Fatal("must be risky", r)
@@ -112,6 +130,10 @@ func TestRiskyRuleTable(t *testing.T) {
 		rule("get,list,watch", "pods"), rule("create", "configmaps"), rule("get", "pods/log"), rule("delete", "pods"),
 		rule("update", "deployments/scale"), rule("get", "services"), rule("create", "events"), rule("create", "pods/portforward"),
 		rule("get", "configmaps,secretsx"),
+		rule("get", "nodes/log", "nodes/metrics", "nodes/stats", "nodes/configz", "nodes/healthz", "nodes/pods"),
+		rule("list,watch", "nodes/proxy"), rule("get,list,watch", "validatingadmissionpolicies", "mutatingwebhookconfigurations", "clusterproxytlsfloors"),
+		rule("create,get,list", "certificatesigningrequests"), rule("get", "certificatesigningrequests/approval"), rule("sign", "signers"),
+		rule("impersonate", "configmaps"), rule("bind", "nodes"), rule("escalate", "pods/log"),
 	}
 	for _, r := range safe {
 		if riskyRule(r) {
@@ -172,18 +194,31 @@ func TestNamespaceRisksOfRoleBindings(t *testing.T) {
 		roleBinding("dangling-clusterrole", "ClusterRole", "missing", mallory),
 		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "secrets-everywhere"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "secret-reader"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "ci", Namespace: "ci"}}},
 		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "platform-admin"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "cluster-admin"}, Subjects: []rbacv1.Subject{mallory}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "system:kubelet-api-admin"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes/log", "nodes/metrics", "nodes/proxy", "nodes/stats", "nodes/configz", "nodes/healthz", "nodes/pods"}, Verbs: []string{"*"}}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeadm:apiserver-kubelet-client"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "system:kubelet-api-admin"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "kube-apiserver-kubelet-client"}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "node-metrics"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "system:kubelet-api-admin"}, Subjects: []rbacv1.Subject{mallory}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "impersonator"}, Rules: []rbacv1.PolicyRule{{Resources: []string{"users", "groups"}, Verbs: []string{"impersonate"}}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "impersonate-everyone"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "impersonator"}, Subjects: []rbacv1.Subject{mallory}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubelet-client-impersonates"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "impersonator"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.GroupKind, Name: "kube-apiserver-kubelet-client"}}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "superuser"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}}, {NonResourceURLs: []string{"*"}, Verbs: []string{"*"}}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "superusers"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "superuser"}, Subjects: []rbacv1.Subject{mallory}},
+		roleBinding("superuser-here", "ClusterRole", "superuser", mallory),
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "named-everything"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}, ResourceNames: []string{"one"}}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "named-everywhere"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "named-everything"}, Subjects: []rbacv1.Subject{mallory}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "core-everything"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"*"}, Verbs: []string{"*"}}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "core-everywhere"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "core-everything"}, Subjects: []rbacv1.Subject{mallory}},
 	}
 	risks, err := NamespaceRisks(ctx, isoClient(t, nil, objs...), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(risks, "\n")
-	for _, want := range []string{"RoleBinding risky-user", "RoleBinding everyone-edits grants pods-writer to Group system:authenticated", "RoleBinding tenant-admin grants cluster-admin", "ClusterRoleBinding secrets-everywhere"} {
+	for _, want := range []string{"RoleBinding risky-user", "RoleBinding everyone-edits grants pods-writer to Group system:authenticated", "RoleBinding tenant-admin grants cluster-admin", "ClusterRoleBinding secrets-everywhere", "ClusterRoleBinding impersonate-everyone grants impersonator to User mallory", "ClusterRoleBinding kubelet-client-impersonates grants impersonator to Group kube-apiserver-kubelet-client", "ClusterRoleBinding node-metrics grants system:kubelet-api-admin to User mallory", "RoleBinding superuser-here grants superuser", "ClusterRoleBinding named-everywhere", "ClusterRoleBinding core-everywhere"} {
 		if !strings.Contains(joined, want) {
 			t.Fatal("missing", want, joined)
 		}
 	}
-	for _, unwanted := range []string{"safe-user", "RoleBinding trusted", "dangling", "platform-admin"} {
+	for _, unwanted := range []string{"safe-user", "RoleBinding trusted", "dangling", "platform-admin", "kubeadm:apiserver-kubelet-client", "ClusterRoleBinding superusers"} {
 		if strings.Contains(joined, unwanted) {
 			t.Fatal("must not name", unwanted, joined)
 		}

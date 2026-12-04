@@ -430,8 +430,8 @@ spec:
 
 {{- define "kafscale.pq.floorGuardRules" -}}
 {{- if .writers }}
-- expression: 'request.userInfo.username in {{ .writers }} || request.userInfo.groups.exists(g, g in {{ .writers }})'
-  message: 'only the floor hook service account, system:masters and proxy.guard.trustedSubjects may write ClusterProxyTLSFloor objects of this release'
+- expression: 'request.userInfo.username in {{ .writers }} || request.userInfo.groups.exists(g, g in {{ .writers }}) || authorizer.group("*").resource("*").check("*").allowed()'
+  message: 'only the floor hook service account, a cluster admin and proxy.guard.trustedSubjects may write ClusterProxyTLSFloor objects of this release'
 {{- end }}
 {{- if .operatorUser }}
 - expression: 'request.userInfo.username == {{ .operatorUser | quote }}'

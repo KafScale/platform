@@ -135,6 +135,8 @@ func (k *proxyTLSKind) brokerNamespace(t *testing.T) {
 	k.asMasters("create", "namespace", tenant)
 	k.asMasters("-n", tenant, "create", "secret", "generic", "identity", "--from-literal=key=value")
 	k.asMasters("-n", tenant, "create", "rolebinding", "tenant-edit", "--clusterrole=edit", "--user="+kindTenantUser)
+	k.asMasters("-n", tenant, "create", "role", "tenant-debug", "--verb=patch,update", "--resource=pods/ephemeralcontainers")
+	k.asMasters("-n", tenant, "create", "rolebinding", "tenant-debug", "--role=tenant-debug", "--user="+kindTenantUser)
 	k.asMasters("-n", tenant, "create", "rolebinding", "operator-edit", "--clusterrole=edit", "--serviceaccount="+k.ns+":"+k.release+"-kafscale")
 	k.asMasters("-n", tenant, "create", "rolebinding", "job-edit", "--clusterrole=edit", "--serviceaccount=kube-system:job-controller")
 

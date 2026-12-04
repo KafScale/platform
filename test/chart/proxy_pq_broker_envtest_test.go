@@ -35,9 +35,20 @@ func (p *pqCluster) plainConfig(user string) *rest.Config {
 	return cfg
 }
 
+func (p *pqCluster) memberConfig(user string, groups ...string) *rest.Config {
+	cfg := p.plainConfig(user)
+	cfg.Impersonate.Groups = groups
+	return cfg
+}
+
 func (p *pqCluster) asPlain(user string) client.Client {
 	p.t.Helper()
-	c, err := client.New(p.plainConfig(user), client.Options{Scheme: pqScheme()})
+	return p.asConfig(p.plainConfig(user))
+}
+
+func (p *pqCluster) asConfig(cfg *rest.Config) client.Client {
+	p.t.Helper()
+	c, err := client.New(cfg, client.Options{Scheme: pqScheme()})
 	if err != nil {
 		p.t.Fatal(err)
 	}
@@ -65,10 +76,16 @@ func (p *pqCluster) grantNamespace(namespace string, users ...string) {
 
 func (p *pqCluster) connectAs(user, namespace, pod, subresource string) error {
 	p.t.Helper()
-	cs, err := kubernetes.NewForConfig(p.plainConfig(user))
+	cfg := p.plainConfig(user)
 	if user == "" {
-		cs, err = kubernetes.NewForConfig(p.cfg)
+		cfg = p.cfg
 	}
+	return p.connectWith(cfg, namespace, pod, subresource)
+}
+
+func (p *pqCluster) connectWith(cfg *rest.Config, namespace, pod, subresource string) error {
+	p.t.Helper()
+	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		p.t.Fatal(err)
 	}
@@ -86,6 +103,15 @@ func brokerNetworkPolicy(namespace, name string, selector map[string]any) *unstr
 	_ = unstructured.SetNestedField(np.Object, selector, "spec", "podSelector")
 	_ = unstructured.SetNestedSlice(np.Object, []any{map[string]any{}}, "spec", "ingress")
 	return np
+}
+
+func (p *pqCluster) bindClusterRole(name, role, kind, subject string) {
+	p.t.Helper()
+	binding := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding", "subjects": []any{map[string]any{"kind": kind, "name": subject, "apiGroup": "rbac.authorization.k8s.io"}}, "roleRef": map[string]any{"kind": "ClusterRole", "name": role, "apiGroup": "rbac.authorization.k8s.io"}}}
+	binding.SetName(name)
+	if err := p.c.Create(context.Background(), binding); err != nil {
+		p.t.Fatal(err)
+	}
 }
 
 func ownedBy(pod *unstructured.Unstructured, kind, name string) *unstructured.Unstructured {
@@ -220,5 +246,35 @@ func TestOperatorProxyPQBrokerNamespace(t *testing.T) {
 		if err := p.connectAs(tenantUser, clusterNS, "other-secret", sub); err != nil && policyDenied(err) {
 			t.Fatal("a tenant "+sub+" into another Pod must pass admission", err)
 		}
+	}
+
+	p.bindClusterRole("kubeadm:cluster-admins", "cluster-admin", "Group", "kubeadm:cluster-admins")
+	opsRole := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "rules": []any{
+		map[string]any{"apiGroups": []any{"", "apps", "networking.k8s.io"}, "resources": []any{"pods", "pods/exec", "pods/attach", "pods/portforward", "statefulsets", "networkpolicies"}, "verbs": []any{"*"}},
+	}}}
+	opsRole.SetName("workload-operator")
+	if err := p.c.Create(ctx, opsRole); err != nil {
+		t.Fatal(err)
+	}
+	p.bindClusterRole("workload-operators", "workload-operator", "User", "ops-lead")
+	kubeadmAdmin := p.memberConfig("kubernetes-admin", "kubeadm:cluster-admins", "system:authenticated")
+	clusterAdmin := p.asConfig(kubeadmAdmin)
+	assertAdmitted(t, "the kubeadm cluster admin writing a NetworkPolicy that selects brokers", clusterAdmin.Create(ctx, brokerNetworkPolicy(clusterNS, "kubeadm-open", brokers)))
+	assertAdmitted(t, "the kubeadm cluster admin creating a key Pod", clusterAdmin.Create(ctx, barePod(clusterNS, "kubeadm-key", nil, keyVolume("identity"))))
+	restarted := p.get(brokerStatefulSet(clusterNS, "demo-broker").GroupVersionKind(), clusterNS, "demo-broker")
+	restart := func(sts *unstructured.Unstructured, at string) *unstructured.Unstructured {
+		_ = unstructured.SetNestedStringMap(sts.Object, map[string]string{"kubectl.kubernetes.io/restartedAt": at}, "spec", "template", "metadata", "annotations")
+		return sts
+	}
+	assertDeniedWith(t, "a tenant restarting the broker StatefulSet", dev.Update(ctx, restart(restarted.DeepCopy(), "2026-12-04T11:00:00Z")), brokerSTSDenial)
+	assertDeniedWith(t, "a cluster wide workload operator restarting the broker StatefulSet", p.asConfig(p.memberConfig("ops-lead")).Update(ctx, restart(restarted.DeepCopy(), "2026-12-04T11:30:00Z")), brokerSTSDenial)
+	assertAdmitted(t, "the kubeadm cluster admin restarting the broker StatefulSet", clusterAdmin.Update(ctx, restart(restarted.DeepCopy(), "2026-12-04T12:00:00Z")))
+	opsLead := p.memberConfig("ops-lead", "system:authenticated")
+	assertDeniedWith(t, "a cluster wide workload operator creating a key Pod", p.asConfig(opsLead).Create(ctx, barePod(clusterNS, "ops-key", nil, keyVolume("identity"))), brokerDenial)
+	for _, sub := range []string{"exec", "attach", "portforward"} {
+		if err := p.connectWith(kubeadmAdmin, clusterNS, "demo-broker-0", sub); err != nil && policyDenied(err) {
+			t.Fatal("the kubeadm cluster admin "+sub+" must pass admission", err)
+		}
+		assertDeniedWith(t, "a cluster wide workload operator "+sub+" into a broker Pod", p.connectWith(opsLead, clusterNS, "demo-broker-0", sub), brokerExecDenial)
 	}
 }
