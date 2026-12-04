@@ -108,7 +108,7 @@ func TestBrokerNamespaceIsolation(t *testing.T) {
 	plain := keyPod("plain", nil, nil)
 	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "np", Namespace: "tenant"}, Rules: []rbacv1.PolicyRule{{Resources: []string{"networkpolicies"}, Verbs: []string{"create"}}}}
 	binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "dev-np", Namespace: "tenant"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "np"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "dev"}}}
-	c, recorder, r := plainReconciler(t, cluster, nil, ns, operatorPolicy, squat, unrelated, broker, rogue, plain, role, binding)
+	c, recorder, r := plainReconciler(t, cluster, nil, ns, operatorPolicy, squat, unrelated, broker, rogue, plain, role, binding, identitySecret("tenant", "first"))
 	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,8 +148,32 @@ func TestBrokerNamespaceIsolation(t *testing.T) {
 	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
 		t.Fatal(err)
 	}
-	if condition := conditionOf(cluster, brokerNamespaceCondition); condition == nil || condition.Status != metav1.ConditionTrue {
-		t.Fatal("a closed cluster namespace is isolated", condition)
+	if condition := conditionOf(cluster, brokerNamespaceCondition); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != brokerKeyRotationReason || !strings.Contains(condition.Message, "write a new key") {
+		t.Fatal("a closed cluster namespace still needs a new forwarding key", condition)
+	}
+	if reason, _, notReady := isolationNotReady(cluster); !notReady || reason != brokerKeyRotationReason {
+		t.Fatal("a pending rotation must hold Ready False")
+	}
+	if got := drain(recorder); !strings.Contains(got, brokerKeyRotationReason) {
+		t.Fatal("a pending rotation must emit an Event", got)
+	}
+	if err := c.Update(ctx, identitySecret("tenant", "rotated")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
+		t.Fatal(err)
+	}
+	if condition := conditionOf(cluster, brokerNamespaceCondition); condition == nil || condition.Reason != brokerKeyMismatchReason {
+		t.Fatal("a rotation without the proxy copy is not finished", condition)
+	}
+	if err := c.Create(ctx, identitySecret("px", "rotated")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
+		t.Fatal(err)
+	}
+	if condition := conditionOf(cluster, brokerNamespaceCondition); condition == nil || condition.Status != metav1.ConditionTrue || !strings.Contains(condition.Message, "no other pod references the identity Secret") {
+		t.Fatal("a closed cluster namespace with a new key is isolated", condition)
 	}
 	if _, _, notReady := isolationNotReady(cluster); notReady {
 		t.Fatal("an isolated cluster namespace must not hold Ready")
@@ -201,7 +225,7 @@ func TestBrokerNamespaceIsolationSkipsSharedNamespacesAndReportsErrors(t *testin
 		if condition == nil || condition.Status != metav1.ConditionUnknown || condition.Reason != proxyCheckFailedReason || condition.Message != "boom" {
 			t.Fatal("a failed check must be reported", reflect.TypeOf(failing), condition)
 		}
-		if reason, _, notReady := isolationNotReady(cluster); !notReady || reason != brokerNamespaceRiskReason {
+		if reason, _, notReady := isolationNotReady(cluster); !notReady || reason != proxyCheckFailedReason {
 			t.Fatal("a failed check must hold Ready False")
 		}
 	}

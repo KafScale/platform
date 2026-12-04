@@ -51,6 +51,50 @@
 {{ include "kafscale.pq.floorGuardRules" (dict "operatorUser" $operatorUser) | indent 4 }}
 ---
 {{ include "kafscale.pq.binding" (dict "root" . "name" $vapName "paramRef" "" "matchRes" "") }}
+{{- $historyName := printf "%s-%s-operator-key-history" .Release.Namespace .Release.Name | trunc 220 | trimSuffix "-" }}
+---
+{{ include "kafscale.pq.policyHead" (dict "root" . "name" $historyName "noParam" true) }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: history
+      expression: 'request.namespace == {{ .Release.Namespace | quote }} && (request.operation == "DELETE" ? oldObject.metadata.name : (object.metadata.name != "" ? object.metadata.name : (has(object.metadata.generateName) ? object.metadata.generateName : ""))).startsWith("kafscale-key-history")'
+  validations:
+    - expression: 'request.userInfo.username == {{ $operatorUser | quote }} || request.userInfo.groups.exists(g, g == "system:masters") || authorizer.group("*").resource("*").check("*").allowed() || (request.operation == "DELETE" && has(namespaceObject.metadata.deletionTimestamp))'
+      message: 'only the operator service account {{ $operatorUser }} and cluster admins may write the forwarding key history Secrets kafscale-key-history*, and others may delete them only while the namespace is being deleted'
+---
+{{ include "kafscale.pq.binding" (dict "root" . "name" $historyName "paramRef" "" "matchRes" "") }}
+{{- $namespaceName := printf "%s-%s-operator-namespaces" .Release.Namespace .Release.Name | trunc 220 | trimSuffix "-" }}
+---
+{{ include "kafscale.pq.policyHead" (dict "root" . "name" $namespaceName "noParam" true) }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["namespaces"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["namespaces/status", "namespaces/finalize"]
+  variables:
+    - name: admin
+      expression: 'request.userInfo.groups.exists(g, g == "system:masters") || authorizer.group("*").resource("*").check("*").allowed()'
+    - name: newProxyFor
+      expression: 'request.operation != "DELETE" && has(object.metadata.annotations) && ("kafscale.io/proxy-for" in object.metadata.annotations) ? object.metadata.annotations["kafscale.io/proxy-for"] : ""'
+    - name: oldProxyFor
+      expression: 'request.operation == "UPDATE" && has(oldObject.metadata.annotations) && ("kafscale.io/proxy-for" in oldObject.metadata.annotations) ? oldObject.metadata.annotations["kafscale.io/proxy-for"] : ""'
+  validations:
+    - expression: 'request.operation == "DELETE" || variables.newProxyFor == variables.oldProxyFor || variables.admin'
+      message: 'only a cluster admin may set, change or remove the annotation kafscale.io/proxy-for on a Namespace'
+    - expression: 'request.operation != "DELETE" || request.name != {{ .Release.Namespace | quote }} || variables.admin || has(oldObject.metadata.deletionTimestamp)'
+      message: 'only a cluster admin may delete the operator namespace {{ .Release.Namespace }}'
+---
+{{ include "kafscale.pq.binding" (dict "root" . "name" $namespaceName "paramRef" "" "matchRes" "") }}
 {{ include "kafscale.pq.guardSet" (dict "root" . "name" $proxyName "container" "lfs-proxy" "podMounts" $mounts "paramRef" $paramRef "matchRes" "" "podSelector" "objectSelector:\n  matchLabels:\n    app: kafscale-lfs-proxy" "svcNames" "" "svcSelector" "" "svcParamRef" $allowRef "createUser" $operatorUser "epRes" "" "execPrefix" "variables.cluster + \"-lfs-proxy-\"" "podLabel" $podLabel "podMine" $podMine "svcMatch" (printf "(%s) || (has(OBJ.spec.selector) && (\"app\" in OBJ.spec.selector) && OBJ.spec.selector[\"app\"] == \"kafscale-lfs-proxy\")" ($nameSuffix | replace "NAMEREF" "OBJ.metadata.name")) "svcNameOnly" $nameSuffix "svcVars" $svcVars "selectsCEL" "(\"app\" in object.spec.selector) && object.spec.selector[\"app\"] == \"kafscale-lfs-proxy\" && (\"cluster\" in object.spec.selector) && object.spec.selector[\"cluster\"] == variables.cluster" "selectorEq" "{\"app\": \"kafscale-lfs-proxy\", \"cluster\": string(variables.cluster)}" "collector" $collector) }}
 {{- $trusted := include "kafscale.pq.trusted" . }}
 {{- $admins := concat (list "system:masters") (dig "guard" "trustedSubjects" (list) .Values.proxy) }}

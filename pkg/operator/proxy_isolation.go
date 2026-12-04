@@ -118,7 +118,7 @@ func ruleVerb(verbs []string, wanted ...string) bool {
 	return false
 }
 
-var riskyWriteResources = []string{"pods", "pods/exec", "pods/attach", "pods/ephemeralcontainers", "services", "services/status", "endpoints", "endpointslices", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs", "serviceaccounts/token", "secrets", "networkpolicies", "kafscaleclusters"}
+var riskyWriteResources = []string{"pods", "pods/exec", "pods/attach", "pods/ephemeralcontainers", "services", "services/status", "endpoints", "endpointslices", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs", "serviceaccounts/token", "secrets", "networkpolicies", "kafscaleclusters", "kafscaleclusters/status"}
 
 var impersonatedResources = []string{"users", "groups", "serviceaccounts", "uids", "userextras/*"}
 
@@ -132,6 +132,9 @@ var riskyGrants = []struct {
 	{[]string{"bind", "escalate"}, boundResources},
 	{[]string{"create", "update", "patch"}, riskyWriteResources},
 	{[]string{"get", "list", "watch"}, []string{"secrets"}},
+	{[]string{"delete", "deletecollection"}, []string{"secrets", "kafscaleclusters"}},
+	{[]string{"update", "patch", "delete", "deletecollection"}, []string{"namespaces"}},
+	{[]string{"update", "patch"}, []string{"namespaces/status", "namespaces/finalize"}},
 	{[]string{"get"}, []string{"pods/exec", "pods/attach"}},
 	{[]string{"get", "create"}, []string{"nodes/proxy"}},
 	{[]string{"create", "update", "patch", "delete", "deletecollection"}, admissionResources},

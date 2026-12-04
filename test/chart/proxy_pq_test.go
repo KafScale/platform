@@ -373,7 +373,7 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "externalIPsAllowed", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", "operator-proxy-broker-np", "operator-proxy-broker-pod", "operator-proxy-broker-sts", "operator-proxy-broker-exec", "system:serviceaccount:kube-system:statefulset-controller", "system:serviceaccount:kube-system:replicaset-controller", `resources: ["networkpolicies"]`, `"pods/portforward"`, `"kafscale.io/identity-secret" in params.metadata.annotations`, `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`, "system:serviceaccount:default:pq-kafscale-proxy-tls-floor"} {
+	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "externalIPsAllowed", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", "operator-proxy-broker-np", "operator-proxy-broker-pod", "operator-proxy-broker-sts", "operator-proxy-broker-exec", "system:serviceaccount:kube-system:statefulset-controller", "system:serviceaccount:kube-system:replicaset-controller", `resources: ["networkpolicies"]`, `"pods/portforward"`, `"kafscale.io/identity-secret" in params.metadata.annotations`, `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`, "system:serviceaccount:default:pq-kafscale-proxy-tls-floor", "default-pq-operator-key-history", "default-pq-operator-namespaces", `resources: ["namespaces/status", "namespaces/finalize"]`, `"kafscale.io/proxy-for" in object.metadata.annotations`, `.startsWith("kafscale-key-history")`} {
 		if !strings.Contains(out, want) {
 			t.Fatal("operator guards miss", want)
 		}
@@ -386,8 +386,8 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 			t.Fatal("the operator Service policies must not depend on a label the writer controls", doc)
 		}
 	}
-	if strings.Count(out, `authorizer.group("*").resource("*").check("*").allowed()`) != 4 {
-		t.Fatal("each broker policy must treat a cluster wide administrator as an admin")
+	if strings.Count(out, `authorizer.group("*").resource("*").check("*").allowed()`) != 6 {
+		t.Fatal("each broker policy, the key history policy and the namespace policy must treat a cluster wide administrator as an admin")
 	}
 	if strings.Contains(out, `request.userInfo.username.startsWith("system:serviceaccount:kube-system:")`) {
 		t.Fatal("the broker policies must not exempt every kube-system service account")
