@@ -203,14 +203,6 @@ func TestKeyHistoryIndexRepairAndGates(t *testing.T) {
 	rc.expect(brokerKeyRotationReason, "deleting only the index forgets nothing")
 	rc.history()
 
-	deniedRole, deniedBinding := secretReader()
-	denied := rotationFixture(t, nil, deniedRole, deniedBinding)
-	denied.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionFalse, Reason: proxyNamespaceDeniedReason}
-	denied.expect(brokerNamespaceRiskReason, "exposed")
-	if err := denied.c.Get(ctx, client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryName(denied.cluster)}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
-		t.Fatal("a proxy namespace that is not opted in records nothing", err)
-	}
-
 	t.Setenv(proxyOperatorNamespaceEnvKey, "")
 	if _, err := recordKeys(ctx, rc.c, rc.cluster, nil); err == nil || !strings.Contains(err.Error(), "POD_NAMESPACE is not set") {
 		t.Fatal("the history needs the operator namespace", err)
@@ -233,9 +225,83 @@ func TestKeyHistoryIndexReadFailure(t *testing.T) {
 	}}
 	role, binding := secretReader()
 	rc := rotationFixture(t, funcs, role, binding)
-	if condition := rc.sync(); condition.Status != metav1.ConditionUnknown || condition.Message != "boom" {
-		t.Fatal("a failed index write is not True", condition)
-	}
-	rc.expect(brokerNamespaceRiskReason, "the next reconcile adds the index entry")
+	rc.expect(brokerNamespaceRiskReason, "a failed index write does not change the result, the history is saved")
+	secret := &corev1.Secret{}
+	rc.do(rc.c.Get(context.Background(), client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryName(rc.cluster)}, secret))
+	rc.do(rc.c.Delete(context.Background(), binding))
+	rc.expect(brokerKeyRotationReason, "the saved history still requires a rotation, and the next check adds the index entry")
 	rc.history()
+}
+
+func (rc *rotationCase) optIn(allowed bool) {
+	rc.t.Helper()
+	ns := &corev1.Namespace{}
+	rc.do(rc.c.Get(context.Background(), client.ObjectKey{Name: "px"}, ns))
+	ns.Annotations = nil
+	reason := proxyNamespaceDeniedReason
+	if allowed {
+		ns.Annotations, reason = map[string]string{proxyForAnnotation: "tenant/demo"}, "ProxyNamespaceIsolated"
+	}
+	rc.do(rc.c.Update(context.Background(), ns))
+	status := metav1.ConditionFalse
+	if allowed {
+		status = metav1.ConditionTrue
+	}
+	rc.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: status, Reason: reason}
+}
+
+func TestKeyHistoryRecordsWhileTheProxyNamespaceIsNotOptedIn(t *testing.T) {
+	ctx := context.Background()
+	role, binding := secretReader()
+	rc := rotationFixture(t, nil, role, binding)
+	rc.optIn(false)
+	rc.expect(brokerNamespaceRiskReason, "exposed while the proxy namespace is not opted in")
+	if seen := rc.history(); len(seen) != 1 {
+		t.Fatal("the cluster namespace key is recorded whatever the proxy namespace state", seen)
+	}
+	rc.do(rc.c.Delete(ctx, binding))
+	rc.expect(brokerKeyRotationReason, "access removed while not opted in")
+	rc.optIn(true)
+	rc.expect(brokerKeyRotationReason, "opting in later keeps the rotation")
+	rc.setKey("tenant", "second")
+	rc.expect(brokerNamespaceCondition, "a new key ends it")
+}
+
+func TestKeyHistoryNeverReadsAnUnoptedProxyCopy(t *testing.T) {
+	reads := 0
+	funcs := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if key.Namespace == "px" && key.Name == "identity" {
+			reads++
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}}
+	rc := rotationFixture(t, funcs, identitySecret("px", "guess"))
+	rc.optIn(false)
+	rc.expect(brokerNamespaceCondition, "a same-named Secret in an unannotated namespace is never compared")
+	if reads != 0 {
+		t.Fatal("the unannotated copy must not be read", reads)
+	}
+	rc.optIn(true)
+	rc.expect(brokerKeyMismatchReason, "an opted-in copy is compared")
+	if reads == 0 {
+		t.Fatal("the opted-in copy is read")
+	}
+	wrapReconciler(t, rc.r, failOn(errors.New("boom"), "get", "Namespace"))
+	if _, err := rc.r.brokerNamespaceState(context.Background(), rc.cluster); err == nil {
+		t.Fatal("an unreadable proxy namespace fails the check")
+	}
+}
+
+func TestKeyHistoryChecksTheClusterAnnotation(t *testing.T) {
+	ctx := context.Background()
+	role, binding := secretReader()
+	rc := rotationFixture(t, nil, role, binding)
+	rc.expect(brokerNamespaceRiskReason, "exposed")
+	rc.do(rc.c.Delete(ctx, binding))
+	secret := &corev1.Secret{}
+	rc.do(rc.c.Get(ctx, client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryName(rc.cluster)}, secret))
+	secret.Annotations[proxyClusterLabel] = "tenant/other"
+	rc.do(rc.c.Update(ctx, secret))
+	rc.setKey("tenant", "second")
+	rc.expect(brokerHistoryDamagedReason, "a history that names another cluster is damaged")
 }

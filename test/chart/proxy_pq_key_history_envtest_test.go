@@ -20,9 +20,11 @@ package chart
 import (
 	"context"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -60,4 +62,19 @@ func TestOperatorKeyHistoryAdmission(t *testing.T) {
 	assertAdmitted(t, "a tenant writing another Secret", tenant.Create(ctx, secret(admissionNamespace, "app-config")))
 	assertAdmitted(t, "a history name in another namespace is not protected", tenant.Create(ctx, secret("other", "kafscale-key-history")))
 	assertAdmitted(t, "a cluster admin resetting a cluster history", p.c.Delete(ctx, live))
+
+	assertAdmitted(t, "the operator writing another cluster history", operator.Create(ctx, secret(admissionNamespace, "kafscale-key-history-def")))
+	controller := p.asPlain("system:serviceaccount:kube-system:namespace-controller")
+	kept := secret(admissionNamespace, "kafscale-key-history-def")
+	assertDeniedWith(t, "the namespace controller outside a namespace deletion", controller.Delete(ctx, kept.DeepCopy()), denial)
+	if err := p.c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: admissionNamespace}}); err != nil {
+		t.Fatal(err)
+	}
+	var last error
+	if err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		last = controller.Delete(ctx, kept.DeepCopy())
+		return last == nil, nil
+	}); err != nil {
+		t.Fatal("the namespace controller must delete the history while the namespace is deleted", last)
+	}
 }

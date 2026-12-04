@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -106,7 +107,7 @@ func readKeyHistory(ctx context.Context, c client.Reader, namespace string, clus
 	}
 	history.hmacKey = secret.Data[keyHistoryHMACEntry]
 	switch {
-	case len(history.hmacKey) < 32:
+	case secret.Annotations[proxyClusterLabel] != cluster.Namespace+"/"+cluster.Name || len(history.hmacKey) < 32:
 		history.state = historyDamaged
 	case string(secret.Data[keyHistoryFull]) == "true":
 		history.state = historyFull
@@ -193,10 +194,15 @@ func recordKeys(ctx context.Context, c client.Client, cluster *kafscalev1.Kafsca
 			}
 		}
 		history = current
-		if current.listed || current.state == historyEmpty || current.state == historyDamaged {
-			return nil
-		}
-		return indexKeyHistory(ctx, c, namespace, cluster)
+		return nil
 	})
-	return history, err
+	if err != nil || history.listed || history.state == historyEmpty || history.state == historyDamaged {
+		return history, err
+	}
+	if err := retry.OnError(retry.DefaultRetry, func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }, func() error {
+		return indexKeyHistory(ctx, c, namespace, cluster)
+	}); err != nil {
+		ctrl.LoggerFrom(ctx).Info("WARNING: the forwarding key history index could not be written; the history of this cluster is saved and the index is retried on the next check", "cluster", cluster.Namespace+"/"+cluster.Name, "error", err.Error())
+	}
+	return history, nil
 }

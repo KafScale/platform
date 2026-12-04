@@ -220,8 +220,14 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 		if key, err = identityKey(ctx, r.Client, cluster.Namespace, name); err != nil {
 			return condition, err
 		}
-		if proxyKey, err = identityKey(ctx, r.Client, proxyNamespace(cluster), name); err != nil {
+		allowed, err := r.proxyNamespaceAllowed(ctx, cluster)
+		if err != nil {
 			return condition, err
+		}
+		if allowed {
+			if proxyKey, err = identityKey(ctx, r.Client, proxyNamespace(cluster), name); err != nil {
+				return condition, err
+			}
 		}
 	}
 	proxy := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
@@ -230,13 +236,11 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 	if stored, ok := unsavedKeys.Load(pending); ok {
 		keys = stored.([][]byte)
 	}
-	if proxy == nil || proxy.Reason != proxyNamespaceDeniedReason {
-		if len(exposures) > 0 {
-			keys = appendKey(keys, key)
-		}
-		if proxy != nil && proxy.Reason == proxyNamespaceRiskReason {
-			keys = appendKey(keys, proxyKey)
-		}
+	if len(exposures) > 0 {
+		keys = appendKey(keys, key)
+	}
+	if proxy != nil && proxy.Reason == proxyNamespaceRiskReason {
+		keys = appendKey(keys, proxyKey)
 	}
 	history, err := recordKeys(ctx, r.Client, cluster, keys)
 	if err == nil && history.state != historyDamaged {
