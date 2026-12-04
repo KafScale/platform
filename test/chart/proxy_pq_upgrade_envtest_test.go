@@ -207,6 +207,56 @@ func managedBy(t *testing.T, p *pqCluster, name, manager string) bool {
 	return false
 }
 
+func TestProxyPQUpgradeHookFailsOnAnIncomparableCRD(t *testing.T) {
+	p := startPQCluster(t)
+	ctx := context.Background()
+	p.namespace(upgradeNamespace)
+	if out, err := helmUpgradeWith(t, p, previousChart(t), nil); err != nil {
+		t.Fatal("the 2.2.0 install must work", err, out)
+	}
+	crd := &unstructured.Unstructured{}
+	crd.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+	key := client.ObjectKey{Name: "kafscaleclusters.kafscale.io"}
+	editSpec := func(edit func(properties map[string]any)) {
+		t.Helper()
+		if err := p.c.Get(ctx, key, crd); err != nil {
+			t.Fatal(err)
+		}
+		versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+		for _, entry := range versions {
+			edit(entry.(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["spec"].(map[string]any)["properties"].(map[string]any))
+		}
+		_ = unstructured.SetNestedSlice(crd.Object, versions, "spec", "versions")
+		if err := p.c.Update(ctx, crd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	editSpec(func(properties map[string]any) { properties["custom"] = map[string]any{"type": "string"} })
+	hasField := func(field string) bool {
+		t.Helper()
+		if err := p.c.Get(ctx, key, crd); err != nil {
+			t.Fatal(err)
+		}
+		versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+		_, found, _ := unstructured.NestedMap(versions[0].(map[string]any), "schema", "openAPIV3Schema", "properties", "spec", "properties", field)
+		return found
+	}
+	err := operator.RunProxyTLSFloorJob(ctx, p.c, operator.FloorJobOptions{ApplyClusterCRD: true, Timeout: time.Minute})
+	if err == nil || !strings.Contains(err.Error(), "spec.proxy") || !strings.Contains(err.Error(), "remove the extra fields or versions, or add the missing fields") {
+		t.Fatal("a 2.2.0 CRD with a custom field must fail the hook with the remediation", err)
+	}
+	if hasField("proxy") || !hasField("custom") {
+		t.Fatal("a failed hook must leave the CRD as it was")
+	}
+	editSpec(func(properties map[string]any) { delete(properties, "custom") })
+	if err := operator.RunProxyTLSFloorJob(ctx, p.c, operator.FloorJobOptions{ApplyClusterCRD: true, Timeout: time.Minute}); err != nil {
+		t.Fatal("after the remediation the hook succeeds", err)
+	}
+	if !hasField("proxy") {
+		t.Fatal("the hook must add spec.proxy")
+	}
+}
+
 func assertNotDowngraded(t *testing.T, p *pqCluster) {
 	t.Helper()
 	ctx := context.Background()

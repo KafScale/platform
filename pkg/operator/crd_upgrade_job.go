@@ -18,6 +18,7 @@ package operator
 import (
 	"context"
 	_ "embed"
+	"fmt"
 	"strings"
 	"time"
 
@@ -57,13 +58,26 @@ func upgradeCRD(ctx context.Context, c client.Client, log logr.Logger, data []by
 	if err != nil {
 		return err
 	}
-	if newer := crdSchemaGaps(live.Object, desired.Object); len(newer) > 0 || crdSchemaVersion(live) > crdSchemaVersion(desired) {
-		log.Info("the served CRD is newer than this chart, so it is kept", "crd", desired.GetName(), "fields", strings.Join(newer, ", "))
+	missing := crdSchemaGaps(desired.Object, live.Object)
+	extra := crdSchemaGaps(live.Object, desired.Object)
+	stamped := crdSchemaVersion(live) > crdSchemaVersion(desired)
+	if len(missing) == 0 && (len(extra) > 0 || stamped) {
+		log.Info("the served CRD is newer than this chart, so it is kept", "crd", desired.GetName(), "fields", strings.Join(extra, ", "))
 		return nil
+	}
+	if len(missing) > 0 && (len(extra) > 0 || stamped) {
+		return fmt.Errorf("the served CRD %s has fields or versions this chart does not know (%s) and lacks fields this release needs (%s), so it can be neither kept nor replaced safely; remove the extra fields or versions, or add the missing fields, then run helm upgrade again", desired.GetName(), strings.Join(append(extra, crdSchemaStampNote(stamped)...), ", "), strings.Join(missing, ", "))
 	}
 	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(desired), client.FieldOwner(crdUpgradeFieldManager), client.ForceOwnership); err != nil {
 		return err
 	}
 	log.Info("applied the CRD", "crd", desired.GetName())
 	return waitCRDEstablished(ctx, c, desired.GetName(), timeout, false)
+}
+
+func crdSchemaStampNote(stamped bool) []string {
+	if stamped {
+		return []string{"a newer " + crdSchemaAnnotation}
+	}
+	return nil
 }
