@@ -239,6 +239,7 @@ func assertNotDowngraded(t *testing.T, p *pqCluster) {
 
 func TestProxyPQUpgradeWithTheGuardAndNoHooksWarns(t *testing.T) {
 	p := startPQCluster(t)
+	ctx := context.Background()
 	p.namespace(upgradeNamespace)
 	if out, err := helmUpgradeWith(t, p, previousChart(t), nil); err != nil {
 		t.Fatal("the 2.2.0 install must work", err, out)
@@ -249,6 +250,55 @@ func TestProxyPQUpgradeWithTheGuardAndNoHooksWarns(t *testing.T) {
 	if got := startupLog(p); !strings.Contains(got, "has no spec.lfsProxy.allowSharedNamespace, spec.lfsProxy.namespace, spec.proxy") {
 		t.Fatal("without the hook the CRD stays old and the operator warns", got)
 	}
+	guard := []string{"--set", "operator.proxyTLSFloorGuard.enabled=true"}
+	out, err := helmUpgradeWith(t, p, chartDir, nil, guard...)
+	if err == nil || !strings.Contains(out, "refers to the ClusterProxyTLSFloor kind, but the cluster does not serve it") || !strings.Contains(out, "kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance="+admissionRelease) {
+		t.Fatal("a hooked upgrade over policies without their floor kind must stop with the cleanup commands", err, out)
+	}
+	floorCRD := &unstructured.Unstructured{}
+	floorCRD.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+	if err := p.c.Get(ctx, client.ObjectKey{Name: "clusterproxytlsfloors.kafscale.io"}, floorCRD); !apierrors.IsNotFound(err) {
+		t.Fatal("the refused upgrade must not create the floor CRD", err)
+	}
+	for _, kind := range []string{"ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"} {
+		if err := p.c.DeleteAllOf(ctx, &unstructured.Unstructured{Object: map[string]any{"apiVersion": "admissionregistration.k8s.io/v1", "kind": kind}}, client.MatchingLabels{"app.kubernetes.io/instance": admissionRelease}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hook := p.runHookJob(t, admissionRelease+"-kafscale-proxy-tls-floor", runGuardHook)
+	if out, err := helmUpgradeWith(t, p, chartDir, nil, guard...); err != nil {
+		t.Fatal("after the cleanup a guard upgrade with hooks must succeed", err, out)
+	}
+	hook.ranCleanly(t)
+	if err := relabelService(ctx, p, "pq-kafscale-console"); err != nil {
+		t.Fatal("the new policies must resolve the floor kind at once", err)
+	}
+}
+
+func runGuardHook(ctx context.Context, c client.Client, args []string) error {
+	if len(args) == 0 || args[0] != "proxy-tls-floor" {
+		return fmt.Errorf("unexpected hook Job arguments %v", args)
+	}
+	opts, err := operator.ParseFloorJobArgs(args[1:])
+	if err != nil {
+		return err
+	}
+	if !opts.ApplyClusterCRD {
+		return fmt.Errorf("the guard hook must apply the KafScale CRDs %v", args)
+	}
+	return operator.RunProxyTLSFloorJob(ctx, c, opts)
+}
+
+func relabelService(ctx context.Context, p *pqCluster, name string) error {
+	svc := &corev1.Service{}
+	if err := p.c.Get(ctx, client.ObjectKey{Namespace: upgradeNamespace, Name: name}, svc); err != nil {
+		return err
+	}
+	if svc.Labels == nil {
+		svc.Labels = map[string]string{}
+	}
+	svc.Labels["kafscale.io/upgrade-check"] = "true"
+	return p.c.Update(ctx, svc)
 }
 
 func TestProxyPQUpgradeEnablesTheGuardAndTheCRDs(t *testing.T) {
@@ -259,19 +309,7 @@ func TestProxyPQUpgradeEnablesTheGuardAndTheCRDs(t *testing.T) {
 		t.Fatal("the 2.2.0 install must work", err, out)
 	}
 	guard := []string{"--set", "operator.proxyTLSFloorGuard.enabled=true"}
-	hook := p.runHookJob(t, admissionRelease+"-kafscale-proxy-tls-floor", func(ctx context.Context, c client.Client, args []string) error {
-		if len(args) == 0 || args[0] != "proxy-tls-floor" {
-			return fmt.Errorf("unexpected hook Job arguments %v", args)
-		}
-		opts, err := operator.ParseFloorJobArgs(args[1:])
-		if err != nil {
-			return err
-		}
-		if !opts.ApplyClusterCRD {
-			return fmt.Errorf("the guard hook must apply the KafScale CRDs %v", args)
-		}
-		return operator.RunProxyTLSFloorJob(ctx, c, opts)
-	})
+	hook := p.runHookJob(t, admissionRelease+"-kafscale-proxy-tls-floor", runGuardHook)
 	if out, err := helmUpgradeWith(t, p, chartDir, nil, guard...); err != nil {
 		t.Fatal("a guard upgrade with hooks must succeed", err, out)
 	}

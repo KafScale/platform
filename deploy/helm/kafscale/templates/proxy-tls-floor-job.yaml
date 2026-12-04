@@ -29,6 +29,13 @@
 {{- $helmFloor := and .Values.proxy.enabled $vapOK (or $pqSet $pqAllowDowngrade $floorExists) }}
 {{- $operatorGuard := and (dig "proxyTLSFloorGuard" "enabled" false .Values.operator) $vapOK }}
 {{- if or $helmFloor $operatorGuard }}
+{{- if not (.Capabilities.APIVersions.Has "kafscale.io/v1/ClusterProxyTLSFloor") }}
+{{- range $vap := dig "items" (list) (lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicy" "" "") }}
+{{- if and (eq (dig "metadata" "labels" "app.kubernetes.io/instance" "" $vap) $.Release.Name) (eq (dig "spec" "paramKind" "kind" "" $vap) "ClusterProxyTLSFloor") }}
+{{- fail (printf "the admission policy %s of release %s refers to the ClusterProxyTLSFloor kind, but the cluster does not serve it, because an earlier upgrade ran without the hook Job (for example with --no-hooks). Creating the floor CRD now would make the API server refuse writes in the guarded namespaces for about a minute. Delete the policies of this release, then run helm upgrade again with hooks: kubectl delete validatingadmissionpolicybinding -l app.kubernetes.io/instance=%s && kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance=%s" (dig "metadata" "name" "" $vap) $.Release.Name $.Release.Name $.Release.Name) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- $name := include "kafscale.proxyFloorJobName" . }}
 {{- $hook := "pre-install,pre-upgrade,post-install,post-upgrade" }}
 {{- $policy := "before-hook-creation,hook-succeeded,hook-failed" }}
