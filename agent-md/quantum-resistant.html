@@ -124,7 +124,7 @@ On 3 December 2026 we tested KafScale v2.2.0 with a Go 1.27.3 client and OpenSSL
 | Proxy, LFS HTTPS listener | same three cases | same three results |
 | SQL processor, pgwire after SSLRequest | same three cases | same three results |
 | Broker, console | not applicable | no TLS listener |
-| Outbound to the Cloudflare R2 S3 endpoint | default Go client | X25519MLKEM768 |
+| Outbound to the Cloudflare R2 S3 endpoint | default Go client | X25519MLKEM768 (seen again from the broker pods on 4 December 2026) |
 
 ## What is not covered
 
@@ -175,7 +175,7 @@ KafScale writes every segment, snapshot and Iceberg file to S3-compatible storag
 | Cloudflare R2 | Yes on the S3 API endpoint. We measured X25519MLKEM768. Cloudflare documents post-quantum key agreement for inbound TLS to its edge, including R2 public buckets, and does not name the S3 API endpoint | [Cloudflare PQC in products](https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-cloudflare-products/) and our test |
 | MinIO | X25519MLKEM768 since release RELEASE.2025-07-23T15-54-02Z, through the Go 1.24 default. Your build must be at least that new | [MinIO pull request 21435](https://github.com/minio/minio/pull/21435) |
 
-- **CNSA-grade key exchange to the object store is not available yet.** On 3 December 2026 neither AWS S3 nor the R2 S3 endpoint accepted a handshake that offered only SecP384r1MLKEM1024. R2 also refused SecP256r1MLKEM768. For now the best on this hop is X25519MLKEM768.
+- **CNSA-grade key exchange to the object store is not available yet.** On 3 December 2026 neither AWS S3 nor the R2 S3 endpoint accepted a handshake that offered only SecP384r1MLKEM1024. R2 also refused SecP256r1MLKEM768 and pure MLKEM1024. On 4 December 2026, in the v2.3.0 release QA on kind, a packet capture of the broker's own connections to R2 showed the ClientHello and ServerHello key share X25519MLKEM768, and OpenSSL 3.5.9 still got `handshake failure` from R2 for SecP384r1MLKEM1024 and MLKEM1024. For now the best on this hop is X25519MLKEM768.
 - **Use `https://`.** A plain `http://` endpoint, common for a local MinIO, has no key exchange to protect.
 - **Check which group you got.** For AWS, read `tlsDetails.keyExchange` in CloudTrail. For anything else, use [the check below](#check-the-group-yourself).
 
@@ -296,7 +296,7 @@ The last line is the point of this page. Key exchange is post-quantum, and the c
 
 1. Check the proxy logs and metrics for weak certificates and clients before you set a policy. The health port is 9094 by default and serves `/metrics`. Look for `msg="weak proxy TLS cryptography"` with `reason=classical_kex`, and do not raise the policy while `kafscale_proxy_tls_weak_total{reason="classical_kex"}` is still climbing, unless those clients are meant to be cut off. The exact strings and metric names are in [Logs and metrics](/kafka-authentication/#logs-and-metrics) and in Stage B of [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/).
 
-2. Set `proxy.tls.pq.requirePQ: true` in your Helm values, or `spec.proxy.tls.pq.requirePQ: true` on the cluster, then run `helm upgrade` or `kubectl apply`. The operator path also needs `operator.proxyTLSFloorGuard.enabled=true` if you want the floor guard. That enablement is one way. On an existing Helm install, apply the `KafscaleCluster` CRD first. The `ClusterProxyTLSFloor` CRD is installed by the hook Job:
+2. Set `proxy.tls.pq.requirePQ: true` in your Helm values, or `spec.proxy.tls.pq.requirePQ: true` on the cluster, then run `helm upgrade` or `kubectl apply`. The operator path also needs `operator.proxyTLSFloorGuard.enabled=true` if you want the floor guard. That enablement is one way. With the guard on, the operator applies a profile only when the proxy runs in its own namespace (`spec.lfsProxy.namespace`, annotated `kafscale.io/proxy-for`). A proxy in the cluster namespace, which is where every v2.2.0 proxy runs, stays without the profile and the cluster reports `ProxyNamespaceNotIsolated`. On an existing Helm install, apply the `KafscaleCluster` CRD first. The `ClusterProxyTLSFloor` CRD is installed by the hook Job:
 
    ```bash
    kubectl apply --server-side -f deploy/helm/kafscale/crds/kafscaleclusters.yaml

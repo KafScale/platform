@@ -406,7 +406,7 @@ SSL alert number 40
 Negotiated TLS1.3 group: <NULL>
 ```
 
-For `pq-strict`, only `-groups MLKEM1024` succeeds and prints `Negotiated TLS1.3 group: MLKEM1024`. We checked this behavior against a Go 1.27 test server that accepts one group, using the certificates from step 1. It shows how OpenSSL reacts. It is not output from KafScale.
+For `pq-strict`, only `-groups MLKEM1024` succeeds and prints `Negotiated TLS1.3 group: MLKEM1024`. We saw exactly this output from the KafScale v2.3.0 proxy on kind with OpenSSL 3.5.9, with P-384 certificates made as in step 1: under `hybrid-cnsa` only SecP384r1MLKEM1024 connected, under `pq-strict` only MLKEM1024, and every other group, including X25519 and X25519MLKEM768, got `SSL alert number 40` (`handshake_failure`). A client limited to TLS 1.2 gets `SSL alert number 70` (`protocol_version`).
 
 ### kcat
 
@@ -492,8 +492,10 @@ Expected output. The exact layout depends on your log format. The field names co
 msg="proxy TLS handshake" listener=kafka negotiated_group=SecP384r1MLKEM1024 pq=true tls_version="TLS 1.3" cipher_suite=TLS_AES_128_GCM_SHA256
 msg="weak proxy TLS cryptography" listener=kafka reason=weak_suite
 msg="weak proxy TLS cryptography" listener=kafka reason=classical_cert role=server detail="the leaf certificate key is not ML-DSA"
-msg="proxy TLS handshake rejected by the post-quantum policy" listener=kafka reason=classical_fallback client_groups=X25519 profile=hybrid-cnsa require_pq=true
+msg="proxy TLS handshake rejected by the post-quantum policy" listener=kafka reason=classical_fallback remote_addr=172.18.0.2:43642 client_groups=[X25519] profile=hybrid-cnsa require_pq=true
 ```
+
+A rejected handshake logs only that one line. There is no separate `client authentication failed` line for it.
 
 Handshake, rejection and most warning lines are rate limited to one per minute for each listener and reason, with a `suppressed` count. Use the counters for numbers, not the logs.
 
