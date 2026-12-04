@@ -124,6 +124,21 @@ var impersonatedResources = []string{"users", "groups", "serviceaccounts", "uids
 
 var boundResources = []string{"roles", "clusterroles"}
 
+var admissionResources = []string{"validatingadmissionpolicies", "validatingadmissionpolicybindings", "mutatingadmissionpolicies", "mutatingadmissionpolicybindings", "validatingwebhookconfigurations", "mutatingwebhookconfigurations", "clusterproxytlsfloors"}
+
+var riskyGrants = []struct {
+	verbs, resources []string
+}{
+	{[]string{"bind", "escalate"}, boundResources},
+	{[]string{"create", "update", "patch"}, riskyWriteResources},
+	{[]string{"get", "list", "watch"}, []string{"secrets"}},
+	{[]string{"get"}, []string{"pods/exec", "pods/attach"}},
+	{[]string{"get", "create"}, []string{"nodes/proxy"}},
+	{[]string{"create", "update", "patch", "delete", "deletecollection"}, admissionResources},
+	{[]string{"update", "patch"}, []string{"certificatesigningrequests/approval"}},
+	{[]string{"approve"}, []string{"signers"}},
+}
+
 func ruleCovers(rule rbacv1.PolicyRule, resources []string) bool {
 	for _, resource := range resources {
 		if ruleResource(rule.Resources, resource) {
@@ -134,19 +149,27 @@ func ruleCovers(rule rbacv1.PolicyRule, resources []string) bool {
 }
 
 func riskyRule(rule rbacv1.PolicyRule) bool {
+	if contains(rule.Verbs, "*") {
+		return true
+	}
 	if ruleVerb(rule.Verbs, "impersonate") && (ruleCovers(rule, impersonatedResources) || slices.ContainsFunc(rule.Resources, func(resource string) bool { return strings.HasPrefix(resource, "userextras/") })) {
 		return true
 	}
-	if ruleVerb(rule.Verbs, "bind", "escalate") && ruleCovers(rule, boundResources) {
-		return true
+	for _, grant := range riskyGrants {
+		if ruleVerb(rule.Verbs, grant.verbs...) && ruleCovers(rule, grant.resources) {
+			return true
+		}
 	}
-	if ruleVerb(rule.Verbs, "create", "update", "patch") && ruleCovers(rule, riskyWriteResources) {
-		return true
+	return false
+}
+
+func grantsEverything(rules []rbacv1.PolicyRule) bool {
+	for _, rule := range rules {
+		if contains(rule.APIGroups, "*") && contains(rule.Resources, "*") && contains(rule.Verbs, "*") && len(rule.ResourceNames) == 0 {
+			return true
+		}
 	}
-	if ruleVerb(rule.Verbs, "get", "list", "watch") && ruleResource(rule.Resources, "secrets") {
-		return true
-	}
-	return ruleVerb(rule.Verbs, "get") && (ruleResource(rule.Resources, "pods/exec") || ruleResource(rule.Resources, "pods/attach"))
+	return false
 }
 
 func bindingRisks(ctx context.Context, c client.Reader, scope IsolationScope) ([]string, error) {
@@ -179,6 +202,9 @@ func bindingRisks(ctx context.Context, c client.Reader, scope IsolationScope) ([
 		rules, err := roleRules(ctx, c, scope.Namespace, b.ref)
 		if err != nil {
 			return nil, err
+		}
+		if b.clusterWide && grantsEverything(rules) {
+			continue
 		}
 		risky := b.ref.Name == "cluster-admin"
 		for _, rule := range rules {

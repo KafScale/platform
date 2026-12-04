@@ -108,7 +108,18 @@ func TestProxyPQHookServiceAccountRights(t *testing.T) {
 	rightsOnly := p.asUser("rights-only")
 	live = p.floor()
 	live.SetAnnotations(map[string]string{"x": "y"})
-	assertDenied(t, "a user with floor rights that is not a writer", rightsOnly.Update(ctx, live))
+	assertDeniedWith(t, "a user with floor rights that is not a writer", rightsOnly.Update(ctx, live), "a cluster admin and proxy.guard.trustedSubjects may write")
+
+	p.bindClusterRole("kubeadm:cluster-admins", "cluster-admin", "Group", "kubeadm:cluster-admins")
+	kubeadmAdmin := p.asConfig(p.memberConfig("kubernetes-admin", "kubeadm:cluster-admins", "system:authenticated"))
+	live = p.floor()
+	annotations := live.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[allowAnnotation] = "true"
+	live.SetAnnotations(annotations)
+	assertAdmitted(t, "the kubeadm cluster admin annotating the Helm floor", kubeadmAdmin.Update(ctx, live))
 }
 
 func (p *pqCluster) asUser(name string) client.Client {

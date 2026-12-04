@@ -250,7 +250,7 @@ func TestOperatorProxyPQBrokerNamespace(t *testing.T) {
 
 	p.bindClusterRole("kubeadm:cluster-admins", "cluster-admin", "Group", "kubeadm:cluster-admins")
 	opsRole := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "rules": []any{
-		map[string]any{"apiGroups": []any{"", "apps", "networking.k8s.io"}, "resources": []any{"*"}, "verbs": []any{"*"}},
+		map[string]any{"apiGroups": []any{"", "apps", "networking.k8s.io"}, "resources": []any{"pods", "pods/exec", "pods/attach", "pods/portforward", "statefulsets", "networkpolicies"}, "verbs": []any{"*"}},
 	}}}
 	opsRole.SetName("workload-operator")
 	if err := p.c.Create(ctx, opsRole); err != nil {
@@ -270,11 +270,11 @@ func TestOperatorProxyPQBrokerNamespace(t *testing.T) {
 	assertDeniedWith(t, "a cluster wide workload operator restarting the broker StatefulSet", p.asConfig(p.memberConfig("ops-lead")).Update(ctx, restart(restarted.DeepCopy(), "2026-12-04T11:30:00Z")), brokerSTSDenial)
 	assertAdmitted(t, "the kubeadm cluster admin restarting the broker StatefulSet", clusterAdmin.Update(ctx, restart(restarted.DeepCopy(), "2026-12-04T12:00:00Z")))
 	opsLead := p.memberConfig("ops-lead", "system:authenticated")
-	assertDeniedWith(t, "a cluster wide namespace admin creating a key Pod", p.asConfig(opsLead).Create(ctx, barePod(clusterNS, "ops-key", nil, keyVolume("identity"))), brokerDenial)
+	assertDeniedWith(t, "a cluster wide workload operator creating a key Pod", p.asConfig(opsLead).Create(ctx, barePod(clusterNS, "ops-key", nil, keyVolume("identity"))), brokerDenial)
 	for _, sub := range []string{"exec", "attach", "portforward"} {
 		if err := p.connectWith(kubeadmAdmin, clusterNS, "demo-broker-0", sub); err != nil && policyDenied(err) {
 			t.Fatal("the kubeadm cluster admin "+sub+" must pass admission", err)
 		}
-		assertDeniedWith(t, "a cluster wide namespace admin "+sub+" into a broker Pod", p.connectWith(opsLead, clusterNS, "demo-broker-0", sub), brokerExecDenial)
+		assertDeniedWith(t, "a cluster wide workload operator "+sub+" into a broker Pod", p.connectWith(opsLead, clusterNS, "demo-broker-0", sub), brokerExecDenial)
 	}
 }
