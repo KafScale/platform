@@ -971,6 +971,7 @@ button {
 
 .guard-card.guard-off,
 .guard-card.guard-unknown,
+.guard-card.guard-no_cluster,
 .guard-cluster.guard-off {
   border-color: #6b7280;
 }
@@ -997,7 +998,8 @@ button {
 }
 
 .guard-off .guard-headline,
-.guard-unknown .guard-headline {
+.guard-unknown .guard-headline,
+.guard-no_cluster .guard-headline {
   color: #9ca3af;
 }
 

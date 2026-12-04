@@ -124,7 +124,11 @@ func NewMux(opts ServerOptions) (http.Handler, error) {
 	if logger == nil {
 		logger = log.Default()
 	}
-	handlers := &consoleHandlers{store: opts.Store, metrics: opts.Metrics, s3Namespace: strings.TrimSpace(opts.S3Namespace), guard: opts.Guard, logger: logger}
+	guard := opts.Guard
+	if guard.Clusters != nil {
+		guard.Clusters = newGuardListCache(guard.Clusters, time.Now)
+	}
+	handlers := &consoleHandlers{store: opts.Store, metrics: opts.Metrics, s3Namespace: strings.TrimSpace(opts.S3Namespace), guard: guard, logger: logger}
 	mux.HandleFunc("/ui/api/auth/config", auth.handleConfig)
 	mux.HandleFunc("/ui/api/auth/session", auth.handleSession)
 	mux.HandleFunc("/ui/api/auth/login", auth.handleLogin)

@@ -17,6 +17,7 @@ package console
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
@@ -26,7 +27,37 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-const guardListTimeout = 10 * time.Second
+const (
+	guardListTimeout = 10 * time.Second
+	guardCacheTTL    = 5 * time.Second
+)
+
+type guardListCache struct {
+	lister   GuardClusterLister
+	now      func() time.Time
+	mu       sync.Mutex
+	valid    bool
+	at       time.Time
+	clusters []kafscalev1.KafscaleCluster
+}
+
+func newGuardListCache(lister GuardClusterLister, now func() time.Time) *guardListCache {
+	return &guardListCache{lister: lister, now: now}
+}
+
+func (c *guardListCache) ListClusters(ctx context.Context) ([]kafscalev1.KafscaleCluster, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.valid && c.now().Sub(c.at) < guardCacheTTL {
+		return c.clusters, nil
+	}
+	clusters, err := c.lister.ListClusters(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.clusters, c.at, c.valid = clusters, c.now(), true
+	return clusters, nil
+}
 
 type kubeGuardLister struct {
 	client rest.Interface

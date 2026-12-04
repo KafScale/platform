@@ -342,7 +342,7 @@ function links(node) {
 }
 
 function guardState(state, overrides = {}) {
-  const headlines = { off: 'Not quantum protected', protected: 'Protected', on_no_policy: 'On, no policy', degraded: 'Degraded', at_risk: 'At risk' };
+  const headlines = { off: 'Not quantum protected', protected: 'Protected', on_no_policy: 'On, no policy', degraded: 'Degraded', at_risk: 'At risk', no_cluster: 'No cluster found' };
   return {
     available: true, guard_enabled: state !== 'off', state, headline: headlines[state], summary: `summary of ${state}`,
     since: hoursAgo(3), docs_url: 'https://github.com/KafScale/platform/blob/main/docs/x.md#fix', clusters: [], ...overrides,
@@ -361,11 +361,11 @@ test('the guard duration reads in plain words', () => {
   assert.match(context.formatGuardDuration(new Date(Date.now() - 7200 * 1000).toISOString()), /^2 hours$/);
 });
 
-for (const [state, fix] of [['off', 'Upgrade guide'], ['on_no_policy', 'Upgrade guide'], ['degraded', 'How to fix'], ['at_risk', 'How to fix'], ['protected', null]]) {
+for (const [state, fix] of [['off', 'Upgrade guide'], ['on_no_policy', 'Upgrade guide'], ['degraded', 'How to fix'], ['at_risk', 'How to fix'], ['protected', null], ['no_cluster', null]]) {
   test(`the ${state} card shows its headline, how long it lasted and the right links`, () => {
     const page = app(() => status(false));
     const card = page.get('card');
-    const guard = guardState(state, state === 'protected' ? { docs_url: '' } : {});
+    const guard = guardState(state, state === 'protected' || state === 'no_cluster' ? { docs_url: '' } : {});
     page.context.fillGuardCard(card, guard);
     assert.ok(card.classList.contains(`guard-${state}`));
     const shown = texts(card);
@@ -481,8 +481,10 @@ test('the Guard tab says when the guard is off, empty, loading or unavailable', 
   assert.ok(texts(overview).includes('Guard is not enabled.'));
   assert.ok(texts(overview).includes('No KafscaleCluster was found.'));
   assert.equal(links(overview).length, 0);
-  page.context.renderGuardOverview(guardState('on_no_policy', { clusters: [] }));
+  page.context.renderGuardOverview(guardState('no_cluster', { clusters: [], docs_url: '', summary: 'No KafscaleCluster was found.' }));
   assert.ok(!texts(overview).includes('Guard is not enabled.'));
+  assert.ok(texts(overview).includes('No KafscaleCluster was found.'));
+  assert.equal(links(overview).length, 0);
   page.context.renderGuardOverview(null);
   assert.deepEqual(texts(overview), ['Loading the guard status.']);
   page.context.renderGuardOverview({ available: false, clusters: [] });

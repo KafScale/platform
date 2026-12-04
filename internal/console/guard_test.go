@@ -20,10 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -150,7 +152,9 @@ func TestGuardStates(t *testing.T) {
 		{"protected without a CRD condition", true, dropCondition(healthyConditions(), guardCRDCondition), "hybrid-cnsa", true, dedicated, guardStateProtected, "", time.Hour},
 		{"no policy", true, []metav1.Condition{guardCondition(guardPolicyCondition, metav1.ConditionFalse, guardAppliedReason, time.Minute), guardCondition(guardCRDCondition, metav1.ConditionTrue, guardCRDCondition, time.Hour)}, "", true, dedicated, guardStateNoPolicy, "", time.Minute},
 		{"no policy and no conditions", true, nil, "", false, "", guardStateNoPolicy, "", 0},
-		{"policy but no proxy", true, healthyConditions(), "hybrid-cnsa", false, dedicated, guardStateNoPolicy, "", time.Hour},
+		{"policy but no proxy", true, dropCondition(dropCondition(healthyConditions(), guardProxyCondition), guardBrokerCondition), "hybrid-cnsa", false, dedicated, guardStateNoPolicy, "", 3 * time.Hour},
+		{"a policy kept by the floor is in force", true, healthyConditions(), "", true, dedicated, guardStateProtected, "", time.Hour},
+		{"a policy kept by the floor needs every check", true, dropCondition(healthyConditions(), guardBrokerCondition), "", true, dedicated, guardStateDegraded, guardPendingReason, 0},
 		{"proxy check missing", true, dropCondition(healthyConditions(), guardProxyCondition), "hybrid-cnsa", true, dedicated, guardStateDegraded, guardPendingReason, 0},
 		{"policy check missing", true, dropCondition(healthyConditions(), guardPolicyCondition), "hybrid-cnsa", true, dedicated, guardStateDegraded, guardPendingReason, 0},
 		{"broker check missing with a dedicated namespace", true, dropCondition(healthyConditions(), guardBrokerCondition), "hybrid-cnsa", true, dedicated, guardStateDegraded, guardPendingReason, 0},
@@ -204,7 +208,7 @@ func TestGuardChecksCarryMessagesOnlyWhenNotTrue(t *testing.T) {
 	if got.Policy.Profile != "hybrid-cnsa" {
 		t.Fatal(got.Policy)
 	}
-	fallback := guardCheckFor(guardCondition(guardBrokerCondition, metav1.ConditionFalse, "SomethingNew", 0))
+	fallback := guardCheckFor(guardCondition(guardBrokerCondition, metav1.ConditionFalse, "SomethingNew", 0), 0)
 	if fallback.Summary != "The operator reports SomethingNew." || fallback.DocsURL != guardDocsIsolate {
 		t.Fatalf("%+v", fallback)
 	}
@@ -236,11 +240,18 @@ func TestGuardOverviewPicksTheWorstCluster(t *testing.T) {
 	if got := guardOverview(true, []kafscalev1.KafscaleCluster{*good}); got.State != guardStateProtected || got.Headline != "Protected" {
 		t.Fatalf("%+v", got)
 	}
-	if got := guardOverview(false, []kafscalev1.KafscaleCluster{*good, *red}); got.State != guardStateOff || got.GuardEnabled {
+	if got := guardOverview(false, []kafscalev1.KafscaleCluster{*good, *red}); got.State != guardStateAtRisk || !got.GuardEnabled || got.Cluster != "tenant/d-red" {
+		t.Fatalf("a guard condition shows the guard is on even when the flag is off: %+v", got)
+	}
+	if got := guardOverview(false, []kafscalev1.KafscaleCluster{*noPolicy}); got.State != guardStateOff || got.GuardEnabled {
 		t.Fatalf("%+v", got)
 	}
+	crdOnly := guardFixture([]metav1.Condition{guardCondition(guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", time.Hour), guardCondition(guardPolicyCondition, metav1.ConditionFalse, guardAppliedReason, time.Hour)}, "", true, "")
+	if got := guardOverview(false, []kafscalev1.KafscaleCluster{*crdOnly}); got.State != guardStateOff {
+		t.Fatalf("the CRD and policy conditions are set with the guard off too: %+v", got)
+	}
 	empty := guardOverview(true, nil)
-	if empty.State != guardStateNoPolicy || empty.Reason != guardNoClustersReason || empty.Headline != "On, no policy" || empty.Clusters == nil {
+	if empty.State != guardStateNoCluster || empty.Reason != guardNoClustersReason || empty.Headline != "No cluster found" || empty.Clusters == nil || empty.DocsURL != "" {
 		t.Fatalf("%+v", empty)
 	}
 	if off := guardOverview(false, nil); off.State != guardStateOff || off.Headline != "Not quantum protected" || off.DocsURL == "" {
@@ -283,7 +294,13 @@ func guardCall(t *testing.T, opts ServerOptions, method string, login bool) *htt
 
 func TestGuardHandler(t *testing.T) {
 	var logs bytes.Buffer
-	red := guardFixture(replaceCondition(healthyConditions(), guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyHistoryDamaged", time.Minute)), "hybrid-cnsa", true, "tenant-proxy")
+	damaged := guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyHistoryDamaged", time.Minute)
+	damaged.Message = "the forwarding key history kafscale-key-history-0a1b2c3d4e5f6a7b8c9d of this cluster in the operator namespace is missing or damaged, so the operator cannot tell whether the current key was exposed; an administrator must rotate the forwarding key and reset the history"
+	red := guardFixture(replaceCondition(healthyConditions(), damaged), "hybrid-cnsa", true, "tenant-proxy")
+	full := guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyHistoryFull", time.Minute)
+	full.Message = "the forwarding key history kafscale-key-history-0a1b2c3d4e5f6a7b8c9d of this cluster holds more than 32 exposed keys; an administrator must rotate the forwarding key and reset the history"
+	fullCluster := guardFixture(replaceCondition(healthyConditions(), full), "hybrid-cnsa", true, "tenant-proxy")
+	fullCluster.Name = "full"
 	t.Run("methods other than GET", func(t *testing.T) {
 		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 			if resp := guardCall(t, ServerOptions{Guard: GuardOptions{Enabled: true, Clusters: fakeLister{}}}, method, true); resp.StatusCode != http.StatusMethodNotAllowed {
@@ -311,7 +328,7 @@ func TestGuardHandler(t *testing.T) {
 		}
 	})
 	t.Run("overview", func(t *testing.T) {
-		resp := guardCall(t, ServerOptions{Guard: GuardOptions{Enabled: true, Clusters: fakeLister{clusters: []kafscalev1.KafscaleCluster{*red}}}}, http.MethodGet, true)
+		resp := guardCall(t, ServerOptions{Guard: GuardOptions{Enabled: true, Clusters: fakeLister{clusters: []kafscalev1.KafscaleCluster{*red, *fullCluster}}}}, http.MethodGet, true)
 		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" {
 			t.Fatal(resp.StatusCode, resp.Header)
 		}
@@ -320,11 +337,14 @@ func TestGuardHandler(t *testing.T) {
 		if err := json.Unmarshal(raw, &got); err != nil {
 			t.Fatal(err)
 		}
-		if !got.Available || got.State != guardStateAtRisk || got.Reason != "ForwardingKeyHistoryDamaged" || got.Cluster != "tenant/demo" || len(got.Clusters) != 1 || len(got.Clusters[0].Checks) != 4 {
+		if !got.Available || got.State != guardStateAtRisk || got.Reason != "ForwardingKeyHistoryDamaged" || got.Cluster != "tenant/demo" || len(got.Clusters) != 2 || len(got.Clusters[0].Checks) != 4 || got.Clusters[0].Checks[0].Message != damaged.Message || got.Clusters[1].Checks[0].Message != full.Message {
 			t.Fatalf("%+v", got)
 		}
 		body := strings.ToLower(string(raw))
-		for _, word := range []string{"fingerprint", "hmac", "kafscale-key-history", "\"data\"", "secretref", "password"} {
+		if keyLike := regexp.MustCompile(`[0-9a-f]{32,}|[a-z0-9+/]{60,}={0,2}`); keyLike.MatchString(body) {
+			t.Fatalf("the response must not hold key data or a fingerprint: %s", keyLike.FindString(body))
+		}
+		for _, word := range []string{"fingerprint", "hmac-key", "\"data\"", "\"key\""} {
 			if strings.Contains(body, word) {
 				t.Fatalf("the response must not mention %q: %s", word, body)
 			}
@@ -366,5 +386,107 @@ func TestKubeGuardLister(t *testing.T) {
 	}
 	if _, err := NewKubeGuardLister(&rest.Config{Host: "://bad"}); err == nil {
 		t.Fatal("a bad host is an error")
+	}
+}
+
+func TestGuardStaleConditionsArePending(t *testing.T) {
+	stale := healthyConditions()
+	for i := range stale {
+		stale[i].ObservedGeneration = 3
+	}
+	cluster := guardFixture(stale, "hybrid-cnsa", true, "tenant-proxy")
+	cluster.Generation = 3
+	if got := guardClusterFor(true, cluster); got.State != guardStateProtected {
+		t.Fatalf("current conditions: %+v", got)
+	}
+	cluster.Generation = 4
+	got := guardClusterFor(true, cluster)
+	if got.State != guardStateDegraded || got.Reason != guardPendingReason || got.Since != "" || got.DocsURL == "" || !got.Checks[0].Pending || got.Checks[0].Severity != guardStateDegraded {
+		t.Fatalf("a check of an older generation is pending: %+v", got)
+	}
+	cluster.Status.Conditions = replaceCondition(stale, guardCondition(guardProxyCondition, metav1.ConditionFalse, "ProxyNamespaceNotIsolated", time.Minute))
+	if got := guardClusterFor(true, cluster); got.State != guardStateAtRisk || got.Reason != "ProxyNamespaceNotIsolated" {
+		t.Fatalf("a stale check never hides a risk: %+v", got)
+	}
+}
+
+func TestGuardProxyDisabledSummary(t *testing.T) {
+	got := guardClusterFor(true, guardFixture(nil, "hybrid-cnsa", false, ""))
+	if got.State != guardStateNoPolicy || got.Summary != "The proxy is not enabled, so no policy is in force." {
+		t.Fatalf("%+v", got)
+	}
+	if got := guardClusterFor(true, guardFixture(nil, "", true, "")); got.Summary == "The proxy is not enabled, so no policy is in force." {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestGuardProfileIsTrimmed(t *testing.T) {
+	got := guardClusterFor(true, guardFixture(dropCondition(healthyConditions(), guardProxyCondition), "  ", true, "tenant-proxy"))
+	if got.State != guardStateNoPolicy || got.Policy.Profile != "" {
+		t.Fatalf("a blank profile is no policy: %+v", got)
+	}
+	if got := guardClusterFor(true, guardFixture(healthyConditions(), " hybrid-cnsa ", true, "tenant-proxy")); got.Policy.Profile != "hybrid-cnsa" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestGuardMessagesAreCapped(t *testing.T) {
+	long := guardCondition(guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", 0)
+	long.Message = strings.Repeat("ü", 600)
+	got := guardCheckFor(long, 0)
+	if len([]rune(got.Message)) != guardMessageLimit || !strings.HasSuffix(got.Message, "...") {
+		t.Fatal(len([]rune(got.Message)))
+	}
+	short := strings.Repeat("a", guardMessageLimit)
+	if guardMessage(short) != short {
+		t.Fatal("a message at the limit is kept")
+	}
+}
+
+type countingLister struct {
+	calls int
+	err   error
+}
+
+func (c *countingLister) ListClusters(context.Context) ([]kafscalev1.KafscaleCluster, error) {
+	c.calls++
+	if c.err != nil {
+		return nil, c.err
+	}
+	return []kafscalev1.KafscaleCluster{{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprint(c.calls)}}}, nil
+}
+
+func TestGuardListCache(t *testing.T) {
+	now := guardEpoch
+	source := &countingLister{}
+	cache := newGuardListCache(source, func() time.Time { return now })
+	ctx := context.Background()
+	list := func() string {
+		t.Helper()
+		clusters, err := cache.ListClusters(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return clusters[0].Name
+	}
+	first, second := list(), list()
+	if first != "1" || second != "1" {
+		t.Fatal("a second list within the cache time is served from the cache")
+	}
+	now = now.Add(guardCacheTTL - time.Millisecond)
+	if list() != "1" || source.calls != 1 {
+		t.Fatal(source.calls)
+	}
+	now = now.Add(time.Millisecond)
+	if list() != "2" {
+		t.Fatal("the cache expires after 5 seconds")
+	}
+	source.err = errors.New("down")
+	now = now.Add(guardCacheTTL)
+	if _, err := cache.ListClusters(ctx); err == nil {
+		t.Fatal("an error is returned")
+	}
+	if _, err := cache.ListClusters(ctx); err == nil || source.calls != 4 {
+		t.Fatal("an error is not cached", source.calls)
 	}
 }
