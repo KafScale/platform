@@ -208,9 +208,9 @@ func TestOperatorProxyPQBrokerNamespace(t *testing.T) {
 
 	jobs := p.asPlain(jobControllerUser)
 	assertDeniedWith(t, "the Job controller creating a key Pod", jobs.Create(ctx, ownedBy(barePod(clusterNS, "job-key", map[string]string{"app": "job"}, keyVolume("identity")), "Job", "load")), brokerDenial)
-	assertDeniedWith(t, "the Job controller updating a broker Pod", jobs.Update(ctx, relabelled.DeepCopy()), brokerDenial)
+	assertDeniedWith(t, "the Job controller updating a broker Pod", jobs.Update(ctx, p.get(podGVK, clusterNS, "demo-broker-0")), brokerDenial)
 	assertDeniedWith(t, "the Job controller writing a NetworkPolicy that selects brokers", jobs.Create(ctx, brokerNetworkPolicy(clusterNS, "job-open", brokers)), brokerNPDenial)
-	assertDeniedWith(t, "the Job controller updating the broker StatefulSet", jobs.Update(ctx, sts.DeepCopy()), brokerSTSDenial)
+	assertDeniedWith(t, "the Job controller updating the broker StatefulSet", jobs.Update(ctx, p.get(brokerStatefulSet(clusterNS, "demo-broker").GroupVersionKind(), clusterNS, "demo-broker")), brokerSTSDenial)
 
 	for _, sub := range []string{"exec", "attach", "portforward"} {
 		assertDeniedWith(t, "a tenant "+sub+" into a broker Pod", p.connectAs(tenantUser, clusterNS, "demo-broker-0", sub), brokerExecDenial)
