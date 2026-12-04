@@ -26,7 +26,8 @@
         {{ breadcrumb_items | strip_newlines }}
       ]
     }{% if page.schema %},
-    {{ page.schema | jsonify }}{% endif %}
+    {{ page.schema | jsonify }}{% endif %}{% for extra in page.schema_extra %},
+    {{ extra | jsonify }}{% endfor %}
   ]
 }
 </script>
