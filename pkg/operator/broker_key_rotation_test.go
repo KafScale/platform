@@ -45,7 +45,13 @@ func rotationFixture(t *testing.T, funcs *interceptor.Funcs, objs ...client.Obje
 	t.Setenv(proxyOperatorNamespaceEnvKey, historyNamespace)
 	cluster, ns := gateCluster("px")
 	cluster.Status.Conditions = []metav1.Condition{{Type: proxyNamespaceCondition, Status: metav1.ConditionTrue, Reason: "ProxyNamespaceIsolated"}}
-	c, _, r := plainReconciler(t, cluster, funcs, append([]client.Object{ns, identitySecret("tenant", "first")}, objs...)...)
+	base := []client.Object{ns, identitySecret("tenant", "first"), identitySecret("px", "first")}
+	for _, obj := range objs {
+		if obj.GetNamespace() == "px" && obj.GetName() == "identity" {
+			base = base[:2]
+		}
+	}
+	c, _, r := plainReconciler(t, cluster, funcs, append(base, objs...)...)
 	return &rotationCase{t: t, c: c, r: r, cluster: cluster}
 }
 
@@ -95,6 +101,12 @@ func (rc *rotationCase) setKey(namespace, key string) {
 	}
 }
 
+func (rc *rotationCase) rotate(key string) {
+	rc.t.Helper()
+	rc.setKey("tenant", key)
+	rc.setKey("px", key)
+}
+
 func (rc *rotationCase) do(err error) {
 	rc.t.Helper()
 	if err != nil {
@@ -141,7 +153,7 @@ func TestBrokerNamespaceRequiresKeyRotationAfterExposure(t *testing.T) {
 	secret.Data["other"] = []byte("unrelated")
 	rc.do(rc.c.Update(ctx, secret))
 	rc.expect(brokerKeyRotationReason, "metadata or another entry is not a rotation")
-	rc.setKey("tenant", "second")
+	rc.rotate("second")
 	if after := rc.expect(brokerPolicyRiskReason, "a new key ends the rotation and leaves the policy finding"); strings.Contains(after.Message, "new key") {
 		t.Fatal(after)
 	}
@@ -172,11 +184,11 @@ func TestBrokerNamespaceRotationSurvivesDeletingAndRestoringTheKey(t *testing.T)
 	}
 	rc.do(rc.c.Create(ctx, identitySecret("tenant", "first")))
 	rc.expect(brokerKeyRotationReason, "restoring the exposed key is not a rotation")
-	rc.setKey("tenant", "second")
+	rc.rotate("second")
 	rc.expect(brokerNamespaceCondition, "a new key ends the rotation")
-	rc.setKey("tenant", "first")
+	rc.rotate("first")
 	rc.expect(brokerKeyRotationReason, "restoring an older exposed key after a rotation is flagged again")
-	rc.setKey("tenant", "second")
+	rc.rotate("second")
 	rc.expect(brokerNamespaceCondition, "the new key again")
 	binding.ResourceVersion = ""
 	rc.do(rc.c.Create(ctx, binding))
@@ -186,7 +198,7 @@ func TestBrokerNamespaceRotationSurvivesDeletingAndRestoringTheKey(t *testing.T)
 	}
 	rc.do(rc.c.Delete(ctx, binding))
 	rc.expect(brokerKeyRotationReason, "the second key must be rotated too")
-	rc.setKey("tenant", "first")
+	rc.rotate("first")
 	rc.expect(brokerKeyRotationReason, "and the first key stays flagged")
 }
 
@@ -279,7 +291,7 @@ func TestBrokerNamespaceRecordsAProxyNamespaceExposure(t *testing.T) {
 	rc.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionTrue, Reason: "ProxyNamespaceIsolated"}
 	rc.expect(brokerKeyRotationReason, "the proxy copy stays exposed after access is removed")
 	rc.setKey("tenant", "second")
-	if mismatch := rc.expect(brokerKeyMismatchReason, "only one copy is rotated"); !strings.Contains(mismatch.Message, "namespace px holds a different key") {
+	if mismatch := rc.expect(brokerKeyMismatchReason, "only one copy is rotated"); !strings.Contains(mismatch.Message, "holds a different key than the one in tenant") {
 		t.Fatal(mismatch)
 	}
 	rc.setKey("px", "second")

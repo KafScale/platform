@@ -215,38 +215,47 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 	if err != nil {
 		return condition, err
 	}
+	proxy := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
+	proxyExposed := proxy != nil && proxy.Reason == proxyNamespaceRiskReason
+	pendingKey := unsavedKeysKey{owner: r, cluster: cluster.Namespace + "/" + cluster.Name}
+	var pending pendingKeys
+	if stored, ok := unsavedKeys.Load(pendingKey); ok {
+		pending = stored.(pendingKeys)
+	}
+	fail := func(err error) (metav1.Condition, error) {
+		pending.recheck = pending.recheck || len(exposures) > 0 || proxyExposed
+		if !pending.empty() {
+			unsavedKeys.Store(pendingKey, pending)
+		}
+		return condition, err
+	}
 	var key, proxyKey []byte
+	allowed := false
 	if name := cluster.Spec.Security.IdentitySecretRef; name != "" {
 		if key, err = identityKey(ctx, r.Client, cluster.Namespace, name); err != nil {
-			return condition, err
+			return fail(err)
 		}
-		allowed, err := r.proxyNamespaceAllowed(ctx, cluster)
-		if err != nil {
-			return condition, err
+		if len(exposures) > 0 || pending.recheck {
+			pending.add(key)
+		}
+		if allowed, err = r.proxyNamespaceAllowed(ctx, cluster); err != nil {
+			return fail(err)
 		}
 		if allowed {
 			if proxyKey, err = identityKey(ctx, r.Client, proxyNamespace(cluster), name); err != nil {
-				return condition, err
+				return fail(err)
 			}
 		}
 	}
-	proxy := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
-	pending := unsavedKeysKey{owner: r, cluster: cluster.Namespace + "/" + cluster.Name}
-	var keys [][]byte
-	if stored, ok := unsavedKeys.Load(pending); ok {
-		keys = stored.([][]byte)
+	if proxyExposed || pending.recheck {
+		pending.add(proxyKey)
 	}
-	if len(exposures) > 0 {
-		keys = appendKey(keys, key)
-	}
-	if proxy != nil && proxy.Reason == proxyNamespaceRiskReason {
-		keys = appendKey(keys, proxyKey)
-	}
-	history, err := recordKeys(ctx, r.Client, cluster, keys)
-	if err == nil && history.state != historyDamaged {
-		unsavedKeys.Delete(pending)
-	} else if len(keys) > 0 {
-		unsavedKeys.Store(pending, keys)
+	pending.recheck = false
+	history, err := recordKeys(ctx, r.Client, cluster, pending)
+	if err == nil && history.state != historyDamaged || pending.empty() {
+		unsavedKeys.Delete(pendingKey)
+	} else {
+		unsavedKeys.Store(pendingKey, pending)
 	}
 	if err != nil {
 		return condition, err
@@ -261,8 +270,8 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 		condition.Reason, condition.Message = brokerHistoryFullReason, fmt.Sprintf("the forwarding key history %s of this cluster holds more than %d exposed keys; an administrator must rotate the forwarding key and reset the history", keyHistoryName(cluster), keyHistoryCap)
 	case len(history.seen) > 0 && (current == "" || contains(history.seen, current)):
 		condition.Reason, condition.Message = brokerKeyRotationReason, strings.Join(append([]string{rotationMessage(cluster, current == "")}, policies...), "; ")
-	case proxy != nil && proxy.Status == metav1.ConditionTrue && len(key) > 0 && len(proxyKey) > 0 && !hmac.Equal(key, proxyKey):
-		condition.Reason, condition.Message = brokerKeyMismatchReason, strings.Join(append([]string{fmt.Sprintf("the forwarding key Secret %s in the namespace %s holds a different key than the one in %s; write the same key to both", cluster.Spec.Security.IdentitySecretRef, proxyNamespace(cluster), cluster.Namespace)}, policies...), "; ")
+	case proxy != nil && proxy.Status == metav1.ConditionTrue && len(key) > 0 && (len(proxyKey) > 0 || allowed && len(history.seen) > 0) && !hmac.Equal(key, proxyKey):
+		condition.Reason, condition.Message = brokerKeyMismatchReason, strings.Join(append([]string{fmt.Sprintf("the forwarding key Secret %s in the namespace %s is missing, has no key or holds a different key than the one in %s; write the same key to both", cluster.Spec.Security.IdentitySecretRef, proxyNamespace(cluster), cluster.Namespace)}, policies...), "; ")
 	case len(policies) > 0:
 		condition.Reason, condition.Message = brokerPolicyRiskReason, strings.Join(policies, "; ")
 	default:

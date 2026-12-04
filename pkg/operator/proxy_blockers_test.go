@@ -163,6 +163,15 @@ func TestBrokerNamespaceIsolation(t *testing.T) {
 	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
 		t.Fatal(err)
 	}
+	if condition := conditionOf(cluster, brokerNamespaceCondition); condition == nil || condition.Reason != brokerKeyMismatchReason {
+		t.Fatal("a rotation without the proxy copy is not finished", condition)
+	}
+	if err := c.Create(ctx, identitySecret("px", "rotated")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
+		t.Fatal(err)
+	}
 	if condition := conditionOf(cluster, brokerNamespaceCondition); condition == nil || condition.Status != metav1.ConditionTrue || !strings.Contains(condition.Message, "no other pod references the identity Secret") {
 		t.Fatal("a closed cluster namespace with a new key is isolated", condition)
 	}

@@ -60,6 +60,14 @@ func historyWrites(fault *writeFault) *interceptor.Funcs {
 	}
 }
 
+func pendingOf(keys ...string) pendingKeys {
+	var pending pendingKeys
+	for _, key := range keys {
+		pending.add([]byte(key))
+	}
+	return pending
+}
+
 func conflict() error {
 	return apierrors.NewConflict(schema.GroupResource{Resource: "secrets"}, keyHistoryIndex, errors.New("changed"))
 }
@@ -79,7 +87,7 @@ func TestKeyHistoryRetriesConflicts(t *testing.T) {
 	fault.err, fault.times = func() error {
 		return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "secrets"}, keyHistoryIndex)
 	}, 1
-	rc.setKey("tenant", "second")
+	rc.rotate("second")
 	rc.expect(brokerNamespaceRiskReason, "an AlreadyExists is retried")
 	if seen := rc.history(); len(seen) != 2 {
 		t.Fatal(seen)
@@ -101,13 +109,13 @@ func TestKeyHistoryFailedWriteNeverTurnsTrue(t *testing.T) {
 					t.Fatal("an unsaved exposed key must block True", condition)
 				}
 			}
-			rc.setKey("tenant", "second")
+			rc.rotate("second")
 			if condition := rc.sync(); condition.Status == metav1.ConditionTrue {
 				t.Fatal("still unsaved", condition)
 			}
 			fault.times = 0
 			rc.expect(brokerNamespaceCondition, "once the store works the unsaved key is written, and the second key was never exposed")
-			rc.setKey("tenant", "first")
+			rc.rotate("first")
 			rc.expect(brokerKeyRotationReason, "the key that failed to save is in the history")
 		})
 	}
@@ -118,29 +126,29 @@ func TestKeyHistoryCapIsPerCluster(t *testing.T) {
 	role, binding := secretReader()
 	rc := rotationFixture(t, nil, role, binding)
 	for i := range keyHistoryCap {
-		rc.setKey("tenant", fmt.Sprintf("key-%d", i))
+		rc.rotate(fmt.Sprintf("key-%d", i))
 		rc.expect(brokerNamespaceRiskReason, "exposed")
 	}
 	if seen := rc.history(); len(seen) != keyHistoryCap {
 		t.Fatal(len(seen))
 	}
-	rc.setKey("tenant", "one-too-many")
+	rc.rotate("one-too-many")
 	rc.expect(brokerNamespaceRiskReason, "exposed")
 	secret := &corev1.Secret{}
 	rc.do(rc.c.Get(ctx, client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryName(rc.cluster)}, secret))
 	if string(secret.Data[keyHistoryFull]) != "true" || len(secret.Data[keyHistoryList]) != 0 || len(secret.Data[keyHistoryHMACEntry]) < 32 {
 		t.Fatal("a full history is a small marker", secret.Data)
 	}
-	rc.setKey("tenant", "after-full")
+	rc.rotate("after-full")
 	rc.expect(brokerNamespaceRiskReason, "still exposed")
 	rc.do(rc.c.Delete(ctx, binding))
-	rc.setKey("tenant", "fresh")
+	rc.rotate("fresh")
 	if full := rc.expect(brokerHistoryFullReason, "a full history stays False until an administrator resets it"); !strings.Contains(full.Message, keyHistoryName(rc.cluster)) {
 		t.Fatal(full)
 	}
 	other, _ := gateCluster("px2")
 	other.Name = "other"
-	history, err := recordKeys(ctx, rc.c, other, [][]byte{[]byte("theirs")})
+	history, err := recordKeys(ctx, rc.c, other, pendingOf("theirs"))
 	if err != nil || history.state != historyKept || len(history.seen) != 1 {
 		t.Fatal("another cluster keeps its own history", history, err)
 	}
@@ -150,7 +158,7 @@ func TestKeyHistoryCapIsPerCluster(t *testing.T) {
 	delete(index.Data, keyHistoryEntry(rc.cluster))
 	rc.do(rc.c.Update(ctx, index))
 	rc.expect(brokerNamespaceCondition, "an administrator reset clears the history of this cluster only")
-	if history, err := recordKeys(ctx, rc.c, other, nil); err != nil || history.state != historyKept {
+	if history, err := recordKeys(ctx, rc.c, other, pendingKeys{}); err != nil || history.state != historyKept {
 		t.Fatal("the reset leaves the other cluster", history, err)
 	}
 }
@@ -168,7 +176,7 @@ func TestKeyHistoryDamagedFailsClosed(t *testing.T) {
 	saved := secret.DeepCopy()
 	delete(secret.Data, keyHistoryHMACEntry)
 	rc.do(rc.c.Update(ctx, secret))
-	rc.setKey("tenant", "second")
+	rc.rotate("second")
 	if damaged := rc.expect(brokerHistoryDamagedReason, "a missing HMAC key fails closed"); !strings.Contains(damaged.Message, "missing or damaged") {
 		t.Fatal(damaged)
 	}
@@ -189,7 +197,7 @@ func TestKeyHistoryDamagedFailsClosed(t *testing.T) {
 	delete(index.Data, keyHistoryEntry(rc.cluster))
 	rc.do(rc.c.Update(ctx, index))
 	rc.expect(brokerKeyRotationReason, "after the reset the key exposed while damaged is written")
-	rc.setKey("tenant", "third")
+	rc.rotate("third")
 	rc.expect(brokerNamespaceCondition, "a new key ends it")
 }
 
@@ -205,11 +213,11 @@ func TestKeyHistoryIndexRepairAndGates(t *testing.T) {
 	rc.history()
 
 	t.Setenv(proxyOperatorNamespaceEnvKey, "")
-	if _, err := recordKeys(ctx, rc.c, rc.cluster, nil); err == nil || !strings.Contains(err.Error(), "POD_NAMESPACE is not set") {
+	if _, err := recordKeys(ctx, rc.c, rc.cluster, pendingKeys{}); err == nil || !strings.Contains(err.Error(), "POD_NAMESPACE is not set") {
 		t.Fatal("the history needs the operator namespace", err)
 	}
-	if appendKey(appendKey(nil, []byte("a")), []byte("a")) == nil || len(appendKey(appendKey(nil, nil), []byte("a"))) != 1 {
-		t.Fatal("keys are deduplicated and empty keys skipped")
+	if pending := pendingOf("a", "a", ""); len(pending.digests) != 1 || pending.empty() || !(&pendingKeys{}).empty() {
+		t.Fatal("keys are deduplicated and empty keys skipped", pending)
 	}
 }
 
@@ -264,7 +272,7 @@ func TestKeyHistoryRecordsWhileTheProxyNamespaceIsNotOptedIn(t *testing.T) {
 	rc.expect(brokerKeyRotationReason, "access removed while not opted in")
 	rc.optIn(true)
 	rc.expect(brokerKeyRotationReason, "opting in later keeps the rotation")
-	rc.setKey("tenant", "second")
+	rc.rotate("second")
 	rc.expect(brokerNamespaceCondition, "a new key ends it")
 }
 
@@ -303,7 +311,7 @@ func TestKeyHistoryChecksTheClusterAnnotation(t *testing.T) {
 	rc.do(rc.c.Get(ctx, client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryName(rc.cluster)}, secret))
 	secret.Annotations[proxyClusterLabel] = "tenant/other"
 	rc.do(rc.c.Update(ctx, secret))
-	rc.setKey("tenant", "second")
+	rc.rotate("second")
 	rc.expect(brokerHistoryDamagedReason, "a history that names another cluster is damaged")
 }
 
@@ -328,4 +336,165 @@ func TestNoKeyComparisonWhileTheProxyNamespaceIsNotIsolated(t *testing.T) {
 	rc.expect(brokerNamespaceCondition, "nor does an unknown one")
 	rc.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionTrue, Reason: "ProxyNamespaceIsolated"}
 	rc.expect(brokerKeyMismatchReason, "an isolated proxy namespace is compared")
+}
+
+func (rc *rotationCase) pending() (pendingKeys, bool) {
+	stored, ok := unsavedKeys.Load(unsavedKeysKey{owner: rc.r, cluster: "tenant/demo"})
+	if !ok {
+		return pendingKeys{}, false
+	}
+	return stored.(pendingKeys), true
+}
+
+func (rc *rotationCase) resetHistory() {
+	rc.t.Helper()
+	ctx := context.Background()
+	rc.do(client.IgnoreNotFound(rc.c.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: historyNamespace, Name: keyHistoryName(rc.cluster)}})))
+	index := &corev1.Secret{}
+	rc.do(rc.c.Get(ctx, client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryIndex}, index))
+	delete(index.Data, keyHistoryEntry(rc.cluster))
+	rc.do(rc.c.Update(ctx, index))
+}
+
+func (rc *rotationCase) exposeManyKeys(why string) {
+	rc.t.Helper()
+	for i := range 3 * keyHistoryCap {
+		rc.setKey("tenant", strings.Repeat("large", 20000)+fmt.Sprint(i))
+		if condition := rc.sync(); condition.Status == metav1.ConditionTrue {
+			rc.t.Fatal(why, condition)
+		}
+		pending, _ := rc.pending()
+		if len(pending.digests) > keyHistoryCap || (i >= keyHistoryCap) != pending.full {
+			rc.t.Fatal("the pending queue is bounded and then marked full", i, len(pending.digests), pending.full)
+		}
+	}
+}
+
+func TestPendingKeysStayBoundedWhileWritesFail(t *testing.T) {
+	fault := &writeFault{err: tooLarge, times: 1 << 30}
+	role, binding := secretReader()
+	rc := rotationFixture(t, historyWrites(fault), role, binding)
+	rc.exposeManyKeys("an unsaved exposed key never gives True")
+	rc.do(rc.c.Delete(context.Background(), binding))
+	rc.rotate("fresh")
+	for range 3 {
+		if condition := rc.sync(); condition.Status == metav1.ConditionTrue {
+			t.Fatal("an overflowed queue never gives True while writes fail", condition)
+		}
+	}
+	fault.times = 0
+	rc.expect(brokerHistoryFullReason, "the overflow is written as a full history")
+	if _, ok := rc.pending(); ok {
+		t.Fatal("a written overflow leaves the queue")
+	}
+	rc.rotate("fresher")
+	rc.expect(brokerHistoryFullReason, "a rotation alone does not clear a full history")
+	rc.resetHistory()
+	rc.expect(brokerNamespaceCondition, "an administrator rotation and reset clear it")
+}
+
+func TestPendingKeysStayBoundedWhileTheHistoryIsDamaged(t *testing.T) {
+	ctx := context.Background()
+	role, binding := secretReader()
+	rc := rotationFixture(t, nil, role, binding)
+	rc.expect(brokerNamespaceRiskReason, "exposed")
+	secret := &corev1.Secret{}
+	rc.do(rc.c.Get(ctx, client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryName(rc.cluster)}, secret))
+	delete(secret.Data, keyHistoryHMACEntry)
+	rc.do(rc.c.Update(ctx, secret))
+	rc.exposeManyKeys("a damaged history never gives True")
+	rc.do(rc.c.Delete(ctx, binding))
+	rc.rotate("fresh")
+	rc.expect(brokerHistoryDamagedReason, "still damaged")
+	rc.resetHistory()
+	rc.expect(brokerHistoryFullReason, "after the reset the overflow is written as a full history")
+	rc.rotate("fresher")
+	rc.resetHistory()
+	rc.expect(brokerNamespaceCondition, "a second rotation and reset clear it")
+}
+
+func TestAReadFailureKeepsTheExposure(t *testing.T) {
+	for name, target := range map[string]client.ObjectKey{
+		"broker key":      {Namespace: "tenant", Name: "identity"},
+		"proxy namespace": {Name: "px"},
+		"proxy copy":      {Namespace: "px", Name: "identity"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			failing := false
+			funcs := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if failing && key == target {
+					return errors.New("boom")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			}}
+			role, binding := secretReader()
+			rc := rotationFixture(t, funcs, role, binding)
+			failing = true
+			if condition := rc.sync(); condition.Status != metav1.ConditionUnknown {
+				t.Fatal("a failed read is not True", condition)
+			}
+			rc.do(rc.c.Delete(context.Background(), binding))
+			failing = false
+			rc.expect(brokerKeyRotationReason, "the exposure seen before the failed read is recorded")
+			rc.rotate("second")
+			rc.expect(brokerNamespaceCondition, "a new key ends it")
+		})
+	}
+}
+
+func TestAReadFailureOfAnExposedProxyCopyKeepsTheExposure(t *testing.T) {
+	failing := true
+	funcs := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if failing && key.Namespace == "px" && key.Name == "identity" {
+			return errors.New("boom")
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}}
+	rc := rotationFixture(t, funcs)
+	rc.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionFalse, Reason: proxyNamespaceRiskReason}
+	if condition := rc.sync(); condition.Status != metav1.ConditionUnknown {
+		t.Fatal("a failed read is not True", condition)
+	}
+	rc.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionTrue, Reason: "ProxyNamespaceIsolated"}
+	failing = false
+	rc.expect(brokerKeyRotationReason, "the proxy copy exposed before the failed read is recorded")
+}
+
+func TestAReadFailureWithoutAnExposureKeepsNothing(t *testing.T) {
+	funcs := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if key.Namespace == "tenant" && key.Name == "identity" {
+			return errors.New("boom")
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}}
+	rc := rotationFixture(t, funcs)
+	if condition := rc.sync(); condition.Status != metav1.ConditionUnknown {
+		t.Fatal(condition)
+	}
+	if _, ok := rc.pending(); ok {
+		t.Fatal("nothing was exposed, so nothing is pending")
+	}
+}
+
+func TestAMissingProxyCopyIsNotARotation(t *testing.T) {
+	ctx := context.Background()
+	role, binding := secretReader()
+	rc := rotationFixture(t, nil, role, binding)
+	rc.expect(brokerNamespaceRiskReason, "exposed")
+	rc.do(rc.c.Delete(ctx, binding))
+	rc.setKey("tenant", "second")
+	rc.do(rc.c.Delete(ctx, identitySecret("px", "first")))
+	if missing := rc.expect(brokerKeyMismatchReason, "a missing proxy copy does not finish the rotation"); !strings.Contains(missing.Message, "is missing, has no key") {
+		t.Fatal(missing)
+	}
+	rc.do(rc.c.Create(ctx, identitySecret("px", "")))
+	rc.expect(brokerKeyMismatchReason, "nor does an empty one")
+	rc.setKey("px", "second")
+	rc.expect(brokerNamespaceCondition, "both copies hold the new key")
+}
+
+func TestAMissingProxyCopyWithoutARotationIsIsolated(t *testing.T) {
+	rc := rotationFixture(t, nil)
+	rc.do(rc.c.Delete(context.Background(), identitySecret("px", "first")))
+	rc.expect(brokerNamespaceCondition, "with no exposed key there is no rotation to finish")
 }

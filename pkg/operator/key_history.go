@@ -16,13 +16,13 @@
 package operator
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -64,18 +64,31 @@ type unsavedKeysKey struct {
 	cluster string
 }
 
+type pendingKeys struct {
+	digests [][sha256.Size]byte
+	full    bool
+	recheck bool
+}
+
 var unsavedKeys sync.Map
 
-func appendKey(keys [][]byte, key []byte) [][]byte {
-	if len(key) == 0 {
-		return keys
+func (p *pendingKeys) add(key []byte) {
+	if len(key) == 0 || p.full {
+		return
 	}
-	for _, have := range keys {
-		if bytes.Equal(have, key) {
-			return keys
-		}
+	digest := sha256.Sum256(key)
+	if slices.Contains(p.digests, digest) {
+		return
 	}
-	return append(keys, key)
+	if len(p.digests) == keyHistoryCap {
+		p.full, p.digests = true, nil
+		return
+	}
+	p.digests = append(p.digests, digest)
+}
+
+func (p *pendingKeys) empty() bool {
+	return !p.full && !p.recheck && len(p.digests) == 0
 }
 
 func keyHistoryEntry(cluster *kafscalev1.KafscaleCluster) string {
@@ -123,26 +136,31 @@ func (h *keyHistory) fingerprint(key []byte) string {
 	if len(key) == 0 || len(h.hmacKey) == 0 {
 		return ""
 	}
+	digest := sha256.Sum256(key)
+	return h.digestFingerprint(digest)
+}
+
+func (h *keyHistory) digestFingerprint(digest [sha256.Size]byte) string {
 	mac := hmac.New(sha256.New, h.hmacKey)
-	_, _ = mac.Write(key)
+	_, _ = mac.Write(digest[:])
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (h *keyHistory) add(keys [][]byte) bool {
-	if h.state == historyDamaged || h.state == historyFull || len(keys) == 0 {
+func (h *keyHistory) add(pending pendingKeys) bool {
+	if h.state == historyDamaged || h.state == historyFull || (!pending.full && len(pending.digests) == 0) {
 		return false
 	}
 	if h.state == historyEmpty {
 		h.state, h.hmacKey = historyKept, []byte(rand.Text()+rand.Text())
 	}
 	changed := false
-	for _, key := range keys {
-		if fingerprint := h.fingerprint(key); !contains(h.seen, fingerprint) {
+	for _, digest := range pending.digests {
+		if fingerprint := h.digestFingerprint(digest); !contains(h.seen, fingerprint) {
 			h.seen, changed = append(h.seen, fingerprint), true
 		}
 	}
-	if len(h.seen) > keyHistoryCap {
-		h.state, h.seen = historyFull, nil
+	if pending.full || len(h.seen) > keyHistoryCap {
+		h.state, h.seen, changed = historyFull, nil, true
 	}
 	return changed
 }
@@ -177,7 +195,7 @@ func indexKeyHistory(ctx context.Context, c client.Client, namespace string, clu
 	return c.Update(ctx, index)
 }
 
-func recordKeys(ctx context.Context, c client.Client, cluster *kafscalev1.KafscaleCluster, keys [][]byte) (*keyHistory, error) {
+func recordKeys(ctx context.Context, c client.Client, cluster *kafscalev1.KafscaleCluster, keys pendingKeys) (*keyHistory, error) {
 	namespace := operatorNamespaceFromEnv()
 	if namespace == "" {
 		return nil, fmt.Errorf("%s is not set, so the operator cannot read the forwarding key history", proxyOperatorNamespaceEnvKey)
