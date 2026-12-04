@@ -19,13 +19,14 @@ import (
 )
 
 const (
-	tenantUser       = "tenant-dev"
-	statefulSetUser  = "system:serviceaccount:kube-system:statefulset-controller"
-	replicaSetUser   = "system:serviceaccount:kube-system:replicaset-controller"
-	brokerDenial     = "only the broker StatefulSet and the proxy may run pods"
-	brokerNPDenial   = "only the KafScale operator may write a NetworkPolicy"
-	brokerSTSDenial  = "only the KafScale operator may write the broker StatefulSet"
-	brokerExecDenial = "exec, attach and port-forward into the broker pods"
+	tenantUser        = "tenant-dev"
+	statefulSetUser   = "system:serviceaccount:kube-system:statefulset-controller"
+	replicaSetUser    = "system:serviceaccount:kube-system:replicaset-controller"
+	jobControllerUser = "system:serviceaccount:kube-system:job-controller"
+	brokerDenial      = "only the broker StatefulSet and the proxy may run pods"
+	brokerNPDenial    = "only the KafScale operator may write a NetworkPolicy"
+	brokerSTSDenial   = "only the KafScale operator may write the broker StatefulSet"
+	brokerExecDenial  = "exec, attach and port-forward into the broker pods"
 )
 
 func (p *pqCluster) plainConfig(user string) *rest.Config {
@@ -104,7 +105,7 @@ func TestOperatorProxyPQBrokerNamespace(t *testing.T) {
 	p.namespace(admissionNamespace)
 	p.namespace(clusterNS)
 	p.namespace("other")
-	p.grantNamespace(clusterNS, tenantUser, operatorUser, statefulSetUser, replicaSetUser)
+	p.grantNamespace(clusterNS, tenantUser, operatorUser, statefulSetUser, replicaSetUser, jobControllerUser)
 	p.grantNamespace("other", tenantUser)
 	if err := p.apply(renderDocs(t, "templates/operator-tls-floor-guard.yaml", "--set", "operator.proxyTLSFloorGuard.enabled=true")); err != nil {
 		t.Fatal(err)
@@ -204,6 +205,12 @@ func TestOperatorProxyPQBrokerNamespace(t *testing.T) {
 	assertDeniedWith(t, "a tenant updating the broker StatefulSet", dev.Update(ctx, sts.DeepCopy()), brokerSTSDenial)
 	assertAdmitted(t, "the operator updating the broker StatefulSet", operator.Update(ctx, sts.DeepCopy()))
 	assertAdmitted(t, "a tenant StatefulSet with another name", dev.Create(ctx, brokerStatefulSet(clusterNS, "web")))
+
+	jobs := p.asPlain(jobControllerUser)
+	assertDeniedWith(t, "the Job controller creating a key Pod", jobs.Create(ctx, ownedBy(barePod(clusterNS, "job-key", map[string]string{"app": "job"}, keyVolume("identity")), "Job", "load")), brokerDenial)
+	assertDeniedWith(t, "the Job controller updating a broker Pod", jobs.Update(ctx, relabelled.DeepCopy()), brokerDenial)
+	assertDeniedWith(t, "the Job controller writing a NetworkPolicy that selects brokers", jobs.Create(ctx, brokerNetworkPolicy(clusterNS, "job-open", brokers)), brokerNPDenial)
+	assertDeniedWith(t, "the Job controller updating the broker StatefulSet", jobs.Update(ctx, sts.DeepCopy()), brokerSTSDenial)
 
 	for _, sub := range []string{"exec", "attach", "portforward"} {
 		assertDeniedWith(t, "a tenant "+sub+" into a broker Pod", p.connectAs(tenantUser, clusterNS, "demo-broker-0", sub), brokerExecDenial)

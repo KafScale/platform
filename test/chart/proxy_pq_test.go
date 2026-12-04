@@ -373,7 +373,7 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "externalIPsAllowed", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", "operator-proxy-broker-np", "operator-proxy-broker-pod", "operator-proxy-broker-sts", "operator-proxy-broker-exec", `resources: ["networkpolicies"]`, `"pods/portforward"`, `"kafscale.io/identity-secret" in params.metadata.annotations`, `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
+	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "externalIPsAllowed", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", "operator-proxy-broker-np", "operator-proxy-broker-pod", "operator-proxy-broker-sts", "operator-proxy-broker-exec", "system:serviceaccount:kube-system:statefulset-controller", "system:serviceaccount:kube-system:replicaset-controller", `resources: ["networkpolicies"]`, `"pods/portforward"`, `"kafscale.io/identity-secret" in params.metadata.annotations`, `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
 		if !strings.Contains(out, want) {
 			t.Fatal("operator guards miss", want)
 		}
@@ -385,6 +385,9 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 		if strings.Contains(doc, "kind: ValidatingAdmissionPolicy\n") && (strings.Contains(doc, "operator-proxy-svc\n") || strings.Contains(doc, "operator-proxy-sts\n")) && strings.Contains(doc, "objectSelector") {
 			t.Fatal("the operator Service policies must not depend on a label the writer controls", doc)
 		}
+	}
+	if strings.Contains(out, `request.userInfo.username.startsWith("system:serviceaccount:kube-system:")`) {
+		t.Fatal("the broker policies must not exempt every kube-system service account")
 	}
 	if !strings.Contains(out, "system:serviceaccount:kube-system:generic-garbage-collector") || !strings.Contains(out, `oldObject.metadata.ownerReferences.filter(o, has(o.controller) && o.controller)[0].kind == "KafscaleCluster"`) {
 		t.Fatal("the garbage collector exemption must need the cluster as the sole controller owner")

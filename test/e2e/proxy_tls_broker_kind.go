@@ -35,6 +35,10 @@ func (k *proxyTLSKind) asTenant(args ...string) (string, error) {
 	return k.run("kubectl", append([]string{"--as=" + kindTenantUser}, args...)...)
 }
 
+func (k *proxyTLSKind) asUser(user string, args ...string) (string, error) {
+	return k.run("kubectl", append([]string{"--as=" + user}, args...)...)
+}
+
 func (k *proxyTLSKind) tenantDenied(label, want string, args ...string) {
 	k.t.Helper()
 	out, err := k.asTenant(args...)
@@ -132,6 +136,7 @@ func (k *proxyTLSKind) brokerNamespace(t *testing.T) {
 	k.asMasters("-n", tenant, "create", "secret", "generic", "identity", "--from-literal=key=value")
 	k.asMasters("-n", tenant, "create", "rolebinding", "tenant-edit", "--clusterrole=edit", "--user="+kindTenantUser)
 	k.asMasters("-n", tenant, "create", "rolebinding", "operator-edit", "--clusterrole=edit", "--serviceaccount="+k.ns+":"+k.release+"-kafscale")
+	k.asMasters("-n", tenant, "create", "rolebinding", "job-edit", "--clusterrole=edit", "--serviceaccount=kube-system:job-controller")
 
 	floor := `apiVersion: kafscale.io/v1
 kind: ClusterProxyTLSFloor
@@ -197,6 +202,13 @@ spec:
 	podDenial := "only the broker StatefulSet and the proxy may run pods"
 	out, err := k.applyManifest(k.asTenant, "key-pod", kindKeyWorkload(tenant, "Pod", "key-pod"))
 	k.denied("a tenant Pod mounting the forwarding key", out, err, podDenial)
+	asJob := func(args ...string) (string, error) {
+		return k.asUser("system:serviceaccount:kube-system:job-controller", args...)
+	}
+	out, err = k.applyManifest(asJob, "job-key", kindKeyWorkload(tenant, "Pod", "job-key"))
+	k.denied("the Job controller creating a Pod that mounts the forwarding key", out, err, podDenial)
+	out, err = k.applyManifest(asJob, "job-np", kindNetworkPolicy(tenant, "job-open", brokers))
+	k.denied("the Job controller writing a NetworkPolicy that selects brokers", out, err, npDenial)
 	k.tenantDenied("a tenant debug container on a broker Pod", podDenial, "-n", tenant, "debug", "demo-broker-0", "--image=busybox:1.36", "--profile=general")
 	k.tenantDenied("a tenant exec into a broker Pod", "exec, attach and port-forward", "-n", tenant, "exec", "demo-broker-0", "--", "/pause")
 	k.tenantDenied("a tenant attach to a broker Pod", "exec, attach and port-forward", "-n", tenant, "attach", "demo-broker-0")

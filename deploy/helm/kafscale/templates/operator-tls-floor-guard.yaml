@@ -55,7 +55,7 @@
 {{- $trusted := include "kafscale.pq.trusted" . }}
 {{- $admins := concat (list "system:masters") (dig "guard" "trustedSubjects" (list) .Values.proxy) }}
 {{- $adminList := include "kafscale.pq.quoted" $admins }}
-{{- $brokerVars := printf "- name: cluster\n  expression: 'has(params.metadata.annotations) && (\"kafscale.io/cluster\" in params.metadata.annotations) ? params.metadata.annotations[\"kafscale.io/cluster\"] : \"\"'\n- name: brokerNS\n  expression: 'variables.cluster != \"\" && (\"kafscale.io/cluster-namespace\" in params.metadata.annotations) && params.metadata.annotations[\"kafscale.io/cluster-namespace\"] == request.namespace'\n%s\n- name: admin\n  expression: 'request.userInfo.username in %s || request.userInfo.groups.exists(g, g in %s) || variables.trusted'\n- name: controller\n  expression: 'request.userInfo.username.startsWith(\"system:serviceaccount:kube-system:\") || request.userInfo.username == \"system:kube-controller-manager\"'\n- name: operator\n  expression: 'request.userInfo.username == %s'" (include "kafscale.pq.floorVars" (dict "trusted" $trusted)) $adminList $adminList ($operatorUser | quote) }}
+{{- $brokerVars := printf "- name: cluster\n  expression: 'has(params.metadata.annotations) && (\"kafscale.io/cluster\" in params.metadata.annotations) ? params.metadata.annotations[\"kafscale.io/cluster\"] : \"\"'\n- name: brokerNS\n  expression: 'variables.cluster != \"\" && (\"kafscale.io/cluster-namespace\" in params.metadata.annotations) && params.metadata.annotations[\"kafscale.io/cluster-namespace\"] == request.namespace'\n%s\n- name: admin\n  expression: 'request.userInfo.username in %s || request.userInfo.groups.exists(g, g in %s) || variables.trusted'\n- name: controller\n  expression: 'request.userInfo.username in [\"system:serviceaccount:kube-system:statefulset-controller\", \"system:serviceaccount:kube-system:replicaset-controller\"]'\n- name: operator\n  expression: 'request.userInfo.username == %s'" (include "kafscale.pq.floorVars" (dict "trusted" $trusted)) $adminList $adminList ($operatorUser | quote) }}
 {{- $selects := `((!has(OBJ.spec.podSelector.matchLabels) || OBJ.spec.podSelector.matchLabels.all(k, k in variables.stsKeys || (k in variables.brokerLabels && variables.brokerLabels[k] == OBJ.spec.podSelector.matchLabels[k]))) && (!has(OBJ.spec.podSelector.matchExpressions) || OBJ.spec.podSelector.matchExpressions.all(e, e.key in variables.stsKeys ? e.operator != "DoesNotExist" : (e.operator == "In" ? (e.key in variables.brokerLabels && has(e.values) && variables.brokerLabels[e.key] in e.values) : (e.operator == "NotIn" ? !(e.key in variables.brokerLabels && has(e.values) && variables.brokerLabels[e.key] in e.values) : (e.operator == "Exists" ? e.key in variables.brokerLabels : !(e.key in variables.brokerLabels)))))))` }}
 ---
 {{ include "kafscale.pq.policyHead" (dict "root" . "name" (printf "%s-broker-np" $proxyName)) }}
@@ -73,9 +73,11 @@
       expression: '["controller-revision-hash", "statefulset.kubernetes.io/pod-name", "apps.kubernetes.io/pod-index"]'
     - name: selects
       expression: '(request.operation != "DELETE" && {{ $selects | replace "OBJ" "object" }}) || (request.operation != "CREATE" && {{ $selects | replace "OBJ" "oldObject" }})'
+    - name: collector
+      expression: 'request.operation == "DELETE" && (request.userInfo.username == "system:serviceaccount:kube-system:generic-garbage-collector" || (has(namespaceObject.metadata.deletionTimestamp) && namespaceObject.metadata.deletionTimestamp != ""))'
   validations:
-    - expression: '!variables.brokerNS || !variables.floorActive || !variables.selects || variables.operator || variables.admin || variables.controller'
-      message: 'only the KafScale operator may write a NetworkPolicy that selects the broker pods of a KafScale cluster while a ClusterProxyTLSFloor is active'
+    - expression: '!variables.brokerNS || !variables.floorActive || !variables.selects || variables.operator || variables.admin || variables.collector'
+      message: 'only the KafScale operator, a cluster admin, or a trusted subject may write a NetworkPolicy that selects the broker pods of a KafScale cluster while a ClusterProxyTLSFloor is active'
 ---
 {{ include "kafscale.pq.binding" (dict "root" . "name" (printf "%s-broker-np" $proxyName) "paramRef" $allowRef "matchRes" "") }}
 ---
@@ -116,8 +118,8 @@
   variables:
 {{ $brokerVars | indent 4 }}
   validations:
-    - expression: '!variables.brokerNS || !variables.floorActive || object.metadata.name != variables.cluster + "-broker" || variables.operator || variables.admin || variables.controller'
-      message: 'only the KafScale operator may write the broker StatefulSet of a KafScale cluster while a ClusterProxyTLSFloor is active'
+    - expression: '!variables.brokerNS || !variables.floorActive || object.metadata.name != variables.cluster + "-broker" || variables.operator || variables.admin'
+      message: 'only the KafScale operator, a cluster admin, or a trusted subject may write the broker StatefulSet of a KafScale cluster while a ClusterProxyTLSFloor is active'
 ---
 {{ include "kafscale.pq.binding" (dict "root" . "name" (printf "%s-broker-sts" $proxyName) "paramRef" $allowRef "matchRes" "") }}
 ---
