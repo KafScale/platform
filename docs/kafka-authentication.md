@@ -69,7 +69,7 @@ Rules:
 ### 1. Upgrade the CRDs (existing installations)
 
 Helm does not upgrade schemas stored under the chart's `crds/` directory. With `operator.proxyTLSFloorGuard.enabled=true` the hook Job applies them. Otherwise apply them yourself. Until they are current the operator sets `KafscaleClusterCRDCurrent=False` on every cluster, with a Warning Event and a log line.
-Apply the CRDs before you install the new operator or add `spec.security`:
+Before you set new fields without the guard (for example `spec.security`, `spec.proxy.tls.pq` or `spec.lfsProxy.namespace`), apply the CRDs, or enable the guard, whose hook applies them:
 
 ```sh
 kubectl apply --server-side --force-conflicts --field-manager=kafscale-crd-upgrade -f deploy/helm/kafscale/crds/

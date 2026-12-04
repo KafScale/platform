@@ -250,29 +250,83 @@ func TestProxyPQUpgradeWithTheGuardAndNoHooksWarns(t *testing.T) {
 	if got := startupLog(p); !strings.Contains(got, "has no spec.lfsProxy.allowSharedNamespace, spec.lfsProxy.namespace, spec.proxy") {
 		t.Fatal("without the hook the CRD stays old and the operator warns", got)
 	}
+	foreign := policyFromRelease(t, p)
+	foreign.SetName("other-ns-" + admissionRelease + "-operator-proxy-net")
+	foreign.SetResourceVersion("")
+	foreign.SetUID("")
+	foreign.SetCreationTimestamp(metav1.Time{})
+	foreign.SetManagedFields(nil)
+	ann := foreign.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann["meta.helm.sh/release-namespace"] = "other-ns"
+	foreign.SetAnnotations(ann)
+	if err := p.c.Create(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
 	guard := []string{"--set", "operator.proxyTLSFloorGuard.enabled=true"}
 	out, err := helmUpgradeWith(t, p, chartDir, nil, guard...)
-	if err == nil || !strings.Contains(out, "refers to the ClusterProxyTLSFloor kind, but the cluster does not serve it") || !strings.Contains(out, "kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance="+admissionRelease) {
-		t.Fatal("a hooked upgrade over policies without their floor kind must stop with the cleanup commands", err, out)
+	if err == nil || !strings.Contains(out, "refers to the ClusterProxyTLSFloor kind, but the cluster does not serve it") || !strings.Contains(out, "in namespace "+upgradeNamespace) || !strings.Contains(out, "kubectl delete validatingadmissionpolicy ") || strings.Contains(out, foreign.GetName()) || strings.Contains(out, "-l app.kubernetes.io/instance=") {
+		t.Fatal("a hooked upgrade over policies without their floor kind must stop with this release's cleanup commands, and must not name another namespace's policy", err, out)
 	}
 	floorCRD := &unstructured.Unstructured{}
 	floorCRD.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
 	if err := p.c.Get(ctx, client.ObjectKey{Name: "clusterproxytlsfloors.kafscale.io"}, floorCRD); !apierrors.IsNotFound(err) {
 		t.Fatal("the refused upgrade must not create the floor CRD", err)
 	}
-	for _, kind := range []string{"ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"} {
-		if err := p.c.DeleteAllOf(ctx, &unstructured.Unstructured{Object: map[string]any{"apiVersion": "admissionregistration.k8s.io/v1", "kind": kind}}, client.MatchingLabels{"app.kubernetes.io/instance": admissionRelease}); err != nil {
-			t.Fatal(err)
-		}
+	if err := deleteReleasePolicies(ctx, p, upgradeNamespace); err != nil {
+		t.Fatal(err)
 	}
 	hook := p.runHookJob(t, admissionRelease+"-kafscale-proxy-tls-floor", runGuardHook)
 	if out, err := helmUpgradeWith(t, p, chartDir, nil, guard...); err != nil {
-		t.Fatal("after the cleanup a guard upgrade with hooks must succeed", err, out)
+		t.Fatal("after the cleanup a guard upgrade with hooks must succeed, even when another namespace has a same-named release", err, out)
 	}
 	hook.ranCleanly(t)
+	if err := p.c.Get(ctx, client.ObjectKey{Name: foreign.GetName()}, foreign); err != nil {
+		t.Fatal("a policy from another namespace must be left in place", err)
+	}
 	if err := relabelService(ctx, p, "pq-kafscale-console"); err != nil {
 		t.Fatal("the new policies must resolve the floor kind at once", err)
 	}
+}
+
+func policyFromRelease(t *testing.T, p *pqCluster) *unstructured.Unstructured {
+	t.Helper()
+	list := &unstructured.UnstructuredList{}
+	list.SetAPIVersion("admissionregistration.k8s.io/v1")
+	list.SetKind("ValidatingAdmissionPolicyList")
+	if err := p.c.List(context.Background(), list, client.MatchingLabels{"app.kubernetes.io/instance": admissionRelease}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range list.Items {
+		kind, _, _ := unstructured.NestedString(list.Items[i].Object, "spec", "paramKind", "kind")
+		if kind == "ClusterProxyTLSFloor" && list.Items[i].GetAnnotations()["meta.helm.sh/release-namespace"] == upgradeNamespace {
+			return list.Items[i].DeepCopy()
+		}
+	}
+	t.Fatal("the --no-hooks upgrade must leave a policy of this release")
+	return nil
+}
+
+func deleteReleasePolicies(ctx context.Context, p *pqCluster, namespace string) error {
+	for _, kind := range []string{"ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"} {
+		list := &unstructured.UnstructuredList{}
+		list.SetAPIVersion("admissionregistration.k8s.io/v1")
+		list.SetKind(kind + "List")
+		if err := p.c.List(ctx, list, client.MatchingLabels{"app.kubernetes.io/instance": admissionRelease}); err != nil {
+			return err
+		}
+		for i := range list.Items {
+			if list.Items[i].GetAnnotations()["meta.helm.sh/release-namespace"] != namespace {
+				continue
+			}
+			if err := p.c.Delete(ctx, &list.Items[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func runGuardHook(ctx context.Context, c client.Client, args []string) error {

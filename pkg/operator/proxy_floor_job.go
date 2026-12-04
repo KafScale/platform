@@ -82,15 +82,7 @@ func RunProxyTLSFloorJob(ctx context.Context, c client.Client, opts FloorJobOpti
 	if opts.Timeout <= 0 {
 		opts.Timeout = 2 * time.Minute
 	}
-	if err := installCRD(ctx, c, clusterProxyTLSFloorCRD, opts.Timeout, true); err != nil {
-		return err
-	}
 	log := ctrl.Log.WithName("proxy-tls-floor")
-	if opts.ApplyClusterCRD {
-		if err := upgradeKafscaleCRDs(ctx, c, log, opts.Timeout); err != nil {
-			return err
-		}
-	}
 	if opts.OperatorNamespace != "" {
 		risks, err := NamespaceRisks(ctx, c, IsolationScope{Namespace: opts.OperatorNamespace, OperatorUser: opts.OperatorUser, TrustedSubjects: opts.TrustedSubjects})
 		if err != nil {
@@ -101,6 +93,14 @@ func RunProxyTLSFloorJob(ctx context.Context, c client.Client, opts FloorJobOpti
 				return fmt.Errorf("the operator namespace %s is the trust root of the operator ClusterProxyTLSFloor objects, and it is not isolated: %s; remove those bindings, or set operator.proxyTLSFloorGuard.allowSharedOperatorNamespace=true to accept the risk", opts.OperatorNamespace, strings.Join(risks, "; "))
 			}
 			log.Info("WARNING: the operator namespace is not isolated and allowSharedOperatorNamespace accepts that", "risks", risks)
+		}
+	}
+	if err := installCRD(ctx, c, clusterProxyTLSFloorCRD, opts.Timeout, true); err != nil {
+		return err
+	}
+	if opts.ApplyClusterCRD {
+		if err := upgradeKafscaleCRDs(ctx, c, log, opts.Timeout); err != nil {
+			return err
 		}
 	}
 	if opts.FloorName == "" {

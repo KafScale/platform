@@ -30,10 +30,14 @@
 {{- $operatorGuard := and (dig "proxyTLSFloorGuard" "enabled" false .Values.operator) $vapOK }}
 {{- if or $helmFloor $operatorGuard }}
 {{- if not (.Capabilities.APIVersions.Has "kafscale.io/v1/ClusterProxyTLSFloor") }}
+{{- $stale := list }}
 {{- range $vap := dig "items" (list) (lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicy" "" "") }}
-{{- if and (eq (dig "metadata" "labels" "app.kubernetes.io/instance" "" $vap) $.Release.Name) (eq (dig "spec" "paramKind" "kind" "" $vap) "ClusterProxyTLSFloor") }}
-{{- fail (printf "the admission policy %s of release %s refers to the ClusterProxyTLSFloor kind, but the cluster does not serve it, because an earlier upgrade ran without the hook Job (for example with --no-hooks). Creating the floor CRD now would make the API server refuse writes in the guarded namespaces for about a minute. Delete the policies of this release, then run helm upgrade again with hooks: kubectl delete validatingadmissionpolicybinding -l app.kubernetes.io/instance=%s && kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance=%s" (dig "metadata" "name" "" $vap) $.Release.Name $.Release.Name $.Release.Name) }}
+{{- if and (eq (dig "metadata" "labels" "app.kubernetes.io/instance" "" $vap) $.Release.Name) (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $vap) $.Release.Namespace) (eq (dig "spec" "paramKind" "kind" "" $vap) "ClusterProxyTLSFloor") }}
+{{- $stale = append $stale (dig "metadata" "name" "" $vap) }}
 {{- end }}
+{{- end }}
+{{- if $stale }}
+{{- fail (printf "the admission policy %s of release %s in namespace %s refers to the ClusterProxyTLSFloor kind, but the cluster does not serve it, because an earlier upgrade ran without the hook Job (for example with --no-hooks). Creating the floor CRD now would make the API server refuse writes in the guarded namespaces for about a minute. Delete the policies of this release, then run helm upgrade again with hooks: kubectl delete validatingadmissionpolicybinding %s && kubectl delete validatingadmissionpolicy %s" (index $stale 0) $.Release.Name $.Release.Namespace (join " " $stale) (join " " $stale)) }}
 {{- end }}
 {{- end }}
 {{- $name := include "kafscale.proxyFloorJobName" . }}

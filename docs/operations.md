@@ -1507,8 +1507,9 @@ spec:
 
 - Use `helm upgrade --install` with the desired image tags. Each restarted broker releases its partition and group leases on shutdown and the other brokers take them over. The BrokerControl `DrainPartitions` RPC is not implemented.
 - Helm installs CRDs on the first installation but does not upgrade CRDs from
-  `crds/`. Before upgrading the chart or applying a cluster with `spec.security`,
-  apply the new schema explicitly:
+  `crds/`. Before you set new fields without the guard (for example `spec.security`,
+  `spec.proxy.tls.pq` or `spec.lfsProxy.namespace`), apply the CRDs, or enable the
+  guard, whose hook applies them:
 
   ```sh
   kubectl apply --server-side --force-conflicts --field-manager=kafscale-crd-upgrade -f deploy/helm/kafscale/crds/
