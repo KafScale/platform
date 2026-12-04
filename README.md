@@ -46,7 +46,7 @@ KafScale is open source under the Apache 2.0 license and implemented in Go.
 
 ---
 
-For upgrades, see the [upgrade and compatibility guide](docs/upgrade-compatibility.md).
+For upgrades, see the [upgrade guide](docs/upgrade/README.md).
 
 ## Try it locally
 

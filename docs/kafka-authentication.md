@@ -297,6 +297,7 @@ spec:
 - The guard is off by default. Without `operator.proxyTLSFloorGuard.enabled=true` the chart installs no policy, no floor and no hook Job, and the operator starts no extra check. A plain `helm upgrade` or operator upgrade from 2.2.0 with default values behaves as before. A `spec.proxy.tls.pq` policy without the guard works from the spec and the Deployment annotation and never fails on a missing CRD, but the floor that survives deleting and recreating the cluster resource exists only when the CRD is installed, which the guard does. See [Upgrading to 2.3.0](#upgrading-to-230).
 #### Enabling the guard
 
+- Enabling the guard is a one-way move to 2.3.0 with quantum resistant proxy key exchange. Only the key exchange of the Kafka listener and the LFS HTTPS listener is post-quantum. Certificates and signatures stay classical unless you install ML-DSA certificates. Turning the flag off later leaves the cluster on 2.3.0 with the extra security in place, and KafScale does not offer a rollback to 2.2 after it. See [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md).
 - Enabling the guard (`operator.proxyTLSFloorGuard.enabled=true`, Kubernetes 1.30 or later) sets `KAFSCALE_PROXY_TLS_GUARD=true` on the operator. The operator then needs the `ClusterProxyTLSFloor` CRD. The chart installs and upgrades that CRD with a Helm hook Job (pre-install, pre-upgrade, post-install and post-upgrade), which runs `kafscale-operator proxy-tls-floor` with a ClusterRole that can only get, create and update `customresourcedefinitions` and `clusterproxytlsfloors` and get named floors. Nothing has to be applied by hand.
 #### Admission policies
 
@@ -358,13 +359,10 @@ kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"proxy":{"tls":{
 kubectl delete kafscalecluster CLUSTER
 ```
 
-- Remove the guard completely. Delete the policy bindings first, which needs the right to change `admissionregistration.k8s.io` objects, then the floors.
+- Turn the guard flag off. This is not an undo. The policies, bindings and floors stay, so the cluster stays on 2.3.0 with the extra security in place, and nothing else changes. Enabling the guard is a one-way move, see [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md). KafScale support may ask you to remove the guard objects. The steps are in the [support appendix](upgrade/v2.2.0-to-v2.3.0.md#appendix-removing-the-guard-objects-support-only).
 
 ```sh
-helm upgrade RELEASE CHART --namespace NAMESPACE --reuse-values --set operator.proxyTLSFloorGuard.enabled=false
-kubectl delete validatingadmissionpolicybinding -l app.kubernetes.io/instance=RELEASE
-kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance=RELEASE
-kubectl delete clusterproxytlsfloors -l app=kafscale-proxy-tls-floor
+helm upgrade RELEASE CHART --namespace NAMESPACE --reset-then-reuse-values --set operator.proxyTLSFloorGuard.enabled=false
 ```
 
 ### Standalone Helm proxy
@@ -391,22 +389,35 @@ This path covers the Kafka listener and the LFS HTTPS listener, the same as the 
 - A policy on the floor allows only the operator service account of an operator floor. Helm floors written by the hook Job are protected by the same rule set: lowering, deleting and changing the protected fields need the annotation first, a delete is admitted only after the floor was lowered to no policy, and the delete is also admitted while its namespace is being deleted.
 #### Turning the policy off
 
-- To turn the policy off, upgrade once with `proxy.tls.pq.allowDowngrade=true` and no profile. The Job annotates and empties the floor and the Deployment loses the pq environment. A normal `helm upgrade` after that works, and a later upgrade with a profile raises the floor again.
+This is a consented downgrade of the TLS requirement, not a removal of the guard and not a rollback of the 2.3 posture. The ValidatingAdmissionPolicies, the bindings and the floor stay. A later upgrade can raise the floor again only because you used `allowDowngrade`.
+
+To lower the TLS requirement, upgrade once with `proxy.tls.pq.allowDowngrade=true` and no profile. The Job annotates and empties the floor and the Deployment loses the pq environment. Then run a normal `helm upgrade` without `allowDowngrade`, which clears the annotation. The policies and the floor stay.
+
+If you need to delete the objects, that is a support procedure. See the [support appendix](upgrade/v2.2.0-to-v2.3.0.md#appendix-removing-the-guard-objects-support-only).
+
 #### Uninstall
 
-- Uninstall leaves the policies, bindings and floor in place, so a later install cannot silently lower the floor.
+- Uninstall leaves the policies, bindings and floor in place, so a later install cannot silently lower the floor. That is the intended 2.3 posture, not an incomplete uninstall.
 - The floor is not a Helm object: the hook Job creates it, and `helm uninstall` does not delete it.
 - The proxy Service cannot be deleted while the floor is active unless the Service and the floor both carry `kafscale.io/pq-allow-downgrade=true`.
 - To uninstall and keep a strict floor, annotate the floor and the Service with that key, then run `helm uninstall`, then remove the annotation from the floor so a later install cannot lower it.
-- To uninstall after turning the policy off, run `helm upgrade` once with `proxy.tls.pq.allowDowngrade=true` and no profile, then `helm uninstall`. The Job lowers the floor under the annotation and the chart annotates the proxy Service. Then delete the policy bindings and the floor as in the section above.
+- To uninstall after lowering the TLS requirement, run `helm upgrade` once with `proxy.tls.pq.allowDowngrade=true` and no profile, then `helm uninstall`. The Job lowers the floor under the annotation and the chart annotates the proxy Service. Then delete the bindings, the policies and the floor of this release only. These labels are the ones the chart and the hook Job write (`app.kubernetes.io/instance` and `app.kubernetes.io/component=proxy-tls-floor`). Do not use the operator-release selector.
+
+```sh
+kubectl delete validatingadmissionpolicybinding -l app.kubernetes.io/instance=RELEASE
+kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance=RELEASE
+kubectl delete clusterproxytlsfloors -l app.kubernetes.io/instance=RELEASE,app.kubernetes.io/component=proxy-tls-floor
+```
+
+The same commands are in the [support appendix](upgrade/v2.2.0-to-v2.3.0.md#standalone-helm-proxy).
 
 ### Upgrading to 2.3.0
 
-A plain upgrade of a 2.2.0 install with default values needs no manual step and cannot fail on the proxy TLS guard.
+A plain upgrade of a 2.2.0 install with default values does not enable the guard and cannot fail on it. You still apply the CRDs first, as in Stage A of [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md). The guard itself adds no extra step until you opt in.
 
 #### Upgrade with default values
 
-- Automatic: the chart renders no CRD, Job, policy or floor, and the operator checks nothing new. The operator ClusterRole gains read access to `clusterproxytlsfloors` and the other floor kinds, which is harmless. Brokers scale as before, and the proxy stays in its current namespace.
+- The chart renders no floor CRD, Job, policy or floor, and the operator checks nothing new. The operator ClusterRole gains read access to `clusterproxytlsfloors` and the other floor kinds, which is harmless. Brokers scale as before, and the proxy stays in its current namespace. You still apply the KafscaleCluster and KafscaleTopic CRDs first, because Helm does not upgrade the `crds/` directory. Without that apply, the API server drops `spec.proxy.tls.pq` and `spec.lfsProxy.namespace`.
 #### Opting in
 
 - Opt in with `operator.proxyTLSFloorGuard.enabled=true` (operator) or a `proxy.tls.pq` policy (Helm). The `ClusterProxyTLSFloor` CRD is applied by the hook Job (pre and post install and upgrade) and by nothing you run. The `serviceAccount` check, the dedicated namespace check and the `spec.ports` requirement apply only then.
