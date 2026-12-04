@@ -131,16 +131,15 @@ func TestMovingTheProxyRemovesTheOldOneUnderTheTwoStepRelease(t *testing.T) {
 		}
 		floor := newProxyTLSFloorIn("px1", cluster)
 		err := c.Get(ctx, client.ObjectKeyFromObject(floor), floor)
-		if allow && !apierrors.IsNotFound(err) {
-			t.Fatal("under allowDowngrade the old floor is lowered and deleted", err)
+		if !apierrors.IsNotFound(err) {
+			t.Fatal("the old floor is lowered and deleted once the new floor holds the same policy", allow, err)
 		}
-		if !allow {
-			if err != nil {
-				t.Fatal("without allowDowngrade the old floor stays", err)
-			}
-			if floor.GetAnnotations()[proxyTLSAllowDowngradeAnnotation] != "" {
-				t.Fatal("the release must clear the allow annotation")
-			}
+		moved := newProxyTLSFloorIn("px2", cluster)
+		if err := c.Get(ctx, client.ObjectKeyFromObject(moved), moved); err != nil {
+			t.Fatal("the new floor must exist", err)
+		}
+		if profile, _, _ := unstructured.NestedString(moved.Object, "spec", "profile"); profile != cluster.Spec.Proxy.TLS.PQ.Profile {
+			t.Fatal("the new floor must carry the policy", profile)
 		}
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
+	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -290,15 +291,35 @@ func (r *ClusterReconciler) removeProxyOutside(ctx context.Context, cluster *kaf
 	if !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
 		return nil
 	}
+	return r.removeFloorsOutside(ctx, cluster, keep)
+}
+
+func (r *ClusterReconciler) removeFloorsOutside(ctx context.Context, cluster *kafscalev1.KafscaleCluster, keep string) error {
 	floors, err := r.clusterFloors(ctx, cluster)
 	if err != nil {
 		return err
 	}
+	var kept authn.PQPolicy
+	var stale []*unstructured.Unstructured
+	var policies []authn.PQPolicy
 	for _, floor := range floors {
-		if namespace, _, _ := unstructured.NestedString(floor.Object, "spec", "namespace"); namespace != keep {
-			if err := r.lowerAndDeleteFloor(ctx, floor); err != nil {
-				return err
-			}
+		policy, err := proxyTLSFloorSpecPolicy(floor)
+		if err != nil {
+			return err
+		}
+		if namespace, _, _ := unstructured.NestedString(floor.Object, "spec", "namespace"); namespace == keep {
+			kept = strongestProxyTLSPolicy(kept, policy)
+			continue
+		}
+		stale = append(stale, floor)
+		policies = append(policies, policy)
+	}
+	for i, floor := range stale {
+		if !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && proxyTLSWeaker(kept, policies[i]) {
+			continue
+		}
+		if err := r.lowerAndDeleteFloor(ctx, floor); err != nil {
+			return err
 		}
 	}
 	return nil
