@@ -326,4 +326,3 @@ func TestBrokerNamespaceRotationFailsClosed(t *testing.T) {
 		t.Fatal("the history needs the operator namespace", err)
 	}
 }
-

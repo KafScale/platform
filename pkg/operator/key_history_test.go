@@ -75,7 +75,9 @@ func TestKeyHistoryRetriesConflicts(t *testing.T) {
 	if seen := rc.history(); len(seen) != 1 {
 		t.Fatal(seen)
 	}
-	fault.err, fault.times = func() error { return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "secrets"}, keyHistoryIndex) }, 1
+	fault.err, fault.times = func() error {
+		return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "secrets"}, keyHistoryIndex)
+	}, 1
 	rc.setKey("tenant", "second")
 	rc.expect(brokerNamespaceRiskReason, "an AlreadyExists is retried")
 	if seen := rc.history(); len(seen) != 2 {

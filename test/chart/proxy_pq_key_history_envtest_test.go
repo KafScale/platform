@@ -42,7 +42,9 @@ func TestOperatorKeyHistoryAdmission(t *testing.T) {
 		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}, Data: map[string][]byte{"hmac-key": []byte("k")}}
 	}
 	denial := "only the operator service account " + operatorUser + " and cluster admins may write the forwarding key history"
-	p.activate(func() error { return tenant.Create(ctx, secret(admissionNamespace, "kafscale-key-history"), client.DryRunAll) })
+	p.activate(func() error {
+		return tenant.Create(ctx, secret(admissionNamespace, "kafscale-key-history"), client.DryRunAll)
+	})
 	assertDeniedWith(t, "a tenant writing the history index", tenant.Create(ctx, secret(admissionNamespace, "kafscale-key-history")), denial)
 	generated := secret(admissionNamespace, "")
 	generated.GenerateName = "kafscale-key-history-"
