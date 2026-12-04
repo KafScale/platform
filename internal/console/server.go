@@ -76,6 +76,7 @@ type ServerOptions struct {
 	Auth        AuthConfig
 	LFSHandlers *LFSHandlers
 	S3Namespace string
+	Guard       GuardOptions
 }
 
 // StartServer launches the HTTP console on the provided address. When store is
@@ -119,7 +120,11 @@ func NewMux(opts ServerOptions) (http.Handler, error) {
 	mux.Handle("/ui/", http.StripPrefix("/ui/", staticHandler))
 	mux.Handle("/favicon.ico", staticHandler)
 
-	handlers := &consoleHandlers{store: opts.Store, metrics: opts.Metrics, s3Namespace: strings.TrimSpace(opts.S3Namespace)}
+	logger := opts.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+	handlers := &consoleHandlers{store: opts.Store, metrics: opts.Metrics, s3Namespace: strings.TrimSpace(opts.S3Namespace), guard: opts.Guard, logger: logger}
 	mux.HandleFunc("/ui/api/auth/config", auth.handleConfig)
 	mux.HandleFunc("/ui/api/auth/session", auth.handleSession)
 	mux.HandleFunc("/ui/api/auth/login", auth.handleLogin)
@@ -128,6 +133,7 @@ func NewMux(opts ServerOptions) (http.Handler, error) {
 	mux.HandleFunc("/ui/api/status/topics", auth.requireAuth(handlers.handleCreateTopic))
 	mux.HandleFunc("/ui/api/status/topics/", auth.requireAuth(handlers.handleDeleteTopic))
 	mux.HandleFunc("/ui/api/metrics", auth.requireAuth(handlers.handleMetrics))
+	mux.HandleFunc("/ui/api/guard", auth.requireAuth(handlers.handleGuard))
 
 	// LFS Admin API routes
 	mux.HandleFunc("/ui/api/lfs/status", auth.requireAuth(opts.LFSHandlers.HandleStatus))
@@ -150,6 +156,8 @@ type consoleHandlers struct {
 	store       metadata.Store
 	metrics     MetricsProvider
 	s3Namespace string
+	guard       GuardOptions
+	logger      *log.Logger
 }
 
 type statusResponse struct {

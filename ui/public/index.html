@@ -61,6 +61,7 @@
       <div class="tab-bar">
         <div class="tab-buttons">
           <button class="tab-button active" data-tab="ops" type="button">Ops View</button>
+          <button class="tab-button" data-tab="guard" type="button">Guard overview</button>
           <button class="tab-button" data-tab="lfs" type="button">LFS Storage</button>
           <button class="tab-button" data-tab="advanced" type="button">Advanced</button>
         </div>
@@ -144,6 +145,14 @@
             </div>
           </div>
           <p id="metrics-status" class="muted">Waiting for samples…</p>
+        </section>
+      </div>
+
+      <div id="tab-guard" class="tab-panel">
+        <section>
+          <h2>Guard overview</h2>
+          <p class="guard-detail">Read only. This tab shows the quantum guard checks of each cluster and changes nothing.</p>
+          <div id="guard-overview"></div>
         </section>
       </div>
 

@@ -26,6 +26,7 @@ import (
 
 	consolepkg "github.com/KafScale/platform/v2/internal/console"
 	"github.com/KafScale/platform/v2/pkg/metadata"
+	"k8s.io/client-go/rest"
 )
 
 func main() {
@@ -42,6 +43,7 @@ func main() {
 		Logger:      log.Default(),
 		Auth:        authConfigFromEnv(),
 		S3Namespace: os.Getenv("KAFSCALE_S3_NAMESPACE"),
+		Guard:       buildGuardOptions(),
 	}
 	if metricsProvider := buildMetricsProvider(store); metricsProvider != nil {
 		opts.Metrics = metricsProvider
@@ -62,6 +64,24 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("kafscale console shutting down")
+}
+
+var inClusterConfig = rest.InClusterConfig
+
+func buildGuardOptions() consolepkg.GuardOptions {
+	options := consolepkg.GuardOptions{Enabled: os.Getenv("KAFSCALE_PROXY_TLS_GUARD") == "true"}
+	config, err := inClusterConfig()
+	if err != nil {
+		log.Printf("guard overview has no cluster access: %v", err)
+		return options
+	}
+	lister, err := consolepkg.NewKubeGuardLister(config)
+	if err != nil {
+		log.Printf("guard overview has no cluster access: %v", err)
+		return options
+	}
+	options.Clusters = lister
+	return options
 }
 
 func envOrDefault(key, fallback string) string {

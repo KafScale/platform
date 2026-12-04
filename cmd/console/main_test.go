@@ -25,6 +25,7 @@ import (
 
 	"github.com/KafScale/platform/v2/internal/testutil"
 	"github.com/KafScale/platform/v2/pkg/metadata"
+	"k8s.io/client-go/rest"
 )
 
 func TestBuildMetadataStoreUsesEtcdEnv(t *testing.T) {
@@ -132,5 +133,33 @@ func TestEnvOrDefaultConsoleAddr(t *testing.T) {
 	t.Setenv("KAFSCALE_CONSOLE_HTTP_ADDR", "127.0.0.1:9090")
 	if got := envOrDefault("KAFSCALE_CONSOLE_HTTP_ADDR", ":8080"); got != "127.0.0.1:9090" {
 		t.Fatalf("expected env override, got %q", got)
+	}
+}
+
+func TestBuildGuardOptions(t *testing.T) {
+	saved := inClusterConfig
+	t.Cleanup(func() { inClusterConfig = saved })
+	for _, tc := range []struct {
+		name    string
+		flag    string
+		config  *rest.Config
+		err     error
+		enabled bool
+		lister  bool
+	}{
+		{"outside Kubernetes", "true", nil, rest.ErrNotInCluster, true, false},
+		{"guard off in Kubernetes", "", &rest.Config{Host: "http://127.0.0.1:1"}, nil, false, true},
+		{"guard flag is exact", "yes", &rest.Config{Host: "http://127.0.0.1:1"}, nil, false, true},
+		{"guard on in Kubernetes", "true", &rest.Config{Host: "http://127.0.0.1:1"}, nil, true, true},
+		{"unusable cluster config", "true", &rest.Config{Host: "://bad"}, nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KAFSCALE_PROXY_TLS_GUARD", tc.flag)
+			inClusterConfig = func() (*rest.Config, error) { return tc.config, tc.err }
+			got := buildGuardOptions()
+			if got.Enabled != tc.enabled || (got.Clusters != nil) != tc.lister {
+				t.Fatalf("enabled=%v lister=%v, want enabled=%v lister=%v", got.Enabled, got.Clusters != nil, tc.enabled, tc.lister)
+			}
+		})
 	}
 }
