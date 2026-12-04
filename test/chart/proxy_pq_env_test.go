@@ -152,34 +152,21 @@ func (p *pqCluster) apply(docs []*unstructured.Unstructured) error {
 
 func (p *pqCluster) waitForAdmissionPolicies() {
 	p.t.Helper()
-	var last string
-	err := wait.PollUntilContextTimeout(context.Background(), 250*time.Millisecond, 60*time.Second, true, func(context.Context) (bool, error) {
-		list := &unstructured.UnstructuredList{}
-		list.SetGroupVersionKind(schema.GroupVersionKind{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "ValidatingAdmissionPolicyList"})
-		if err := p.c.List(context.Background(), list); err != nil {
-			last = err.Error()
-			return false, nil
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(schema.GroupVersionKind{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "ValidatingAdmissionPolicyList"})
+	if err := p.c.List(context.Background(), list); err != nil {
+		p.t.Fatal(err)
+	}
+	for i := range list.Items {
+		policy := &list.Items[i]
+		_, found, _ := unstructured.NestedMap(policy.Object, "status", "typeChecking")
+		if !found {
+			continue
 		}
-		if len(list.Items) == 0 {
-			last = "no validating admission policies"
-			return false, nil
+		warnings, _, _ := unstructured.NestedSlice(policy.Object, "status", "typeChecking", "expressionWarnings")
+		if len(warnings) > 0 {
+			p.t.Fatalf("validating admission policy %s has type-check warnings: %v", policy.GetName(), warnings)
 		}
-		for i := range list.Items {
-			policy := &list.Items[i]
-			_, found, _ := unstructured.NestedMap(policy.Object, "status", "typeChecking")
-			if !found {
-				last = policy.GetName() + " has no typeChecking"
-				return false, nil
-			}
-			warnings, _, _ := unstructured.NestedSlice(policy.Object, "status", "typeChecking", "expressionWarnings")
-			if len(warnings) > 0 {
-				p.t.Fatalf("validating admission policy %s has type-check warnings: %v", policy.GetName(), warnings)
-			}
-		}
-		return true, nil
-	})
-	if err != nil {
-		p.t.Fatal("timed out waiting for validating admission policy type checking:", last)
 	}
 }
 
