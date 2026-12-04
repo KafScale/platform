@@ -220,7 +220,7 @@ func guardChecks(cluster *kafscalev1.KafscaleCluster) []guardCheck {
 	checks := []guardCheck{}
 	for _, name := range guardConditionOrder {
 		for _, condition := range cluster.Status.Conditions {
-			if condition.Type == name {
+			if condition.Type == name && (name != guardPolicyCondition || cluster.Spec.LfsProxy.Enabled) {
 				checks = append(checks, guardCheckFor(condition, cluster.Generation))
 			}
 		}

@@ -152,7 +152,7 @@ func TestGuardStates(t *testing.T) {
 		{"protected without a CRD condition", true, dropCondition(healthyConditions(), guardCRDCondition), "hybrid-cnsa", true, dedicated, guardStateProtected, "", time.Hour},
 		{"no policy", true, []metav1.Condition{guardCondition(guardPolicyCondition, metav1.ConditionFalse, guardAppliedReason, time.Minute), guardCondition(guardCRDCondition, metav1.ConditionTrue, guardCRDCondition, time.Hour)}, "", true, dedicated, guardStateNoPolicy, "", time.Minute},
 		{"no policy and no conditions", true, nil, "", false, "", guardStateNoPolicy, "", 0},
-		{"policy but no proxy", true, dropCondition(dropCondition(healthyConditions(), guardProxyCondition), guardBrokerCondition), "hybrid-cnsa", false, dedicated, guardStateNoPolicy, "", 3 * time.Hour},
+		{"policy but no proxy", true, dropCondition(dropCondition(healthyConditions(), guardProxyCondition), guardBrokerCondition), "hybrid-cnsa", false, dedicated, guardStateNoPolicy, "", 4 * time.Hour},
 		{"a policy kept by the floor is in force", true, healthyConditions(), "", true, dedicated, guardStateProtected, "", time.Hour},
 		{"a policy kept by the floor needs every check", true, dropCondition(healthyConditions(), guardBrokerCondition), "", true, dedicated, guardStateDegraded, guardPendingReason, 0},
 		{"proxy check missing", true, dropCondition(healthyConditions(), guardProxyCondition), "hybrid-cnsa", true, dedicated, guardStateDegraded, guardPendingReason, 0},
@@ -488,5 +488,22 @@ func TestGuardListCache(t *testing.T) {
 	}
 	if _, err := cache.ListClusters(ctx); err == nil || source.calls != 4 {
 		t.Fatal("an error is not cached", source.calls)
+	}
+}
+
+func TestGuardProxyDisabledIgnoresTheLeftoverPolicyCondition(t *testing.T) {
+	leftover := guardCondition(guardPolicyCondition, metav1.ConditionFalse, guardAppliedReason, time.Hour)
+	leftover.ObservedGeneration = 7
+	crd := guardCondition(guardCRDCondition, metav1.ConditionTrue, guardCRDCondition, time.Hour)
+	crd.ObservedGeneration = 8
+	cluster := guardFixture([]metav1.Condition{leftover, crd}, "hybrid-cnsa", false, "")
+	cluster.Generation = 8
+	got := guardClusterFor(true, cluster)
+	if got.State != guardStateNoPolicy || got.Summary != "The proxy is not enabled, so no policy is in force." || len(got.Checks) != 1 || got.Checks[0].Type != guardCRDCondition {
+		t.Fatalf("%+v", got)
+	}
+	cluster.Spec.LfsProxy.Enabled = true
+	if got := guardClusterFor(true, cluster); got.Reason != guardPendingReason || len(got.Checks) != 2 {
+		t.Fatalf("with the proxy enabled the stale condition is pending: %+v", got)
 	}
 }
