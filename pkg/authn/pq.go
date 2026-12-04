@@ -43,6 +43,7 @@ const (
 	ListenerKafka        = "kafka"
 	ListenerLFSHTTP      = "lfs_http"
 	maxPendingRejections = 4096
+	pendingRejectionTTL  = 10 * time.Second
 )
 
 var ErrKeyExchangeRejected = errors.New("key exchange rejected by the post-quantum policy")
@@ -142,7 +143,8 @@ type TLSObserver struct {
 	limiter     *logLimiter
 	mu          sync.Mutex
 	serverCerts map[[sha256.Size]byte]struct{}
-	pending     map[string]struct{}
+	pending     map[string]time.Time
+	now         func() time.Time
 }
 
 func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration) *TLSObserver {
@@ -154,7 +156,8 @@ func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration
 		rejected:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_rejected_total", Help: "Proxy TLS handshakes rejected by the post-quantum policy, by reason."}, []string{"reason"}),
 		limiter:     &logLimiter{interval: interval, now: time.Now, last: map[string]time.Time{}, suppressed: map[string]int{}},
 		serverCerts: map[[sha256.Size]byte]struct{}{},
-		pending:     map[string]struct{}{},
+		pending:     map[string]time.Time{},
+		now:         time.Now,
 	}
 }
 
@@ -206,22 +209,47 @@ func (o *TLSObserver) reject(listener, remote string, pq bool, groups string) er
 	o.rejected.WithLabelValues(reason).Inc()
 	if remote != "" {
 		o.mu.Lock()
-		if len(o.pending) >= maxPendingRejections {
-			clear(o.pending)
-		}
-		o.pending[remote] = struct{}{}
+		o.recordRejection(remote)
 		o.mu.Unlock()
 	}
 	o.log(slog.LevelWarn, "reject:"+listener+":"+reason, "proxy TLS handshake rejected by the post-quantum policy", "listener", listener, "reason", reason, "remote_addr", remote, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)
 	return fmt.Errorf("%w (%s)", ErrKeyExchangeRejected, reason)
 }
 
+func (o *TLSObserver) recordRejection(remote string) {
+	now := o.now()
+	o.dropExpiredRejections(now)
+	if _, known := o.pending[remote]; !known && len(o.pending) >= maxPendingRejections {
+		o.dropOldestRejection()
+	}
+	o.pending[remote] = now
+}
+
+func (o *TLSObserver) dropExpiredRejections(now time.Time) {
+	for remote, seen := range o.pending {
+		if now.Sub(seen) >= pendingRejectionTTL {
+			delete(o.pending, remote)
+		}
+	}
+}
+
+func (o *TLSObserver) dropOldestRejection() {
+	var oldest string
+	var seen time.Time
+	for remote, when := range o.pending {
+		if oldest == "" || when.Before(seen) {
+			oldest, seen = remote, when
+		}
+	}
+	delete(o.pending, oldest)
+}
+
 func (o *TLSObserver) ConsumeRejection(remote string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	_, ok := o.pending[remote]
+	seen, ok := o.pending[remote]
 	delete(o.pending, remote)
-	return ok
+	return ok && o.now().Sub(seen) < pendingRejectionTTL
 }
 
 func remoteAddr(conn net.Conn) string {

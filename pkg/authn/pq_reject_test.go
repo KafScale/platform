@@ -112,16 +112,46 @@ func TestRequirePQAcceptsEveryMLKEMGroup(t *testing.T) {
 
 func TestPendingRejectionsAreBounded(t *testing.T) {
 	observer, _ := newTestObserver(t, PQPolicy{RequirePQ: true})
-	for i := 0; i <= maxPendingRejections; i++ {
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	observer.now = func() time.Time { return now }
+	for i := 0; i < maxPendingRejections; i++ {
+		now = time.Date(2026, 12, 4, 10, 0, 0, i*int(time.Millisecond), time.UTC)
 		_ = observer.reject(ListenerKafka, fmt.Sprintf("10.0.0.1:%d", i), false, "[X25519]")
 	}
-	if len(observer.pending) != 1 || observer.ConsumeRejection("10.0.0.1:0") {
-		t.Fatal("a full set of pending rejections must be dropped, not grow", len(observer.pending))
+	if len(observer.pending) != maxPendingRejections {
+		t.Fatal("the pending set should fill to its cap", len(observer.pending))
+	}
+	now = now.Add(time.Millisecond)
+	_ = observer.reject(ListenerKafka, fmt.Sprintf("10.0.0.1:%d", maxPendingRejections), false, "[X25519]")
+	if len(observer.pending) != maxPendingRejections {
+		t.Fatal("the pending set must stay bounded", len(observer.pending))
+	}
+	if observer.ConsumeRejection("10.0.0.1:0") {
+		t.Fatal("the oldest rejection is evicted when the set is full")
+	}
+	if !observer.ConsumeRejection("10.0.0.1:1") {
+		t.Fatal("a still-fresh rejection must survive when the set is full")
 	}
 	last := fmt.Sprintf("10.0.0.1:%d", maxPendingRejections)
 	if !observer.ConsumeRejection(last) || observer.ConsumeRejection(last) {
 		t.Fatal("the newest rejection must be recorded and consumed once")
 	}
+
+	now = time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+	_ = observer.reject(ListenerKafka, "10.0.0.9:1", false, "[X25519]")
+	_ = observer.reject(ListenerKafka, "10.0.0.9:2", false, "[X25519]")
+	now = now.Add(pendingRejectionTTL)
+	if observer.ConsumeRejection("10.0.0.9:1") {
+		t.Fatal("an expired rejection must not be consumed")
+	}
+	_ = observer.reject(ListenerKafka, "10.0.0.9:3", false, "[X25519]")
+	if _, stale := observer.pending["10.0.0.9:2"]; stale || len(observer.pending) != 1 {
+		t.Fatal("expired rejections must be dropped before a new one is stored", observer.pending)
+	}
+	if !observer.ConsumeRejection("10.0.0.9:3") {
+		t.Fatal("a rejection recorded after expired ones were dropped must be kept")
+	}
+
 	if remoteAddr(nil) != "" {
 		t.Fatal("a nil conn has no address")
 	}
