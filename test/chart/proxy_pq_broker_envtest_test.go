@@ -24,8 +24,8 @@ const (
 	replicaSetUser    = "system:serviceaccount:kube-system:replicaset-controller"
 	jobControllerUser = "system:serviceaccount:kube-system:job-controller"
 	brokerDenial      = "only the broker StatefulSet and the proxy may run pods"
-	brokerNPDenial    = "only the KafScale operator may write a NetworkPolicy"
-	brokerSTSDenial   = "only the KafScale operator may write the broker StatefulSet"
+	brokerNPDenial    = "only the KafScale operator, a cluster admin, or a trusted subject may write a NetworkPolicy"
+	brokerSTSDenial   = "only the KafScale operator, a cluster admin, or a trusted subject may write the broker StatefulSet"
 	brokerExecDenial  = "exec, attach and port-forward into the broker pods"
 )
 

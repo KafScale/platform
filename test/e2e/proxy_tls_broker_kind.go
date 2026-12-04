@@ -189,7 +189,7 @@ spec:
 		t.Fatalf("the operator could not write its NetworkPolicy: %v\n%s", err, truncateOutput(out))
 	}
 
-	npDenial := "only the KafScale operator may write a NetworkPolicy"
+	npDenial := "only the KafScale operator, a cluster admin, or a trusted subject may write a NetworkPolicy"
 	for label, selector := range map[string]string{"the broker labels": brokers, "every pod": "{}", "an In expression": `{"matchExpressions": [{"key": "app", "operator": "In", "values": ["kafscale-broker"]}]}`} {
 		out, err := k.applyManifest(k.asTenant, "open", kindNetworkPolicy(tenant, "open", selector))
 		k.denied("a tenant NetworkPolicy selecting "+label, out, err, npDenial)
@@ -212,7 +212,7 @@ spec:
 	k.tenantDenied("a tenant debug container on a broker Pod", podDenial, "-n", tenant, "debug", "demo-broker-0", "--image=busybox:1.36", "--profile=general")
 	k.tenantDenied("a tenant exec into a broker Pod", "exec, attach and port-forward", "-n", tenant, "exec", "demo-broker-0", "--", "/pause")
 	k.tenantDenied("a tenant attach to a broker Pod", "exec, attach and port-forward", "-n", tenant, "attach", "demo-broker-0")
-	k.tenantDenied("a tenant scaling the broker StatefulSet by patch", "only the KafScale operator may write the broker StatefulSet", "-n", tenant, "patch", "statefulset", "demo-broker", "--type", "merge", "-p", `{"spec":{"template":{"metadata":{"annotations":{"x":"y"}}}}}`)
+	k.tenantDenied("a tenant scaling the broker StatefulSet by patch", "only the KafScale operator, a cluster admin, or a trusted subject may write the broker StatefulSet", "-n", tenant, "patch", "statefulset", "demo-broker", "--type", "merge", "-p", `{"spec":{"template":{"metadata":{"annotations":{"x":"y"}}}}}`)
 
 	if out, err := k.applyManifest(k.asTenant, "rogue", kindKeyWorkload(tenant, "Deployment", "rogue")); err != nil {
 		t.Fatalf("the tenant Deployment itself is admitted: %v\n%s", err, truncateOutput(out))
