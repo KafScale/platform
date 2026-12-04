@@ -56,6 +56,7 @@ func (r *ClusterReconciler) reconcileLfsProxyResources(ctx context.Context, clus
 		return r.deleteLfsProxyResources(ctx, cluster)
 	}
 	if !r.proxyNamespaceGate(ctx, cluster) {
+		holdBackProxyTLSCondition(cluster)
 		return nil
 	}
 	err := r.writeLfsProxy(ctx, cluster, endpoints)
@@ -72,6 +73,9 @@ func (r *ClusterReconciler) writeLfsProxy(ctx context.Context, cluster *kafscale
 		return err
 	}
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, endpoints); err != nil {
+		return err
+	}
+	if err := r.removeFloorsOutside(ctx, cluster, proxyNamespace(cluster)); err != nil {
 		return err
 	}
 	if err := r.reconcileLfsProxyService(ctx, cluster); err != nil {

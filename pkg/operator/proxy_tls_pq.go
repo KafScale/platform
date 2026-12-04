@@ -46,6 +46,7 @@ const (
 	proxyTLSRestoreReason             = "ProxyTLSPolicyRestored"
 	proxyTLSDowngradeBlockedReason    = "ProxyTLSPolicyDowngradeBlocked"
 	proxyTLSDowngradeBlockedCondition = "ProxyTLSPolicyDowngradeBlocked"
+	proxyTLSHeldBackReason            = "ProxyTLSPolicyHeldBack"
 	proxyTLSPolicyAnnotation          = "kafscale.io/proxy-tls-policy"
 	proxyTLSAllowDowngradeAnnotation  = "kafscale.io/pq-allow-downgrade"
 	proxyTLSFloorApp                  = "kafscale-proxy-tls-floor"
@@ -522,6 +523,22 @@ func (r *ClusterReconciler) setProxyTLSDowngradeCondition(cluster *kafscalev1.Ka
 		condition.Message = fmt.Sprintf("proxy TLS policy is profile %q require_pq=%t", applied.Profile, applied.RequirePQ)
 	}
 	meta.SetStatusCondition(&cluster.Status.Conditions, condition)
+}
+
+func holdBackProxyTLSCondition(cluster *kafscalev1.KafscaleCluster) {
+	reason, message := "", ""
+	if gate := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition); gate != nil {
+		reason, message = gate.Reason, gate.Message
+	}
+	pq := cluster.Spec.Proxy.TLS.PQ
+	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+		Type:               proxyTLSDowngradeBlockedCondition,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: cluster.Generation,
+		LastTransitionTime: metav1.Now(),
+		Reason:             proxyTLSHeldBackReason,
+		Message:            fmt.Sprintf("proxy TLS policy profile %q require_pq=%t is not applied: the operator writes no proxy until %s is True (%s: %s)", pq.Profile, pq.RequirePQ, proxyNamespaceCondition, reason, message),
+	})
 }
 
 func (r *ClusterReconciler) loadLiveProxyTLS(ctx context.Context, deploy *appsv1.Deployment) ([]corev1.EnvVar, string, error) {
