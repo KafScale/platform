@@ -691,7 +691,9 @@ func (p *proxy) handleConnection(ctx context.Context, conn net.Conn) {
 	if p.security != nil {
 		secured, authenticatedCtx, err := p.security.authenticate(ctx, conn)
 		if err != nil {
-			p.logger.Warn("client authentication failed", "remote_addr", conn.RemoteAddr().String(), "error", err)
+			if !errors.Is(err, authn.ErrKeyExchangeRejected) {
+				p.logger.Warn("client authentication failed", "remote_addr", conn.RemoteAddr().String(), "error", err)
+			}
 			return
 		}
 		conn, ctx = secured, authenticatedCtx

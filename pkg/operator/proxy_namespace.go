@@ -471,12 +471,14 @@ func (r *ClusterReconciler) proxyNamespaceGate(ctx context.Context, cluster *kaf
 	}
 	if !set {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, proxyNamespaceCondition)
+		meta.RemoveStatusCondition(&cluster.Status.Conditions, brokerNamespaceCondition)
 		return true
 	}
 	if condition.Status != metav1.ConditionTrue {
 		logger.Info("WARNING: the proxy namespace check did not pass", "reason", condition.Reason, "message", condition.Message)
 	}
 	r.setProxyNamespaceCondition(cluster, condition)
+	r.syncBrokerNamespaceCondition(ctx, cluster)
 	return ok
 }
 

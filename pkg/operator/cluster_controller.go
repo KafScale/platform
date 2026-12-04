@@ -153,8 +153,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		Message:            "Etcd metadata publish succeeded",
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	})
-	if message, notReady := proxyNamespaceNotReady(&cluster); notReady {
-		if err := r.updateStatus(ctx, &cluster, metav1.ConditionFalse, proxyNamespaceRiskReason, message); err != nil {
+	if reason, message, notReady := isolationNotReady(&cluster); notReady {
+		if err := r.updateStatus(ctx, &cluster, metav1.ConditionFalse, reason, message); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: notReadyRequeueDelay(r.requeueDelay(req.NamespacedName, snapshotRecheck))}, nil

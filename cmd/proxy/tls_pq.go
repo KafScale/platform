@@ -19,8 +19,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -122,4 +124,34 @@ func (m *lfsModule) configureHTTPTLSObserver() error {
 	m.tlsObserver.CheckServerCertificates([]tls.Certificate{cert}, authn.ListenerLFSHTTP)
 	m.tlsObserver.Configure(m.httpTLSConfig, authn.ListenerLFSHTTP)
 	return nil
+}
+
+const httpHandshakeErrorPrefix = "http: TLS handshake error from "
+
+type httpErrorLogWriter struct {
+	observer *authn.TLSObserver
+	logger   *slog.Logger
+}
+
+func (w httpErrorLogWriter) Write(line []byte) (int, error) {
+	rest, handshake := strings.CutPrefix(string(line), httpHandshakeErrorPrefix)
+	if !handshake {
+		w.logger.Warn("lfs http connection error", "reason", "other")
+		return len(line), nil
+	}
+	remote := ""
+	if candidate, _, found := strings.Cut(rest, ": "); found {
+		if addr, err := netip.ParseAddrPort(strings.NewReplacer("\r", "", "\n", "").Replace(candidate)); err == nil {
+			remote = addr.String()
+		}
+	}
+	if remote != "" && w.observer != nil && w.observer.ConsumeRejection(remote) {
+		return len(line), nil
+	}
+	w.logger.Warn("lfs http connection error", "reason", "tls_handshake", "remote_addr", remote)
+	return len(line), nil
+}
+
+func lfsHTTPErrorLog(observer *authn.TLSObserver, logger *slog.Logger) *log.Logger {
+	return log.New(httpErrorLogWriter{observer: observer, logger: logger}, "", 0)
 }

@@ -425,6 +425,11 @@ func fillProxyTLSFloor(floor *unstructured.Unstructured, cluster *kafscalev1.Kaf
 	}
 	annotations[proxyClusterAnnotation] = cluster.Name
 	annotations[proxyClusterNamespaceAnnotation] = cluster.Namespace
+	if secret := strings.TrimSpace(cluster.Spec.Security.IdentitySecretRef); secret != "" {
+		annotations[proxyIdentitySecretAnnotation] = secret
+	} else {
+		delete(annotations, proxyIdentitySecretAnnotation)
+	}
 	floor.SetAnnotations(annotations)
 	_ = unstructured.SetNestedField(floor.Object, proxyNamespace(cluster), "spec", "namespace")
 	_ = unstructured.SetNestedField(floor.Object, policy.Profile, "spec", "profile")

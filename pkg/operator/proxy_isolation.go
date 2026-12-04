@@ -117,7 +117,7 @@ func ruleVerb(verbs []string, wanted ...string) bool {
 	return false
 }
 
-var riskyWriteResources = []string{"pods", "pods/exec", "pods/attach", "pods/ephemeralcontainers", "services", "services/status", "endpoints", "endpointslices", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs", "serviceaccounts/token", "secrets"}
+var riskyWriteResources = []string{"pods", "pods/exec", "pods/attach", "pods/ephemeralcontainers", "services", "services/status", "endpoints", "endpointslices", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs", "cronjobs", "serviceaccounts/token", "secrets", "networkpolicies", "kafscaleclusters"}
 
 func riskyRule(rule rbacv1.PolicyRule) bool {
 	if ruleVerb(rule.Verbs, "impersonate", "bind", "escalate") {

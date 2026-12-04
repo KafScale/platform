@@ -20,8 +20,10 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -40,7 +42,13 @@ const (
 	ClassicalCertNotice  = "the certificate is classical, so the server identity is not quantum resistant"
 	ListenerKafka        = "kafka"
 	ListenerLFSHTTP      = "lfs_http"
+	maxPendingRejections = 4096
+	pendingRejectionTTL  = 10 * time.Second
 )
+
+var ErrKeyExchangeRejected = errors.New("key exchange rejected by the post-quantum policy")
+
+var pqGroups = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024}
 
 type PQPolicy struct {
 	Profile   string
@@ -80,6 +88,9 @@ func (p PQPolicy) Groups() []tls.CurveID {
 	case TLSProfileStrict:
 		return []tls.CurveID{tls.MLKEM1024}
 	}
+	if p.RequirePQ {
+		return slices.Clone(pqGroups)
+	}
 	return nil
 }
 
@@ -87,7 +98,7 @@ func (p PQPolicy) Accepts(group tls.CurveID) bool {
 	if groups := p.Groups(); groups != nil {
 		return slices.Contains(groups, group)
 	}
-	return !p.RequirePQ || IsPQGroup(group)
+	return true
 }
 
 func (p PQPolicy) Apply(config *tls.Config) {
@@ -98,11 +109,7 @@ func (p PQPolicy) Apply(config *tls.Config) {
 }
 
 func IsPQGroup(group tls.CurveID) bool {
-	switch group {
-	case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024:
-		return true
-	}
-	return false
+	return slices.Contains(pqGroups, group)
 }
 
 func GroupName(group tls.CurveID) string {
@@ -136,6 +143,8 @@ type TLSObserver struct {
 	limiter     *logLimiter
 	mu          sync.Mutex
 	serverCerts map[[sha256.Size]byte]struct{}
+	pending     map[string]time.Time
+	now         func() time.Time
 }
 
 func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration) *TLSObserver {
@@ -147,6 +156,8 @@ func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration
 		rejected:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_rejected_total", Help: "Proxy TLS handshakes rejected by the post-quantum policy, by reason."}, []string{"reason"}),
 		limiter:     &logLimiter{interval: interval, now: time.Now, last: map[string]time.Time{}, suppressed: map[string]int{}},
 		serverCerts: map[[sha256.Size]byte]struct{}{},
+		pending:     map[string]time.Time{},
+		now:         time.Now,
 	}
 }
 
@@ -169,16 +180,16 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 	o.policy.Apply(config)
 	if o.policy.Enforced() {
 		config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts) {
-				return nil, nil
+			if !slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts) {
+				_ = o.reject(listener, remoteAddr(hello.Conn), slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), fmt.Sprint(hello.SupportedCurves))
 			}
-			return nil, o.reject(listener, slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), fmt.Sprint(hello.SupportedCurves))
+			return nil, nil
 		}
 	}
 	verify := config.VerifyConnection
 	config.VerifyConnection = func(state tls.ConnectionState) error {
 		if o.policy.Enforced() && !o.policy.Accepts(state.CurveID) {
-			return o.reject(listener, IsPQGroup(state.CurveID), GroupName(state.CurveID))
+			return o.reject(listener, "", IsPQGroup(state.CurveID), GroupName(state.CurveID))
 		}
 		if verify != nil {
 			if err := verify(state); err != nil {
@@ -190,14 +201,62 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 	}
 }
 
-func (o *TLSObserver) reject(listener string, pq bool, groups string) error {
+func (o *TLSObserver) reject(listener, remote string, pq bool, groups string) error {
 	reason := "classical_fallback"
 	if pq {
 		reason = "profile_mismatch"
 	}
 	o.rejected.WithLabelValues(reason).Inc()
-	o.log(slog.LevelWarn, "reject:"+listener+":"+reason, "proxy TLS handshake rejected by the post-quantum policy", "listener", listener, "reason", reason, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)
-	return fmt.Errorf("tls: key exchange rejected by the post-quantum policy (%s)", reason)
+	if remote != "" {
+		o.mu.Lock()
+		o.recordRejection(remote)
+		o.mu.Unlock()
+	}
+	o.log(slog.LevelWarn, "reject:"+listener+":"+reason, "proxy TLS handshake rejected by the post-quantum policy", "listener", listener, "reason", reason, "remote_addr", remote, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)
+	return fmt.Errorf("%w (%s)", ErrKeyExchangeRejected, reason)
+}
+
+func (o *TLSObserver) recordRejection(remote string) {
+	now := o.now()
+	o.dropExpiredRejections(now)
+	if _, known := o.pending[remote]; !known && len(o.pending) >= maxPendingRejections {
+		o.dropOldestRejection()
+	}
+	o.pending[remote] = now
+}
+
+func (o *TLSObserver) dropExpiredRejections(now time.Time) {
+	for remote, seen := range o.pending {
+		if now.Sub(seen) >= pendingRejectionTTL {
+			delete(o.pending, remote)
+		}
+	}
+}
+
+func (o *TLSObserver) dropOldestRejection() {
+	var oldest string
+	var seen time.Time
+	for remote, when := range o.pending {
+		if oldest == "" || when.Before(seen) {
+			oldest, seen = remote, when
+		}
+	}
+	delete(o.pending, oldest)
+}
+
+func (o *TLSObserver) ConsumeRejection(remote string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	seen, ok := o.pending[remote]
+	delete(o.pending, remote)
+	return ok && o.now().Sub(seen) < pendingRejectionTTL
+}
+
+func remoteAddr(conn net.Conn) string {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return ""
+	}
+	return conn.RemoteAddr().String()
 }
 
 func (o *TLSObserver) Observe(state tls.ConnectionState, listener string) {

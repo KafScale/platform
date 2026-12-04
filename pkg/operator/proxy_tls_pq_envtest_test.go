@@ -156,11 +156,16 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 				container.Env[i].Value = "false"
 			}
 		}
+		deployment.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "i", Image: "busybox:1.36"}}
 		return c.Update(ctx, deployment)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	waitForPolicy(authn.TLSProfileStrict, "true")
+	waitUntil(t, "the added init container removed", func() bool {
+		deployment := &appsv1.Deployment{}
+		return c.Get(ctx, client.ObjectKey{Namespace: "default", Name: lfsProxyName(cluster)}, deployment) == nil && len(deployment.Spec.Template.Spec.InitContainers) == 0
+	})
 
 	if err := update(func(pq *kafscalev1.ProxyTLSPQSpec) {
 		*pq = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileHybridCNSA, AllowDowngrade: true}
