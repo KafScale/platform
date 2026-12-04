@@ -373,12 +373,12 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "externalIPsAllowed", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
+	for _, want := range []string{"app: kafscale-proxy-tls-floor", "kafscale.io/operator-release: \"default.pq\"", "operator-proxy-sec", "operator-proxy-exec", "operator-proxy-ns", "externalIPsAllowed", "KAFSCALE_OPERATOR_RELEASE", "KAFSCALE_PROXY_TRUSTED_SUBJECTS", `resources: ["clusterproxytlsfloors"]`, "validationActions: [\"Deny\"]", "helm.sh/resource-policy: keep", `resources: ["pods"]`, `resources: ["pods/ephemeralcontainers"]`, `resources: ["services"]`, `resources: ["services/status"]`, `resources: ["endpointslices"]`, "parameterNotFoundAction: Deny", "operator-proxy-pod", "operator-proxy-eph", "operator-proxy-svc", "operator-proxy-eps", "operator-proxy-sts", "operator-proxy-net", "operator-proxy-broker-np", "operator-proxy-broker-pod", "operator-proxy-broker-sts", "operator-proxy-broker-exec", `resources: ["networkpolicies"]`, `"pods/portforward"`, `"kafscale.io/identity-secret" in params.metadata.annotations`, `c.name == "lfs-proxy"`, "name: KAFSCALE_PROXY_TLS_GUARD", `request.userInfo.username == "system:serviceaccount:default:pq-kafscale"`} {
 		if !strings.Contains(out, want) {
 			t.Fatal("operator guards miss", want)
 		}
 	}
-	if strings.Count(out, "parameterNotFoundAction: Allow") != 5 {
+	if strings.Count(out, "parameterNotFoundAction: Allow") != 9 {
 		t.Fatal("only the guards that cannot be narrowed to a proxy label may allow a missing floor")
 	}
 	for _, doc := range strings.Split(out, "\n---\n") {

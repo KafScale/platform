@@ -444,3 +444,9 @@ spec:
 - expression: 'request.operation != "UPDATE" || variables.oldAllow || (!variables.lowered && variables.sameSpec && variables.sameMeta)'
   message: 'the ClusterProxyTLSFloor cannot be lowered, and its image, ports, services, secrets, serviceAnnotations, serviceType, namespace, labels and annotations cannot change, unless it already carries the annotation kafscale.io/pq-allow-downgrade "true"'
 {{- end -}}
+
+{{- define "kafscale.pq.quoted" -}}
+{{- $quoted := list -}}
+{{- range . }}{{ $quoted = append $quoted (quote .) }}{{ end -}}
+[{{ join ", " $quoted }}]
+{{- end -}}
