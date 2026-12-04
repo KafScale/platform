@@ -386,6 +386,9 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 			t.Fatal("the operator Service policies must not depend on a label the writer controls", doc)
 		}
 	}
+	if strings.Count(out, `authorizer.group("*").resource("*").check("*").allowed()`) != 4 {
+		t.Fatal("each broker policy must treat a cluster wide administrator as an admin")
+	}
 	if strings.Contains(out, `request.userInfo.username.startsWith("system:serviceaccount:kube-system:")`) {
 		t.Fatal("the broker policies must not exempt every kube-system service account")
 	}
