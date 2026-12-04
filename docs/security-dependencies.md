@@ -30,10 +30,26 @@ The security changes are based on PR #332. Alert closure must be checked on
 | golang.org/x/crypto | 0.59.0 | Root, SQL and Iceberg Go modules |
 | go-jose/v4 | 4.1.6 | Iceberg processor |
 | andybalholm/brotli | 1.2.7 | Iceberg processor |
-| fast-xml-parser | 5.12.0 | Node LFS SDK; compatible XML builder 1.3.1 |
+| fast-xml-parser | no longer a dependency | Node LFS SDK; the xml-builder overrides were dropped, and xml-builder 3.972.43 no longer depends on fast-xml-parser |
+| tar | 7.5.24 | Node LFS SDK |
 | Go build toolchain | 1.27.4 | Go modules and container builders |
 | etcd | 3.6.14 | Root/Iceberg modules, managed server and snapshot tools |
 | etcd | 3.5.33 | SQL module and Docker Compose |
+
+## JavaScript LFS SDK `tar` dependency
+
+The JavaScript LFS SDK (`lfs-client-sdk/js`) depends on Confluent's
+`@confluentinc/kafka-javascript` client.
+
+- Its installer, `@mapbox/node-pre-gyp`, uses `tar` only at install
+time to unpack Confluent's prebuilt binary. There is no runtime use.
+- `node-pre-gyp` 2.0.3 and 2.0.4-pre.0, and client 1.11.1, do not
+support `tar` 8.
+- `tar` is pinned to 7.5.24, the latest 7.x, until Confluent supports
+`tar` 8.
+- `fast-xml-parser` is no longer a dependency. The `@aws-sdk/xml-builder`
+pins were dropped, and xml-builder 3.972.43 no longer depends on it.
+- This is tracked in [#509](https://github.com/KafScale/platform/issues/509).
 
 ## Python lock files
 
