@@ -125,11 +125,7 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		deploy.Spec.Template.Labels = labels
 		setACLChecksum(&deploy.Spec.Template, checksum)
 		setS3CredentialsChecksum(&deploy.Spec.Template, s3Checksum, s3ChecksumKnown)
-		deploy.Spec.Template.Spec.SecurityContext = restrictedPodSecurityContext(true)
-		deploy.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
-		deploy.Spec.Template.Spec.Containers = []corev1.Container{
-			r.lfsProxyContainer(cluster, endpoints, decision.image),
-		}
+		deploy.Spec.Template.Spec = renderedProxyPodSpec(r.lfsProxyContainer(cluster, endpoints, decision.image))
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
@@ -141,6 +137,19 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 	}
 	r.recordProxyTLS(ctx, cluster, liveEnv, liveAnn, decision, result)
 	return nil
+}
+
+func renderedProxyPodSpec(container corev1.Container) corev1.PodSpec {
+	grace := int64(corev1.DefaultTerminationGracePeriodSeconds)
+	return corev1.PodSpec{
+		RestartPolicy:                 corev1.RestartPolicyAlways,
+		DNSPolicy:                     corev1.DNSClusterFirst,
+		SchedulerName:                 corev1.DefaultSchedulerName,
+		TerminationGracePeriodSeconds: &grace,
+		SecurityContext:               restrictedPodSecurityContext(true),
+		Volumes:                       []corev1.Volume{{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		Containers:                    []corev1.Container{container},
+	}
 }
 
 func (r *ClusterReconciler) reconcileLfsProxyService(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
