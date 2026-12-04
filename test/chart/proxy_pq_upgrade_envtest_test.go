@@ -336,8 +336,12 @@ func TestProxyPQUpgradeWithTheGuardAndNoHooksWarns(t *testing.T) {
 	if err := p.c.Get(ctx, client.ObjectKey{Name: foreign.GetName()}, foreign); err != nil {
 		t.Fatal("a policy from another namespace must be left in place", err)
 	}
-	if err := relabelService(ctx, p, "pq-kafscale-console"); err != nil {
-		t.Fatal("the new policies must resolve the floor kind at once", err)
+	var last error
+	if err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 60*time.Second, true, func(ctx context.Context) (bool, error) {
+		last = relabelService(ctx, p, "pq-kafscale-console")
+		return last == nil, nil
+	}); err != nil {
+		t.Fatal("the new policies must resolve the floor kind once the API server serves it", last)
 	}
 }
 
