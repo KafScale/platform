@@ -271,8 +271,9 @@ The JavaScript LFS SDK (`lfs-client-sdk/js`) depends on Confluent's
   (2.0.3 and 2.0.4-pre.0) nor the current Confluent client (1.11.1) supports
   `tar` 8 yet.
 - KafScale pins `tar` to 7.5.24, the latest 7.x release, and will move to
-  `tar` 8 as soon as Confluent's client supports it. The same change also
-  updates `fast-xml-parser` to a fixed version.
+  `tar` 8 as soon as Confluent's client supports it.
+- `fast-xml-parser` is no longer a dependency: the `@aws-sdk/xml-builder`
+  pins were dropped, and xml-builder 3.972.43 no longer depends on it.
 - This is tracked in [#509](https://github.com/KafScale/platform/issues/509).
 
 ## Operator-managed workload security
