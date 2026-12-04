@@ -115,11 +115,12 @@ func TestPendingRejectionsAreBounded(t *testing.T) {
 	for i := 0; i <= maxPendingRejections; i++ {
 		_ = observer.reject(ListenerKafka, fmt.Sprintf("10.0.0.1:%d", i), false, "[X25519]")
 	}
-	if len(observer.pending) != maxPendingRejections || observer.ConsumeRejection(fmt.Sprintf("10.0.0.1:%d", maxPendingRejections)) {
-		t.Fatal("pending rejections must be bounded", len(observer.pending))
+	if len(observer.pending) != 1 || observer.ConsumeRejection("10.0.0.1:0") {
+		t.Fatal("a full set of pending rejections must be dropped, not grow", len(observer.pending))
 	}
-	if !observer.ConsumeRejection("10.0.0.1:0") || observer.ConsumeRejection("10.0.0.1:0") {
-		t.Fatal("a rejection must be consumed once")
+	last := fmt.Sprintf("10.0.0.1:%d", maxPendingRejections)
+	if !observer.ConsumeRejection(last) || observer.ConsumeRejection(last) {
+		t.Fatal("the newest rejection must be recorded and consumed once")
 	}
 	if remoteAddr(nil) != "" {
 		t.Fatal("a nil conn has no address")

@@ -206,9 +206,10 @@ func (o *TLSObserver) reject(listener, remote string, pq bool, groups string) er
 	o.rejected.WithLabelValues(reason).Inc()
 	if remote != "" {
 		o.mu.Lock()
-		if len(o.pending) < maxPendingRejections {
-			o.pending[remote] = struct{}{}
+		if len(o.pending) >= maxPendingRejections {
+			clear(o.pending)
 		}
+		o.pending[remote] = struct{}{}
 		o.mu.Unlock()
 	}
 	o.log(slog.LevelWarn, "reject:"+listener+":"+reason, "proxy TLS handshake rejected by the post-quantum policy", "listener", listener, "reason", reason, "remote_addr", remote, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)

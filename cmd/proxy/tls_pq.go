@@ -22,6 +22,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -133,13 +134,21 @@ type httpErrorLogWriter struct {
 }
 
 func (w httpErrorLogWriter) Write(line []byte) (int, error) {
-	text := strings.TrimSpace(string(line))
-	if rest, ok := strings.CutPrefix(text, httpHandshakeErrorPrefix); ok && w.observer != nil {
-		if addr, _, found := strings.Cut(rest, ": "); found && w.observer.ConsumeRejection(addr) {
-			return len(line), nil
+	rest, handshake := strings.CutPrefix(string(line), httpHandshakeErrorPrefix)
+	if !handshake {
+		w.logger.Warn("lfs http connection error", "reason", "other")
+		return len(line), nil
+	}
+	remote := ""
+	if candidate, _, found := strings.Cut(rest, ": "); found {
+		if addr, err := netip.ParseAddrPort(strings.NewReplacer("\r", "", "\n", "").Replace(candidate)); err == nil {
+			remote = addr.String()
 		}
 	}
-	w.logger.Warn("lfs http connection error", "error", text)
+	if remote != "" && w.observer != nil && w.observer.ConsumeRejection(remote) {
+		return len(line), nil
+	}
+	w.logger.Warn("lfs http connection error", "reason", "tls_handshake", "remote_addr", remote)
 	return len(line), nil
 }
 

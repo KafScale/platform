@@ -118,3 +118,23 @@ func TestLFSHTTPErrorLogDropsPolicyRejections(t *testing.T) {
 		t.Fatal("errors without an observer must be logged", logs.snapshot().String())
 	}
 }
+
+func TestLFSHTTPErrorLogNeverEchoesTheLine(t *testing.T) {
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	errorLog := lfsHTTPErrorLog(nil, logger)
+	errorLog.Print("http: TLS handshake error from 192.0.2.9:7: password=hunter2\nlevel=ERROR msg=forged\r\nAuthorization: Bearer s3cr3t")
+	errorLog.Print("http: TLS handshake error from 192.0.2.9:7\nmsg=forged: EOF")
+	errorLog.Print("http: TLS handshake error from not-an-address: EOF")
+	errorLog.Print("http: panic serving 192.0.2.9:7: token=abc123\nmsg=forged")
+	out := logs.snapshot().String()
+	for _, leaked := range []string{"hunter2", "forged", "Bearer", "s3cr3t", "token", "abc123", "not-an-address", "panic"} {
+		if strings.Contains(out, leaked) {
+			t.Fatal("the raw error line was logged", leaked, out)
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 4 || !strings.Contains(lines[0], "reason=tls_handshake remote_addr=192.0.2.9:7") || !strings.Contains(lines[1], `remote_addr=""`) || !strings.Contains(lines[2], `remote_addr=""`) || !strings.Contains(lines[3], "reason=other") {
+		t.Fatal("each error must be one fixed line", out)
+	}
+}
