@@ -251,6 +251,9 @@ func TestRiskyRulesCoverDeleteAndStatus(t *testing.T) {
 		{APIGroups: []string{"kafscale.io"}, Resources: []string{"kafscaleclusters"}, Verbs: []string{"delete"}},
 		{Resources: []string{"secrets"}, Verbs: []string{"delete"}, ResourceNames: []string{"identity"}},
 		{Resources: []string{"secrets"}, Verbs: []string{"deletecollection"}},
+		{Resources: []string{"namespaces"}, Verbs: []string{"patch"}},
+		{Resources: []string{"namespaces"}, Verbs: []string{"update"}},
+		{Resources: []string{"namespaces"}, Verbs: []string{"delete"}},
 	} {
 		if !riskyRule(rule) {
 			t.Fatal("this rule can clear or bypass the history", rule)

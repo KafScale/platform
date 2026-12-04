@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -304,4 +305,27 @@ func TestKeyHistoryChecksTheClusterAnnotation(t *testing.T) {
 	rc.do(rc.c.Update(ctx, secret))
 	rc.setKey("tenant", "second")
 	rc.expect(brokerHistoryDamagedReason, "a history that names another cluster is damaged")
+}
+
+func TestNamespaceWritersAreFlagged(t *testing.T) {
+	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "ns-writer", Namespace: "tenant"}, Rules: []rbacv1.PolicyRule{{Resources: []string{"namespaces"}, Verbs: []string{"get", "patch"}}}}
+	binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "dev-ns", Namespace: "tenant"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "ns-writer"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "dev"}}}
+	rc := rotationFixture(t, nil, role, binding)
+	if condition := rc.expect(brokerNamespaceRiskReason, "a namespaced Role that can patch its own Namespace is a risk"); !strings.Contains(condition.Message, "RoleBinding dev-ns") {
+		t.Fatal(condition)
+	}
+	reader := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "ns-reader", Namespace: "tenant"}, Rules: []rbacv1.PolicyRule{{Resources: []string{"namespaces"}, Verbs: []string{"get", "list", "watch"}}}}
+	if riskyRule(reader.Rules[0]) {
+		t.Fatal("reading the Namespace is not a risk")
+	}
+}
+
+func TestNoKeyComparisonWhileTheProxyNamespaceIsNotIsolated(t *testing.T) {
+	rc := rotationFixture(t, nil, identitySecret("px", "guess"))
+	rc.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionFalse, Reason: proxyNamespaceRiskReason}
+	rc.expect(brokerNamespaceCondition, "a proxy namespace that is not isolated gives no comparison signal")
+	rc.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason}
+	rc.expect(brokerNamespaceCondition, "nor does an unknown one")
+	rc.cluster.Status.Conditions[0] = metav1.Condition{Type: proxyNamespaceCondition, Status: metav1.ConditionTrue, Reason: "ProxyNamespaceIsolated"}
+	rc.expect(brokerKeyMismatchReason, "an isolated proxy namespace is compared")
 }

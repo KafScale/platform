@@ -19,10 +19,12 @@ package chart
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -76,5 +78,63 @@ func TestOperatorKeyHistoryAdmission(t *testing.T) {
 		return last == nil, nil
 	}); err != nil {
 		t.Fatal("the namespace controller must delete the history while the namespace is deleted", last)
+	}
+}
+
+func TestOperatorNamespaceAdmission(t *testing.T) {
+	p := startPQCluster(t, crdDir)
+	ctx := context.Background()
+	p.namespace(admissionNamespace)
+	p.namespace("victim")
+	p.namespace("opted")
+	for _, ns := range []string{"victim", "opted", admissionNamespace} {
+		p.grantNamespace(ns, "tenant-admin")
+	}
+	tenant := p.asPlain("tenant-admin")
+	if err := p.apply(renderDocs(t, "templates/operator-tls-floor-guard.yaml", "--set", "operator.proxyTLSFloorGuard.enabled=true")); err != nil {
+		t.Fatal(err)
+	}
+	annotate := func(c client.Client, name, value string, opts ...client.UpdateOption) error {
+		ns := &corev1.Namespace{}
+		if err := p.c.Get(ctx, client.ObjectKey{Name: name}, ns); err != nil {
+			return err
+		}
+		if ns.Annotations == nil {
+			ns.Annotations = map[string]string{}
+		}
+		if value == "" {
+			delete(ns.Annotations, "kafscale.io/proxy-for")
+		} else {
+			ns.Annotations["kafscale.io/proxy-for"] = value
+		}
+		return c.Update(ctx, ns, opts...)
+	}
+	denial := "only a cluster admin may set, change or remove the annotation kafscale.io/proxy-for"
+	p.activate(func() error { return annotate(tenant, "victim", "tenant/demo", client.DryRunAll) })
+	assertDeniedWith(t, "a namespaced Role annotating its own Namespace", annotate(tenant, "victim", "tenant/demo"), denial)
+	labelled := &corev1.Namespace{}
+	if err := p.c.Get(ctx, client.ObjectKey{Name: "victim"}, labelled); err != nil {
+		t.Fatal(err)
+	}
+	labelled.Labels["team"] = "a"
+	assertAdmitted(t, "other Namespace changes by a namespaced Role", tenant.Update(ctx, labelled))
+	assertAdmitted(t, "a cluster admin opting a namespace in", annotate(p.c, "opted", "tenant/demo"))
+	assertDeniedWith(t, "a namespaced Role changing the annotation", annotate(tenant, "opted", "tenant/other"), denial)
+	assertDeniedWith(t, "a namespaced Role removing the annotation", annotate(tenant, "opted", ""), denial)
+	assertAdmitted(t, "a cluster admin removing the annotation", annotate(p.c, "opted", ""))
+	creator := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "namespace-creator"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"create"}}}}
+	creatorBinding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "namespace-creator"}, RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "namespace-creator"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: "rbac.authorization.k8s.io", Name: "creator"}}}
+	for _, obj := range []client.Object{creator, creatorBinding} {
+		if err := p.c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertDeniedWith(t, "a namespace creator setting the annotation", p.asPlain("creator").Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fresh", Annotations: map[string]string{"kafscale.io/proxy-for": "tenant/demo"}}}), denial)
+	assertAdmitted(t, "a namespace creator without the annotation", p.asPlain("creator").Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fresh"}}))
+	assertDeniedWith(t, "a namespaced Role deleting the operator namespace", tenant.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: admissionNamespace}}), "only a cluster admin may delete the operator namespace")
+	assertAdmitted(t, "a namespaced Role deleting another namespace", tenant.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "victim"}}))
+	assertAdmitted(t, "a cluster admin deleting the operator namespace", p.c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: admissionNamespace}}))
+	if err := p.asPlain("system:serviceaccount:kube-system:namespace-controller").Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: admissionNamespace}}); err != nil && strings.Contains(err.Error(), "only a cluster admin") {
+		t.Fatal("the namespace controller must finish a deletion an admin started", err)
 	}
 }

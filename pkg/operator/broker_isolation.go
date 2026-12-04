@@ -261,7 +261,7 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 		condition.Reason, condition.Message = brokerHistoryFullReason, fmt.Sprintf("the forwarding key history %s of this cluster holds more than %d exposed keys; an administrator must rotate the forwarding key and reset the history", keyHistoryName(cluster), keyHistoryCap)
 	case len(history.seen) > 0 && (current == "" || contains(history.seen, current)):
 		condition.Reason, condition.Message = brokerKeyRotationReason, strings.Join(append([]string{rotationMessage(cluster, current == "")}, policies...), "; ")
-	case len(key) > 0 && len(proxyKey) > 0 && !hmac.Equal(key, proxyKey):
+	case proxy != nil && proxy.Status == metav1.ConditionTrue && len(key) > 0 && len(proxyKey) > 0 && !hmac.Equal(key, proxyKey):
 		condition.Reason, condition.Message = brokerKeyMismatchReason, strings.Join(append([]string{fmt.Sprintf("the forwarding key Secret %s in the namespace %s holds a different key than the one in %s; write the same key to both", cluster.Spec.Security.IdentitySecretRef, proxyNamespace(cluster), cluster.Namespace)}, policies...), "; ")
 	case len(policies) > 0:
 		condition.Reason, condition.Message = brokerPolicyRiskReason, strings.Join(policies, "; ")
