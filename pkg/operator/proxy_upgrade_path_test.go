@@ -84,6 +84,55 @@ func TestSharedNamespaceHoldsThePolicyBackVisibly(t *testing.T) {
 	}
 }
 
+func TestStageBInTheDocumentedOrder(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(proxyTLSGuardEnv, "true")
+	cluster := pqCluster("", false)
+	proxyNS := namespaceObject("px", map[string]string{proxyForAnnotation: cluster.Namespace + "/" + cluster.Name})
+	acl := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: "px"}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}
+	c, _, r := plainReconciler(t, cluster, nil, proxyNS, acl)
+	reconcile := func() {
+		t.Helper()
+		if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	if applied := conditionOf(cluster, proxyTLSDowngradeBlockedCondition); applied == nil || applied.Reason != "ProxyTLSPolicyApplied" || !strings.Contains(applied.Message, `profile "" require_pq=false`) {
+		t.Fatal("with the guard on and no policy set, the shared proxy keeps running with no policy", applied)
+	}
+	if gate := conditionOf(cluster, proxyNamespaceCondition); gate != nil {
+		t.Fatal("without a policy the namespace check does not run yet", gate)
+	}
+	old := newProxyTLSFloorIn(cluster.Namespace, cluster)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(old), old); err != nil {
+		t.Fatal("the guard writes an inactive floor for the shared proxy", err)
+	}
+	cluster.Spec.LfsProxy.Namespace = "px"
+	reconcile()
+	if applied := conditionOf(cluster, proxyTLSDowngradeBlockedCondition); applied == nil || applied.Reason != "ProxyTLSPolicyApplied" {
+		t.Fatal("the moved proxy runs with no policy yet", applied)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(old), old); !apierrors.IsNotFound(err) {
+		t.Fatal("the inactive floor of the shared namespace goes with the move", err)
+	}
+	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileStrict, RequirePQ: true}
+	reconcile()
+	if gate := conditionOf(cluster, proxyNamespaceCondition); gate == nil || gate.Status != metav1.ConditionTrue {
+		t.Fatal("the dedicated namespace passes the gate", gate)
+	}
+	if applied := conditionOf(cluster, proxyTLSDowngradeBlockedCondition); applied == nil || applied.Reason != "ProxyTLSPolicyApplied" || !strings.Contains(applied.Message, `profile "`+authn.TLSProfileStrict+`" require_pq=true`) {
+		t.Fatal("the policy set after the move is applied", applied)
+	}
+	moved := newProxyTLSFloorIn("px", cluster)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(moved), moved); err != nil {
+		t.Fatal(err)
+	}
+	if policy, err := proxyTLSFloorSpecPolicy(moved); err != nil || policy != (authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}) {
+		t.Fatal("the new floor holds the policy", policy, err)
+	}
+}
+
 func TestHoldBackWithoutAGateCondition(t *testing.T) {
 	cluster := pqCluster(authn.TLSProfileStrict, false)
 	holdBackProxyTLSCondition(cluster)

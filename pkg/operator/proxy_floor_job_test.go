@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -230,27 +231,32 @@ func TestInstallCRDFailures(t *testing.T) {
 	}
 }
 
-func TestRunJobAppliesTheKafscaleClusterCRDOnRequest(t *testing.T) {
+func TestRunJobAppliesTheKafscaleCRDsOnRequest(t *testing.T) {
 	ctx := context.Background()
-	c := floorJobClient(t, interceptor.Funcs{})
-	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{ApplyClusterCRD: true, Timeout: 10 * time.Second}); err != nil {
-		t.Fatal(err)
-	}
-	live := crdWithSchema("", "")
-	if err := c.Get(ctx, client.ObjectKey{Name: kafscaleClusterCRDName}, live); err != nil {
-		t.Fatal(err)
-	}
-	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{Timeout: 10 * time.Second}); err != nil {
-		t.Fatal(err)
-	}
-	failing := floorJobClient(t, interceptor.Funcs{Create: func(ctx context.Context, w client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-		if obj.GetName() == kafscaleClusterCRDName {
-			return errors.New("boom")
+	var applied []string
+	var failure error
+	funcs := interceptor.Funcs{Apply: func(ctx context.Context, w client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+		data, err := yaml.Marshal(obj)
+		if err != nil {
+			return err
 		}
-		return w.Create(ctx, obj, opts...)
-	}})
-	if err := RunProxyTLSFloorJob(ctx, failing, FloorJobOptions{ApplyClusterCRD: true, Timeout: 10 * time.Second}); err == nil {
-		t.Fatal("a failure to apply the KafscaleCluster CRD must fail the job")
+		crd := &unstructured.Unstructured{}
+		if err := yaml.Unmarshal(data, &crd.Object); err != nil {
+			return err
+		}
+		applied = append(applied, crd.GetName())
+		return failure
+	}}
+	c := floorJobClient(t, funcs, previousClusterCRD())
+	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{Timeout: 10 * time.Second}); err != nil || len(applied) != 0 {
+		t.Fatal("without the request the job leaves the KafScale CRDs alone", err, applied)
+	}
+	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{ApplyClusterCRD: true, Timeout: 10 * time.Second}); err != nil || strings.Join(applied, ",") != kafscaleClusterCRDName {
+		t.Fatal("the guard job applies the installed KafScale CRDs and leaves a missing one to Helm", err, applied)
+	}
+	failure = errors.New("boom")
+	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{ApplyClusterCRD: true, Timeout: 10 * time.Second}); !errors.Is(err, failure) {
+		t.Fatal("a failure to apply the KafscaleCluster CRD must fail the job", err)
 	}
 }
 
@@ -594,6 +600,7 @@ func TestParseFloorJobArgs(t *testing.T) {
 func TestEmbeddedCRDsEqualTheChartCopies(t *testing.T) {
 	for name, embedded := range map[string][]byte{
 		"kafscaleclusters.yaml": kafscaleClusterCRD,
+		"kafscaletopics.yaml":   kafscaleTopicCRD,
 	} {
 		chart, err := os.ReadFile(filepath.Join("..", "..", "deploy", "helm", "kafscale", "crds", name))
 		if err != nil {

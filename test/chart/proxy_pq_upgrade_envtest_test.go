@@ -7,16 +7,25 @@ package chart
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
 	"github.com/KafScale/platform/v2/pkg/operator"
+	"github.com/go-logr/logr/funcr"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -77,7 +86,10 @@ func TestProxyPQUpgradeWithDefaultValues(t *testing.T) {
 		t.Fatal("the 2.2.0 install must work", err, out)
 	}
 	if out, err := helmUpgradeWith(t, p, chartDir, nil); err != nil {
-		t.Fatal("a plain helm upgrade with default values must succeed", err, out)
+		t.Fatal("a plain helm upgrade from v2.2.0 with the guard off must succeed", err, out)
+	}
+	if got := startupLog(p); !strings.Contains(got, "has no spec.lfsProxy.allowSharedNamespace, spec.lfsProxy.namespace, spec.proxy") || !strings.Contains(got, "--field-manager=kafscale-crd-upgrade") {
+		t.Fatal("with the guard off the v2.2.0 CRD stays and the operator warns with the apply command", got)
 	}
 	for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
 		gvk := schema.GroupVersionKind{Group: "admissionregistration.k8s.io", Version: "v1", Kind: kind}
@@ -113,6 +125,334 @@ func TestProxyPQUpgradeWithDefaultValues(t *testing.T) {
 	if out, err := helmUpgradeWith(t, p, chartDir, nil); err != nil {
 		t.Fatal("a repeated upgrade must succeed", err, out)
 	}
+}
+
+type crdHook struct {
+	mu   sync.Mutex
+	runs int
+	errs []error
+}
+
+func (h *crdHook) record(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.runs++
+	if err != nil {
+		h.errs = append(h.errs, err)
+	}
+}
+
+func (h *crdHook) ranCleanly(t *testing.T) {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.runs == 0 || len(h.errs) != 0 {
+		t.Fatal("the hook Job must run as its own service account without errors", h.runs, h.errs)
+	}
+}
+
+func (p *pqCluster) runHookJob(t *testing.T, name string, run func(context.Context, client.Client, []string) error) *crdHook {
+	t.Helper()
+	hookClient := p.asPlain("system:serviceaccount:" + upgradeNamespace + ":" + name)
+	hook := &crdHook{}
+	seen := map[types.UID]bool{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+			job := &batchv1.Job{}
+			if err := p.c.Get(ctx, client.ObjectKey{Namespace: upgradeNamespace, Name: name}, job); err != nil || seen[job.UID] {
+				return false, nil
+			}
+			seen[job.UID] = true
+			err := fmt.Errorf("the hook Job runs as %s", job.Spec.Template.Spec.ServiceAccountName)
+			if job.Spec.Template.Spec.ServiceAccountName == name {
+				err = run(ctx, hookClient, job.Spec.Template.Spec.Containers[0].Args)
+			}
+			hook.record(err)
+			now := metav1.Now()
+			job.Status.StartTime = &now
+			job.Status.CompletionTime = &now
+			job.Status.Succeeded = 1
+			job.Status.Conditions = []batchv1.JobCondition{
+				{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue, LastProbeTime: now, LastTransitionTime: now},
+				{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastProbeTime: now, LastTransitionTime: now},
+			}
+			if err := p.c.Status().Update(ctx, job); err != nil {
+				hook.record(err)
+			}
+			return false, nil
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return hook
+}
+
+func managedBy(t *testing.T, p *pqCluster, name, manager string) bool {
+	t.Helper()
+	crd := &unstructured.Unstructured{}
+	crd.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+	if err := p.c.Get(context.Background(), client.ObjectKey{Name: name}, crd); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range crd.GetManagedFields() {
+		if entry.Manager == manager {
+			return true
+		}
+	}
+	return false
+}
+
+func TestProxyPQUpgradeHookFailsOnAnIncomparableCRD(t *testing.T) {
+	p := startPQCluster(t)
+	ctx := context.Background()
+	p.namespace(upgradeNamespace)
+	if out, err := helmUpgradeWith(t, p, previousChart(t), nil); err != nil {
+		t.Fatal("the 2.2.0 install must work", err, out)
+	}
+	crd := &unstructured.Unstructured{}
+	crd.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+	key := client.ObjectKey{Name: "kafscaleclusters.kafscale.io"}
+	editSpec := func(edit func(properties map[string]any)) {
+		t.Helper()
+		if err := p.c.Get(ctx, key, crd); err != nil {
+			t.Fatal(err)
+		}
+		versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+		for _, entry := range versions {
+			edit(entry.(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["spec"].(map[string]any)["properties"].(map[string]any))
+		}
+		_ = unstructured.SetNestedSlice(crd.Object, versions, "spec", "versions")
+		if err := p.c.Update(ctx, crd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	editSpec(func(properties map[string]any) { properties["custom"] = map[string]any{"type": "string"} })
+	hasField := func(field string) bool {
+		t.Helper()
+		if err := p.c.Get(ctx, key, crd); err != nil {
+			t.Fatal(err)
+		}
+		versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+		_, found, _ := unstructured.NestedMap(versions[0].(map[string]any), "schema", "openAPIV3Schema", "properties", "spec", "properties", field)
+		return found
+	}
+	err := operator.RunProxyTLSFloorJob(ctx, p.c, operator.FloorJobOptions{ApplyClusterCRD: true, Timeout: time.Minute})
+	if err == nil || !strings.Contains(err.Error(), "spec.proxy") || !strings.Contains(err.Error(), "remove the extra fields or versions, or add the missing fields") {
+		t.Fatal("a 2.2.0 CRD with a custom field must fail the hook with the remediation", err)
+	}
+	if hasField("proxy") || !hasField("custom") {
+		t.Fatal("a failed hook must leave the CRD as it was")
+	}
+	editSpec(func(properties map[string]any) { delete(properties, "custom") })
+	if err := operator.RunProxyTLSFloorJob(ctx, p.c, operator.FloorJobOptions{ApplyClusterCRD: true, Timeout: time.Minute}); err != nil {
+		t.Fatal("after the remediation the hook succeeds", err)
+	}
+	if !hasField("proxy") {
+		t.Fatal("the hook must add spec.proxy")
+	}
+}
+
+func assertNotDowngraded(t *testing.T, p *pqCluster) {
+	t.Helper()
+	ctx := context.Background()
+	crd := &unstructured.Unstructured{}
+	crd.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+	key := client.ObjectKey{Name: "kafscaleclusters.kafscale.io"}
+	if err := p.c.Get(ctx, key, crd); err != nil {
+		t.Fatal(err)
+	}
+	versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+	for _, entry := range versions {
+		properties := entry.(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["spec"].(map[string]any)["properties"].(map[string]any)
+		properties["future"] = map[string]any{"type": "string"}
+	}
+	_ = unstructured.SetNestedSlice(crd.Object, versions, "spec", "versions")
+	if err := p.c.Update(ctx, crd); err != nil {
+		t.Fatal(err)
+	}
+	if err := operator.RunProxyTLSFloorJob(ctx, p.c, operator.FloorJobOptions{ApplyClusterCRD: true, Timeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.c.Get(ctx, key, crd); err != nil {
+		t.Fatal(err)
+	}
+	versions, _, _ = unstructured.NestedSlice(crd.Object, "spec", "versions")
+	if _, found, _ := unstructured.NestedMap(versions[0].(map[string]any), "schema", "openAPIV3Schema", "properties", "spec", "properties", "future"); !found {
+		t.Fatal("an older chart must not downgrade a newer CRD")
+	}
+}
+
+func TestProxyPQUpgradeWithTheGuardAndNoHooksWarns(t *testing.T) {
+	p := startPQCluster(t)
+	ctx := context.Background()
+	p.namespace(upgradeNamespace)
+	if out, err := helmUpgradeWith(t, p, previousChart(t), nil); err != nil {
+		t.Fatal("the 2.2.0 install must work", err, out)
+	}
+	if out, err := helmUpgradeWith(t, p, chartDir, []string{"--no-hooks"}, "--set", "operator.proxyTLSFloorGuard.enabled=true"); err != nil {
+		t.Fatal("a guard upgrade without hooks must succeed", err, out)
+	}
+	if got := startupLog(p); !strings.Contains(got, "has no spec.lfsProxy.allowSharedNamespace, spec.lfsProxy.namespace, spec.proxy") {
+		t.Fatal("without the hook the CRD stays old and the operator warns", got)
+	}
+	foreign := policyFromRelease(t, p)
+	foreign.SetName("other-ns-" + admissionRelease + "-operator-proxy-net")
+	foreign.SetResourceVersion("")
+	foreign.SetUID("")
+	foreign.SetCreationTimestamp(metav1.Time{})
+	foreign.SetManagedFields(nil)
+	ann := foreign.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann["meta.helm.sh/release-namespace"] = "other-ns"
+	foreign.SetAnnotations(ann)
+	if err := p.c.Create(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	guard := []string{"--set", "operator.proxyTLSFloorGuard.enabled=true"}
+	out, err := helmUpgradeWith(t, p, chartDir, nil, guard...)
+	if err == nil || !strings.Contains(out, "refers to the ClusterProxyTLSFloor kind, but the cluster does not serve it") || !strings.Contains(out, "in namespace "+upgradeNamespace) || !strings.Contains(out, "kubectl delete validatingadmissionpolicy ") || strings.Contains(out, foreign.GetName()) || strings.Contains(out, "-l app.kubernetes.io/instance=") {
+		t.Fatal("a hooked upgrade over policies without their floor kind must stop with this release's cleanup commands, and must not name another namespace's policy", err, out)
+	}
+	floorCRD := &unstructured.Unstructured{}
+	floorCRD.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
+	if err := p.c.Get(ctx, client.ObjectKey{Name: "clusterproxytlsfloors.kafscale.io"}, floorCRD); !apierrors.IsNotFound(err) {
+		t.Fatal("the refused upgrade must not create the floor CRD", err)
+	}
+	if err := deleteReleasePolicies(ctx, p, upgradeNamespace); err != nil {
+		t.Fatal(err)
+	}
+	hook := p.runHookJob(t, admissionRelease+"-kafscale-proxy-tls-floor", runGuardHook)
+	if out, err := helmUpgradeWith(t, p, chartDir, nil, guard...); err != nil {
+		t.Fatal("after the cleanup a guard upgrade with hooks must succeed, even when another namespace has a same-named release", err, out)
+	}
+	hook.ranCleanly(t)
+	if err := p.c.Get(ctx, client.ObjectKey{Name: foreign.GetName()}, foreign); err != nil {
+		t.Fatal("a policy from another namespace must be left in place", err)
+	}
+	if err := relabelService(ctx, p, "pq-kafscale-console"); err != nil {
+		t.Fatal("the new policies must resolve the floor kind at once", err)
+	}
+}
+
+func policyFromRelease(t *testing.T, p *pqCluster) *unstructured.Unstructured {
+	t.Helper()
+	list := &unstructured.UnstructuredList{}
+	list.SetAPIVersion("admissionregistration.k8s.io/v1")
+	list.SetKind("ValidatingAdmissionPolicyList")
+	if err := p.c.List(context.Background(), list, client.MatchingLabels{"app.kubernetes.io/instance": admissionRelease}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range list.Items {
+		kind, _, _ := unstructured.NestedString(list.Items[i].Object, "spec", "paramKind", "kind")
+		if kind == "ClusterProxyTLSFloor" && list.Items[i].GetAnnotations()["meta.helm.sh/release-namespace"] == upgradeNamespace {
+			return list.Items[i].DeepCopy()
+		}
+	}
+	t.Fatal("the --no-hooks upgrade must leave a policy of this release")
+	return nil
+}
+
+func deleteReleasePolicies(ctx context.Context, p *pqCluster, namespace string) error {
+	for _, kind := range []string{"ValidatingAdmissionPolicyBinding", "ValidatingAdmissionPolicy"} {
+		list := &unstructured.UnstructuredList{}
+		list.SetAPIVersion("admissionregistration.k8s.io/v1")
+		list.SetKind(kind + "List")
+		if err := p.c.List(ctx, list, client.MatchingLabels{"app.kubernetes.io/instance": admissionRelease}); err != nil {
+			return err
+		}
+		for i := range list.Items {
+			if list.Items[i].GetAnnotations()["meta.helm.sh/release-namespace"] != namespace {
+				continue
+			}
+			if err := p.c.Delete(ctx, &list.Items[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func runGuardHook(ctx context.Context, c client.Client, args []string) error {
+	if len(args) == 0 || args[0] != "proxy-tls-floor" {
+		return fmt.Errorf("unexpected hook Job arguments %v", args)
+	}
+	opts, err := operator.ParseFloorJobArgs(args[1:])
+	if err != nil {
+		return err
+	}
+	if !opts.ApplyClusterCRD {
+		return fmt.Errorf("the guard hook must apply the KafScale CRDs %v", args)
+	}
+	return operator.RunProxyTLSFloorJob(ctx, c, opts)
+}
+
+func relabelService(ctx context.Context, p *pqCluster, name string) error {
+	svc := &corev1.Service{}
+	if err := p.c.Get(ctx, client.ObjectKey{Namespace: upgradeNamespace, Name: name}, svc); err != nil {
+		return err
+	}
+	if svc.Labels == nil {
+		svc.Labels = map[string]string{}
+	}
+	svc.Labels["kafscale.io/upgrade-check"] = "true"
+	return p.c.Update(ctx, svc)
+}
+
+func TestProxyPQUpgradeEnablesTheGuardAndTheCRDs(t *testing.T) {
+	p := startPQCluster(t)
+	ctx := context.Background()
+	p.namespace(upgradeNamespace)
+	if out, err := helmUpgradeWith(t, p, previousChart(t), nil); err != nil {
+		t.Fatal("the 2.2.0 install must work", err, out)
+	}
+	guard := []string{"--set", "operator.proxyTLSFloorGuard.enabled=true"}
+	hook := p.runHookJob(t, admissionRelease+"-kafscale-proxy-tls-floor", runGuardHook)
+	if out, err := helmUpgradeWith(t, p, chartDir, nil, guard...); err != nil {
+		t.Fatal("a guard upgrade with hooks must succeed", err, out)
+	}
+	hook.ranCleanly(t)
+	if got := startupLog(p); got != "" {
+		t.Fatal("the guard hook applied the CRDs, so the operator is silent", got)
+	}
+	for _, name := range []string{"kafscaleclusters.kafscale.io", "kafscaletopics.kafscale.io"} {
+		if !managedBy(t, p, name, "kafscale-crd-upgrade") {
+			t.Fatal("the guard hook applies the CRD with the documented field manager", name)
+		}
+	}
+	accepted := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kafscale.io/v1", "kind": "KafscaleCluster",
+		"metadata": map[string]any{"name": "pq-check", "namespace": upgradeNamespace},
+		"spec": map[string]any{
+			"brokers":  map[string]any{},
+			"s3":       map[string]any{"bucket": "bucket", "region": "us-east-1"},
+			"security": map[string]any{"tlsSecretRef": "tls"},
+			"proxy":    map[string]any{"tls": map[string]any{"pq": map[string]any{"requirePQ": true}}},
+		},
+	}}
+	if err := p.c.Create(ctx, accepted, client.DryRunAll, client.FieldValidation("Strict")); err != nil {
+		t.Fatal("after the guard upgrade spec.proxy.tls.pq.requirePQ is accepted under strict field validation", err)
+	}
+	if require, _, _ := unstructured.NestedBool(accepted.Object, "spec", "proxy", "tls", "pq", "requirePQ"); !require {
+		t.Fatal("the API server keeps requirePQ", accepted.Object["spec"])
+	}
+	assertNotDowngraded(t, p)
+	if out, err := helmUpgradeWith(t, p, chartDir, nil, guard...); err != nil {
+		t.Fatal("a repeated guard upgrade must succeed and keep the newer CRD", err, out)
+	}
+	hook.ranCleanly(t)
+}
+
+func startupLog(p *pqCluster) string {
+	var lines []string
+	operator.RunProxyStartupChecks(context.Background(), p.c, funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{}))
+	return strings.Join(lines, "\n")
 }
 
 func containerEnvOf(t *testing.T, deployment *unstructured.Unstructured) []any {

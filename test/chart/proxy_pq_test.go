@@ -443,7 +443,7 @@ func TestDefaultRenderHasNoGuardResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, unwanted := range []string{"ValidatingAdmissionPolicy", "ClusterProxyTLSFloor", "kafscale-proxy-tls-floor", "pre-install,pre-upgrade", "KAFSCALE_PROXY_TLS_GUARD", "POD_SERVICE_ACCOUNT", "customresourcedefinitions"} {
+	for _, unwanted := range []string{"ValidatingAdmissionPolicy", "ClusterProxyTLSFloor", "kafscale-proxy-tls-floor", "pre-install,pre-upgrade", "KAFSCALE_PROXY_TLS_GUARD", "POD_SERVICE_ACCOUNT"} {
 		if strings.Contains(out, unwanted) {
 			t.Fatal("a default render must not carry the opt-in guard", unwanted)
 		}
@@ -461,6 +461,17 @@ func TestOperatorGuardRendersCRDOnlyJob(t *testing.T) {
 	if !strings.Contains(out, "--apply-cluster-crd") || !strings.Contains(out, "--operator-namespace=default") || strings.Contains(out, "--floor-name=") || !strings.Contains(out, "helm.sh/hook: pre-install,pre-upgrade,post-install,post-upgrade") {
 		t.Fatal("the operator guard needs the CRD from the hook Job and no Helm floor", out)
 	}
+	const scoped = "resources: [\"customresourcedefinitions\"]\n    resourceNames: [\"kafscaleclusters.kafscale.io\", \"kafscaletopics.kafscale.io\"]\n    verbs: [\"get\", \"patch\"]"
+	if !strings.Contains(out, scoped) || strings.Contains(out, "resourceNames: [\"clusterproxytlsfloors.kafscale.io\",\"kafscaleclusters.kafscale.io\"]") {
+		t.Fatal("the guard hook may only get and patch the two KafScale CRDs by name", out)
+	}
+	floorOnly, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy", "--set", "proxy.tls.pq.profile=hybrid-cnsa")
+	if err != nil {
+		t.Fatal(err, floorOnly)
+	}
+	if strings.Contains(floorOnly, scoped) || strings.Contains(floorOnly, "--apply-cluster-crd") {
+		t.Fatal("a Helm floor without the operator guard leaves the KafScale CRDs alone", floorOnly)
+	}
 }
 
 func TestOperatorRoleReadsNamespacesWithTheGuardOff(t *testing.T) {
@@ -475,6 +486,9 @@ func TestOperatorRoleReadsNamespacesWithTheGuardOff(t *testing.T) {
 	}
 	if !strings.Contains(off, get) || strings.Contains(off, list) {
 		t.Fatal("the operator reads the opt-in annotation of a Namespace without the guard, and lists Namespaces only with it")
+	}
+	if !strings.Contains(off, "resources: [\"customresourcedefinitions\"]\n    resourceNames: [\"kafscaleclusters.kafscale.io\"]\n    verbs: [\"get\"]") || strings.Count(off, "customresourcedefinitions") != 1 {
+		t.Fatal("without the guard the operator only reads the KafscaleCluster CRD, to report an outdated schema")
 	}
 	on, err := helmTemplate(t, "--api-versions", "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy", "--set", "operator.proxyTLSFloorGuard.enabled=true")
 	if err != nil {

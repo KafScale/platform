@@ -1503,10 +1503,13 @@ spec:
 
 ## Upgrades & rollbacks
 
+- v2.3.0 does not enable security automatically. A plain `helm upgrade` from 2.2.0 makes the cluster 2.3.0 with its data, offsets and storage layout, and the guard stays off. Enabling the quantum guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs and the proxy TLS policy is enforced. Until then, or until you apply the CRDs by hand, the operator sets `KafscaleClusterCRDCurrent=False` with the reason `KafscaleClusterCRDOutdated` on every cluster, emits a Warning Event and logs a WARNING. That is expected. See [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md).
+
 - Use `helm upgrade --install` with the desired image tags. Each restarted broker releases its partition and group leases on shutdown and the other brokers take them over. The BrokerControl `DrainPartitions` RPC is not implemented.
 - Helm installs CRDs on the first installation but does not upgrade CRDs from
-  `crds/`. Before upgrading the chart or applying a cluster with `spec.security`,
-  apply the new schema explicitly:
+  `crds/`. Before you set new fields without the guard (for example `spec.security`,
+  `spec.proxy.tls.pq` or `spec.lfsProxy.namespace`), apply the CRDs, or enable the
+  guard, whose hook applies them:
 
   ```sh
   kubectl apply --server-side --force-conflicts --field-manager=kafscale-crd-upgrade -f deploy/helm/kafscale/crds/

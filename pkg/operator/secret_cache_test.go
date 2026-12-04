@@ -11,11 +11,14 @@ import (
 
 func TestSecretCacheContainsNoValuesOrAnnotations(t *testing.T) {
 	options := SecretClientOptions()
-	if options.Cache == nil || len(options.Cache.DisableFor) != 3 {
+	if options.Cache == nil || len(options.Cache.DisableFor) != 4 {
 		t.Fatal("Secret caching not disabled")
 	}
 	if _, ok := options.Cache.DisableFor[0].(*corev1.Secret); !ok {
 		t.Fatal("wrong uncached type")
+	}
+	if crd, ok := options.Cache.DisableFor[3].(*metav1.PartialObjectMetadata); !ok || crd.GroupVersionKind() != floorCRDGVK {
+		t.Fatal("the CRD metadata read must bypass the cache, so the operator needs no list or watch on CRDs")
 	}
 	optionsCache := SecretCacheOptions()
 	if len(optionsCache.ByObject) != 1 {
