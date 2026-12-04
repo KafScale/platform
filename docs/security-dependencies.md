@@ -30,10 +30,20 @@ The security changes are based on PR #332. Alert closure must be checked on
 | golang.org/x/crypto | 0.59.0 | Root, SQL and Iceberg Go modules |
 | go-jose/v4 | 4.1.6 | Iceberg processor |
 | andybalholm/brotli | 1.2.7 | Iceberg processor |
-| fast-xml-parser | 5.12.0 | Node LFS SDK; compatible XML builder 1.3.1 |
+| fast-xml-parser | no longer a dependency | Node LFS SDK; dropped with the xml-builder pin |
+| tar | 7.5.24 | Node LFS SDK |
 | Go build toolchain | 1.27.4 | Go modules and container builders |
 | etcd | 3.6.14 | Root/Iceberg modules, managed server and snapshot tools |
 | etcd | 3.5.33 | SQL module and Docker Compose |
+
+## Node LFS SDK tar pin
+
+The JS LFS SDK pins tar 7.5.24. Confluent's `@confluentinc/kafka-javascript`
+installer (`@mapbox/node-pre-gyp`) uses tar only at install time to unpack
+its prebuilt binary, and it does not support tar 8 yet. KafScale moves to
+tar 8 once Confluent does.
+
+Refs #509
 
 ## Python lock files
 
