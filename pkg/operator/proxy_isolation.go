@@ -134,6 +134,7 @@ var riskyGrants = []struct {
 	{[]string{"get", "list", "watch"}, []string{"secrets"}},
 	{[]string{"delete", "deletecollection"}, []string{"secrets", "kafscaleclusters"}},
 	{[]string{"update", "patch", "delete", "deletecollection"}, []string{"namespaces"}},
+	{[]string{"update", "patch"}, []string{"namespaces/status", "namespaces/finalize"}},
 	{[]string{"get"}, []string{"pods/exec", "pods/attach"}},
 	{[]string{"get", "create"}, []string{"nodes/proxy"}},
 	{[]string{"create", "update", "patch", "delete", "deletecollection"}, admissionResources},

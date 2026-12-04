@@ -77,6 +77,10 @@
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["namespaces"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["namespaces/status", "namespaces/finalize"]
   variables:
     - name: admin
       expression: 'request.userInfo.groups.exists(g, g == "system:masters") || authorizer.group("*").resource("*").check("*").allowed()'

@@ -19,6 +19,7 @@ package chart
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -136,5 +138,81 @@ func TestOperatorNamespaceAdmission(t *testing.T) {
 	assertAdmitted(t, "a cluster admin deleting the operator namespace", p.c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: admissionNamespace}}))
 	if err := p.asPlain("system:serviceaccount:kube-system:namespace-controller").Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: admissionNamespace}}); err != nil && strings.Contains(err.Error(), "only a cluster admin") {
 		t.Fatal("the namespace controller must finish a deletion an admin started", err)
+	}
+}
+
+func TestOperatorNamespaceSubresourceAdmission(t *testing.T) {
+	p := startPQCluster(t, crdDir)
+	ctx := context.Background()
+	p.namespace(admissionNamespace)
+	for name, resource := range map[string]string{"status-writer": "namespaces/status", "finalizer": "namespaces/finalize"} {
+		p.namespace(name)
+		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "subresource", Namespace: name}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{resource}, Verbs: []string{"update", "patch"}}}}
+		binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "subresource", Namespace: name}, RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: "subresource"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: "rbac.authorization.k8s.io", Name: name}}}
+		for _, obj := range []client.Object{role, binding} {
+			if err := p.c.Create(ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := p.apply(renderDocs(t, "templates/operator-tls-floor-guard.yaml", "--set", "operator.proxyTLSFloorGuard.enabled=true")); err != nil {
+		t.Fatal(err)
+	}
+	clientset := func(user string) kubernetes.Interface {
+		return kubernetes.NewForConfigOrDie(p.plainConfig(user))
+	}
+	current := func(name string) *corev1.Namespace {
+		ns, err := clientset("").CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ns
+	}
+	annotated := func(name, value string) *corev1.Namespace {
+		ns := current(name)
+		ns.Annotations = map[string]string{"kafscale.io/proxy-for": value}
+		return ns
+	}
+	status := clientset("status-writer").CoreV1().Namespaces()
+	finalize := clientset("finalizer").CoreV1().Namespaces()
+	denial := "only a cluster admin may set, change or remove the annotation kafscale.io/proxy-for"
+	p.activate(func() error {
+		_, err := status.UpdateStatus(ctx, annotated("status-writer", "tenant/demo"), metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+		return err
+	})
+	_, err := status.UpdateStatus(ctx, annotated("status-writer", "tenant/demo"), metav1.UpdateOptions{})
+	assertDeniedWith(t, "setting the annotation through namespaces/status", err, denial)
+	_, err = finalize.Finalize(ctx, annotated("finalizer", "tenant/demo"), metav1.UpdateOptions{})
+	assertDeniedWith(t, "setting the annotation through namespaces/finalize", err, denial)
+	_, err = status.UpdateStatus(ctx, current("status-writer"), metav1.UpdateOptions{})
+	assertAdmitted(t, "a status update that keeps the annotation", err)
+	_, err = finalize.Finalize(ctx, current("finalizer"), metav1.UpdateOptions{})
+	assertAdmitted(t, "a finalize update that keeps the annotation", err)
+
+	p.namespace("opted")
+	if _, err := clientset("").CoreV1().Namespaces().Update(ctx, annotated("opted", "tenant/demo"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.c.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "opted"}}); err != nil {
+		t.Fatal(err)
+	}
+	done := current("opted")
+	done.Spec.Finalizers = nil
+	_, err = clientset("system:serviceaccount:kube-system:namespace-controller").CoreV1().Namespaces().Finalize(ctx, done, metav1.UpdateOptions{})
+	assertAdmitted(t, "the namespace controller finalizing an opted-in namespace", err)
+
+	resources, err := clientset("").Discovery().ServerResourcesForGroupVersion("v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var namespaced []string
+	for _, resource := range resources.APIResources {
+		if strings.HasPrefix(resource.Name, "namespaces") {
+			namespaced = append(namespaced, resource.Name)
+		}
+	}
+	sort.Strings(namespaced)
+	if strings.Join(namespaced, ",") != "namespaces,namespaces/finalize,namespaces/status" {
+		t.Fatal("the policy must cover every Namespace write path", namespaced)
 	}
 }

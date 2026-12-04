@@ -254,6 +254,10 @@ func TestRiskyRulesCoverDeleteAndStatus(t *testing.T) {
 		{Resources: []string{"namespaces"}, Verbs: []string{"patch"}},
 		{Resources: []string{"namespaces"}, Verbs: []string{"update"}},
 		{Resources: []string{"namespaces"}, Verbs: []string{"delete"}},
+		{Resources: []string{"namespaces/status"}, Verbs: []string{"update"}},
+		{Resources: []string{"namespaces/finalize"}, Verbs: []string{"patch"}},
+		{Resources: []string{"namespaces/*"}, Verbs: []string{"update"}},
+		{Resources: []string{"*/status"}, Verbs: []string{"patch"}},
 	} {
 		if !riskyRule(rule) {
 			t.Fatal("this rule can clear or bypass the history", rule)
