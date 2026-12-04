@@ -35,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -59,6 +60,7 @@ type ClusterReconciler struct {
 	Client    client.Client
 	Scheme    *runtime.Scheme
 	Publisher *SnapshotPublisher
+	Recorder  events.EventRecorder
 
 	snapshotAccess *snapshotAccessCache
 }
@@ -68,6 +70,7 @@ func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *Clust
 		Client:         mgr.GetClient(),
 		Scheme:         mgr.GetScheme(),
 		Publisher:      publisher,
+		Recorder:       mgr.GetEventRecorder("kafscale-operator"),
 		snapshotAccess: &snapshotAccessCache{},
 	}
 }
@@ -78,10 +81,17 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.snapshotAccess.forget(req.String())
+			clearAddressPending(r, req.NamespacedName)
+			return ctrl.Result{}, r.cleanupProxyObjects(ctx, req.NamespacedName)
 		}
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		return ctrl.Result{}, err
 	}
 
+	if !cluster.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.finalizeProxy(ctx, &cluster)
+	}
+
+	clearAddressPending(r, req.NamespacedName)
 	initialConditions := append([]metav1.Condition(nil), cluster.Status.Conditions...)
 	r.populateS3CredentialsStatus(ctx, &cluster)
 	etcdResolution, err := r.reconcileClusterSetup(ctx, &cluster)
@@ -143,10 +153,16 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		Message:            "Etcd metadata publish succeeded",
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	})
+	if message, notReady := proxyNamespaceNotReady(&cluster); notReady {
+		if err := r.updateStatus(ctx, &cluster, metav1.ConditionFalse, proxyNamespaceRiskReason, message); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: notReadyRequeueDelay(r.requeueDelay(req.NamespacedName, snapshotRecheck))}, nil
+	}
 	if err := r.updateStatus(ctx, &cluster, metav1.ConditionTrue, "Ready", "Reconciled"); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: snapshotRecheck}, nil
+	return ctrl.Result{RequeueAfter: r.requeueDelay(req.NamespacedName, snapshotRecheck)}, nil
 }
 
 func (r *ClusterReconciler) reconcileClusterSetup(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (EtcdResolution, error) {

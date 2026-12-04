@@ -24,13 +24,78 @@
 {{- $_ := required "proxy.security.tlsSecretRef is required for mTLS" .Values.proxy.security.tlsSecretRef }}
 {{- $_ := required "proxy.security.identitySecretRef is required for mTLS" .Values.proxy.security.identitySecretRef }}
 {{- end }}
+{{- $pqProfile := toString (dig "tls" "pq" "profile" "" .Values.proxy) }}
+{{- $pqRequire := eq (toString (dig "tls" "pq" "requirePQ" false .Values.proxy)) "true" }}
+{{- $pqAllowDowngrade := eq (toString (dig "tls" "pq" "allowDowngrade" false .Values.proxy)) "true" }}
+{{- $pqRank := dict "" 0 "hybrid-cnsa" 1 "pq-strict" 2 }}
+{{- if not (hasKey $pqRank $pqProfile) }}
+{{- fail (printf "proxy.tls.pq.profile must be empty, hybrid-cnsa or pq-strict, got %q" $pqProfile) }}
+{{- end }}
+{{- if and (or $pqRequire $pqProfile) (not .Values.proxy.security.tlsSecretRef) }}
+{{- fail "proxy.tls.pq requires proxy.security.tlsSecretRef, because the proxy needs a TLS listener to apply it to" }}
+{{- end }}
+{{- $hasVAP := .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" }}
+{{- $kubeMinor := regexReplaceAll "[^0-9].*" (toString .Capabilities.KubeVersion.Minor) "" }}
+{{- $kubeAtLeast130 := and (ge (.Capabilities.KubeVersion.Major | int) 1) (ge ($kubeMinor | int) 30) }}
+{{- if and (or $pqRequire $pqProfile) (not $hasVAP) (not $kubeAtLeast130) }}
+{{- fail "proxy.tls.pq requires Kubernetes 1.30 or later (ValidatingAdmissionPolicy)" }}
+{{- end }}
+{{- $proxyImage := printf "%s:%s" .Values.proxy.image.repository (ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest) }}
+{{- $floorName := include "kafscale.proxyTLSFloorName" . }}
+{{- $policyName := include "kafscale.proxyTLSPolicyName" . }}
+{{- $proxyNamespace := include "kafscale.proxyNamespace" . }}
+{{- $hasFloorCRD := .Capabilities.APIVersions.Has "kafscale.io/v1/ClusterProxyTLSFloor" }}
+{{- $binding := lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicyBinding" "" (printf "%s-dep" $policyName) }}
+{{- $liveFloor := dict }}
+{{- if $hasFloorCRD }}
+{{- $liveFloor = lookup "kafscale.io/v1" "ClusterProxyTLSFloor" "" $floorName }}
+{{- end }}
+{{- if and $binding (not $liveFloor) }}
+{{- fail (printf "the admission binding %s-dep exists but the ClusterProxyTLSFloor %s does not, so every proxy Deployment write would be denied; restore the floor from a backup, or create a ClusterProxyTLSFloor named %s with spec.namespace %s and the profile, requirePQ and image the proxy is meant to run" $policyName $floorName $floorName $proxyNamespace) }}
+{{- end }}
+{{- if not $pqAllowDowngrade }}
+{{- $heldProfile := "" }}
+{{- $heldRequire := false }}
+{{- $deployments := lookup "apps/v1" "Deployment" $proxyNamespace "" }}
+{{- range (default (list) (get (default dict $deployments) "items")) }}
+{{- $labels := default dict .metadata.labels }}
+{{- if and (eq (toString (get $labels "app.kubernetes.io/instance")) $.Release.Name) (eq (toString (get $labels "app.kubernetes.io/component")) "proxy") }}
+{{- range .spec.template.spec.containers }}
+{{- range (default list .env) }}
+{{- if eq .name "KAFSCALE_PROXY_TLS_PROFILE" }}{{ if gt (int (default 0 (get $pqRank (toString .value)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString .value }}{{ end }}{{ end }}
+{{- if and (eq .name "KAFSCALE_PROXY_TLS_REQUIRE_PQ") (eq (toString .value) "true") }}{{ $heldRequire = true }}{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $hasFloorCRD }}
+{{- $floors := lookup "kafscale.io/v1" "ClusterProxyTLSFloor" "" "" }}
+{{- range (default (list) (get (default dict $floors) "items")) }}
+{{- if and (eq (toString (get (default dict .metadata.labels) "app.kubernetes.io/instance")) $.Release.Name) (eq (toString (get (default dict .spec) "namespace")) $proxyNamespace) (ne .metadata.name $floorName) }}
+{{- fail (printf "the release already has the ClusterProxyTLSFloor %s under another name than %s; keep the release name and proxy namespace, or set proxy.tls.pq.allowDowngrade=true for this upgrade" .metadata.name $floorName) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $liveFloor }}
+{{- if gt (int (default 0 (get $pqRank (toString $liveFloor.spec.profile)))) (int (get $pqRank $heldProfile)) }}{{ $heldProfile = toString $liveFloor.spec.profile }}{{ end }}
+{{- if $liveFloor.spec.requirePQ }}{{ $heldRequire = true }}{{ end }}
+{{- end }}
+{{- if or (lt (int (get $pqRank $pqProfile)) (int (get $pqRank $heldProfile))) (and $heldRequire (not $pqRequire)) }}
+{{- fail (printf "proxy.tls.pq would lower the policy held by the running proxy or its ClusterProxyTLSFloor (profile %q, requirePQ %t); set proxy.tls.pq.allowDowngrade=true for this upgrade, then set it back to false" $heldProfile $heldRequire) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "kafscale.componentName" (dict "root" . "component" "proxy") }}
+  namespace: {{ $proxyNamespace }}
   labels:
 {{ include "kafscale.labels" . | indent 4 }}
     app.kubernetes.io/component: proxy
+{{- if $pqAllowDowngrade }}
+  annotations:
+    kafscale.io/pq-allow-downgrade: "true"
+{{- end }}
 spec:
   replicas: {{ .Values.proxy.replicaCount }}
   selector:
@@ -46,7 +111,7 @@ spec:
 {{ toYaml . | indent 8 }}
 {{- end }}
 {{- if .Values.proxy.security.aclSecretRef }}
-{{- $acl := lookup "v1" "Secret" .Release.Namespace .Values.proxy.security.aclSecretRef }}
+{{- $acl := lookup "v1" "Secret" $proxyNamespace .Values.proxy.security.aclSecretRef }}
         kafscale.io/acl-checksum: {{ if $acl }}{{ $acl.data | toJson | sha256sum | quote }}{{ else }}"unavailable"{{ end }}
 {{- end }}
 {{- end }}
@@ -63,7 +128,7 @@ spec:
 {{- end }}
       containers:
         - name: proxy
-          image: "{{ .Values.proxy.image.repository }}:{{ ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest }}"
+          image: {{ $proxyImage | quote }}
           imagePullPolicy: {{ ternary "Always" .Values.proxy.image.pullPolicy .Values.proxy.image.useLatest }}
 {{- with .Values.proxy.containerSecurityContext }}
           securityContext:
@@ -95,6 +160,12 @@ spec:
               value: /etc/kafscale/security/tls/principals.json
             - name: KAFSCALE_PROXY_IDENTITY_KEY_FILE
               value: /etc/kafscale/security/identity/key
+{{- if or $pqRequire $pqProfile }}
+            - name: KAFSCALE_PROXY_TLS_PROFILE
+              value: {{ $pqProfile | quote }}
+            - name: KAFSCALE_PROXY_TLS_REQUIRE_PQ
+              value: {{ $pqRequire | quote }}
+{{- end }}
 {{- end }}
             - name: KAFSCALE_PROXY_ADDR
               value: ":{{ .Values.proxy.service.port }}"

@@ -54,6 +54,9 @@ spark-warehouse/
 # Local notes
 /notes/
 
+# Internal review and QA notes; do not commit
+.internal/
+
 # IDE/editor state
 .idea/
 .vscode/

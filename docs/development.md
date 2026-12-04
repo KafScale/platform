@@ -29,7 +29,7 @@ make commit-check
 
 ## Prerequisites
 
-- Go 1.26.0+ (required by `go.mod`)
+- Go 1.27.0+ (required by `go.mod`)
 - `buf` (https://buf.build/docs/installation/) for protobuf builds
 - `protoc` plus the `protoc-gen-go` and `protoc-gen-go-grpc` plugins (installed automatically by `buf` if you use the managed mode)
 - Docker + Kubernetes CLI tools if you plan to iterate on the operator
@@ -149,17 +149,20 @@ To add headers to new files, run `python3 hack/license_headers.py`.
 
 ### Local e2e ports
 
-Embedded etcd binds its client and peer listeners directly on port zero. Broker
-fixtures use `startBrokerProcess`, which makes at most three startup attempts
-with fresh Kafka, metrics, and control addresses after bind collisions. Callers
-use the returned addresses. When a retry moves the broker, snapshot repair finds
-its entry by broker ID and updates only its port, preserving the advertised host.
-Metrics readiness requires the child's successful bind log and the broker's HTTP
-metrics payload. Failed children are stopped and reaped before retrying. Other
-startup errors and cancellation are not retried.
+Embedded etcd binds its client and peer listeners directly on port zero.
+
+Broker fixtures use `startBrokerProcess`, which makes at most three startup
+attempts with fresh Kafka, metrics, and control addresses after bind collisions.
+Callers use the returned addresses.
+
+- When a retry moves the broker, snapshot repair finds its entry by broker ID and updates only its port, preserving the advertised host.
+- Metrics readiness requires the child's successful bind log and the broker's HTTP metrics payload.
+- Failed children are stopped and reaped before retrying.
+- Other startup errors and cancellation are not retried.
 
 `freeAddr` and `pickFreePort` only select addresses; they cannot reserve a port
 for a subprocess. New broker fixtures should use the shared startup helper.
+
 Reproduce the port and coordinator-restart regressions under repeated startup:
 
 ```sh
@@ -192,13 +195,12 @@ Related targets:
 
 ### Demo workflow
 
-Need an interactive run? `make demo` boots embedded etcd plus the broker + console, opens `http://127.0.0.1:48080/ui/`, and keeps everything running until you hit `Ctrl+C`. It is the quickest way to click around the UI while real messages flow through the broker/MinIO stack. Topic auto-creation defaults to on; set `KAFSCALE_AUTO_CREATE_TOPICS` before `make demo` if you need a different value.
+Need an interactive run? `make demo` boots embedded etcd plus the broker + console, opens `http://127.0.0.1:48080/ui/`, and keeps everything running until you hit `Ctrl+C`. It is the quickest way to click around the UI while real messages flow through the broker/MinIO stack.
 
-The demo broker advertises a single node at `127.0.0.1:39092`. Clients that key brokers by address, such as KafkaJS, need one advertised address per node. A cluster that lists several node ids on the same host and port makes those clients send a produce request to the wrong node id and write nothing, so give every advertised node its own address.
-
-The demo wires `KAFSCALE_CONSOLE_BROKER_METRICS_URL=http://127.0.0.1:39093/metrics` so the console scrapes broker Prometheus metrics and populates the S3/metrics cards with live data. Any other process starting `cmd/console` can set the same env var (for example, `go run ./cmd/console`) to render broker-reported S3 state and latency. Without that scrape, or when it fails, those cards show n/a.
-
-The broker exports live throughput gauges (`kafscale_produce_rps` / `kafscale_fetch_rps`) so the UI can show messages-per-second alongside S3 latency. The sliding window defaults to 60 seconds; override it with `KAFSCALE_THROUGHPUT_WINDOW_SEC` before starting the broker if you want a shorter (spikier) or longer (smoother) view.
+- Topic auto-creation defaults to on; set `KAFSCALE_AUTO_CREATE_TOPICS` before `make demo` if you need a different value.
+- The demo broker advertises a single node at `127.0.0.1:39092`. Clients that key brokers by address, such as KafkaJS, need one advertised address per node. A cluster that lists several node ids on the same host and port makes those clients send a produce request to the wrong node id and write nothing, so give every advertised node its own address.
+- The demo wires `KAFSCALE_CONSOLE_BROKER_METRICS_URL=http://127.0.0.1:39093/metrics` so the console scrapes broker Prometheus metrics and populates the S3/metrics cards with live data. Any other process starting `cmd/console` can set the same env var (for example, `go run ./cmd/console`) to render broker-reported S3 state and latency. Without that scrape, or when it fails, those cards show n/a.
+- The broker exports live throughput gauges (`kafscale_produce_rps` / `kafscale_fetch_rps`) so the UI can show messages-per-second alongside S3 latency. The sliding window defaults to 60 seconds; override it with `KAFSCALE_THROUGHPUT_WINDOW_SEC` before starting the broker if you want a shorter (spikier) or longer (smoother) view.
 
 ### Operator envtest (no kind)
 
@@ -211,11 +213,22 @@ go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20260126174
 export KUBEBUILDER_ASSETS="$(setup-envtest use -p path 1.35.0)"
 ```
 
-`make test-operator-envtest` obtains these assets automatically unless `KUBEBUILDER_ASSETS` is set, and fails if the binaries are missing. CI runs both reconciliation envtests and a separate nftables kind job. The kind suite waits for health across all expected etcd members and every broker's `/readyz` endpoint before its startup produce check. It retries that check once after checking health again, and repeats the health gate after snapshot restore. It waits for the etcd pods one at a time and counts a pod the StatefulSet has not created yet as not Ready, because the default `OrderedReady` policy creates the next member only after the previous one is Ready. If a pod is not Ready in time, the failure shows the pod status, the StatefulSet revisions, PVCs, namespace events and the container logs.
+`make test-operator-envtest` obtains these assets automatically unless `KUBEBUILDER_ASSETS` is set, and fails if the binaries are missing.
+
+CI runs both reconciliation envtests and a separate nftables kind job.
+
+- The kind suite waits for health across all expected etcd members and every broker's `/readyz` endpoint before its startup produce check.
+- It retries that check once after checking health again, and repeats the health gate after snapshot restore.
+- It waits for the etcd pods one at a time and counts a pod the StatefulSet has not created yet as not Ready, because the default `OrderedReady` policy creates the next member only after the previous one is Ready.
+- If a pod is not Ready in time, the failure shows the pod status, the StatefulSet revisions, PVCs, namespace events and the container logs.
 
 ### Broker logging levels
 
-The broker reads `KAFSCALE_LOG_LEVEL` at start-up. If the variable is unset we operate in warning-and-above mode, which keeps regular e2e/test runs quiet. Set `KAFSCALE_LOG_LEVEL=info` or `debug` (optionally together with `KAFSCALE_TRACE_KAFKA=true`) when you need additional visibility; the `test-produce-consume-debug` target wires those env vars up for you.
+The broker reads `KAFSCALE_LOG_LEVEL` at start-up.
+
+- If the variable is unset we operate in warning-and-above mode, which keeps regular e2e/test runs quiet.
+- Set `KAFSCALE_LOG_LEVEL=info` or `debug` (optionally together with `KAFSCALE_TRACE_KAFKA=true`) when you need additional visibility.
+- The `test-produce-consume-debug` target wires those env vars up for you.
 
 ## Environment Variables
 

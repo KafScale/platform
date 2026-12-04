@@ -17,6 +17,8 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   name: kafscaleclusters.kafscale.io
+  annotations:
+    kafscale.io/crd-schema: "2"
 spec:
   group: kafscale.io
   scope: Namespaced
@@ -43,6 +45,11 @@ spec:
               required:
                 - s3
                 - brokers
+              x-kubernetes-validations:
+                - rule: "(has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && has(self.proxy.tls.pq.allowDowngrade) && self.proxy.tls.pq.allowDowngrade) || (((has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && has(self.proxy.tls.pq.profile) ? self.proxy.tls.pq.profile : '') == 'pq-strict' ? 2 : ((has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && has(self.proxy.tls.pq.profile) ? self.proxy.tls.pq.profile : '') == 'hybrid-cnsa' ? 1 : 0)) >= ((has(oldSelf.proxy) && has(oldSelf.proxy.tls) && has(oldSelf.proxy.tls.pq) && has(oldSelf.proxy.tls.pq.profile) ? oldSelf.proxy.tls.pq.profile : '') == 'pq-strict' ? 2 : ((has(oldSelf.proxy) && has(oldSelf.proxy.tls) && has(oldSelf.proxy.tls.pq) && has(oldSelf.proxy.tls.pq.profile) ? oldSelf.proxy.tls.pq.profile : '') == 'hybrid-cnsa' ? 1 : 0)) && ((has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && has(self.proxy.tls.pq.requirePQ) && self.proxy.tls.pq.requirePQ) || !(has(oldSelf.proxy) && has(oldSelf.proxy.tls) && has(oldSelf.proxy.tls.pq) && has(oldSelf.proxy.tls.pq.requirePQ) && oldSelf.proxy.tls.pq.requirePQ)))"
+                  message: "spec.proxy.tls.pq cannot be downgraded (pq-strict to hybrid-cnsa to none, or requirePQ true to false) unless spec.proxy.tls.pq.allowDowngrade is true"
+                - rule: '!(has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && ((has(self.proxy.tls.pq.requirePQ) && self.proxy.tls.pq.requirePQ) || (has(self.proxy.tls.pq.profile) && self.proxy.tls.pq.profile != ""))) || (has(self.security) && has(self.security.tlsSecretRef) && self.security.tlsSecretRef != "")'
+                  message: "spec.proxy.tls.pq requires spec.security.tlsSecretRef"
               properties:
                 security:
                   type: object
@@ -1076,6 +1083,12 @@ spec:
                       type: string
                     imagePullPolicy:
                       type: string
+                    namespace:
+                      type: string
+                      description: Namespace for the LFS proxy Deployment and Services. Empty keeps the namespace of the cluster.
+                    allowSharedNamespace:
+                      type: boolean
+                      description: Accepts a proxy namespace that is not isolated. The operator logs the opt-out.
                     backends:
                       type: array
                       items:
@@ -1145,6 +1158,29 @@ spec:
                     enabled:
                       type: boolean
                       default: true
+                proxy:
+                  type: object
+                  properties:
+                    tls:
+                      type: object
+                      properties:
+                        pq:
+                          description: Post-quantum TLS key exchange policy for the operator-managed proxy. See docs/kafka-authentication.md.
+                          type: object
+                          properties:
+                            requirePQ:
+                              description: Reject TLS handshakes that do not negotiate an ML-KEM group.
+                              type: boolean
+                            profile:
+                              description: Key exchange profile. Empty keeps the Go default.
+                              type: string
+                              enum:
+                                - ""
+                                - hybrid-cnsa
+                                - pq-strict
+                            allowDowngrade:
+                              description: Allow a change to a weaker setting. Set it back to false after the change.
+                              type: boolean
                 config:
                   type: object
                   properties:
@@ -1204,6 +1240,11 @@ spec:
               required:
                 - s3
                 - brokers
+              x-kubernetes-validations:
+                - rule: "(has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && has(self.proxy.tls.pq.allowDowngrade) && self.proxy.tls.pq.allowDowngrade) || (((has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && has(self.proxy.tls.pq.profile) ? self.proxy.tls.pq.profile : '') == 'pq-strict' ? 2 : ((has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && has(self.proxy.tls.pq.profile) ? self.proxy.tls.pq.profile : '') == 'hybrid-cnsa' ? 1 : 0)) >= ((has(oldSelf.proxy) && has(oldSelf.proxy.tls) && has(oldSelf.proxy.tls.pq) && has(oldSelf.proxy.tls.pq.profile) ? oldSelf.proxy.tls.pq.profile : '') == 'pq-strict' ? 2 : ((has(oldSelf.proxy) && has(oldSelf.proxy.tls) && has(oldSelf.proxy.tls.pq) && has(oldSelf.proxy.tls.pq.profile) ? oldSelf.proxy.tls.pq.profile : '') == 'hybrid-cnsa' ? 1 : 0)) && ((has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && has(self.proxy.tls.pq.requirePQ) && self.proxy.tls.pq.requirePQ) || !(has(oldSelf.proxy) && has(oldSelf.proxy.tls) && has(oldSelf.proxy.tls.pq) && has(oldSelf.proxy.tls.pq.requirePQ) && oldSelf.proxy.tls.pq.requirePQ)))"
+                  message: "spec.proxy.tls.pq cannot be downgraded (pq-strict to hybrid-cnsa to none, or requirePQ true to false) unless spec.proxy.tls.pq.allowDowngrade is true"
+                - rule: '!(has(self.proxy) && has(self.proxy.tls) && has(self.proxy.tls.pq) && ((has(self.proxy.tls.pq.requirePQ) && self.proxy.tls.pq.requirePQ) || (has(self.proxy.tls.pq.profile) && self.proxy.tls.pq.profile != ""))) || (has(self.security) && has(self.security.tlsSecretRef) && self.security.tlsSecretRef != "")'
+                  message: "spec.proxy.tls.pq requires spec.security.tlsSecretRef"
               properties:
                 security:
                   type: object
@@ -2237,6 +2278,12 @@ spec:
                       type: string
                     imagePullPolicy:
                       type: string
+                    namespace:
+                      type: string
+                      description: Namespace for the LFS proxy Deployment and Services. Empty keeps the namespace of the cluster.
+                    allowSharedNamespace:
+                      type: boolean
+                      description: Accepts a proxy namespace that is not isolated. The operator logs the opt-out.
                     backends:
                       type: array
                       items:
@@ -2306,6 +2353,29 @@ spec:
                     enabled:
                       type: boolean
                       default: true
+                proxy:
+                  type: object
+                  properties:
+                    tls:
+                      type: object
+                      properties:
+                        pq:
+                          description: Post-quantum TLS key exchange policy for the operator-managed proxy. See docs/kafka-authentication.md.
+                          type: object
+                          properties:
+                            requirePQ:
+                              description: Reject TLS handshakes that do not negotiate an ML-KEM group.
+                              type: boolean
+                            profile:
+                              description: Key exchange profile. Empty keeps the Go default.
+                              type: string
+                              enum:
+                                - ""
+                                - hybrid-cnsa
+                                - pq-strict
+                            allowDowngrade:
+                              description: Allow a change to a weaker setting. Set it back to false after the change.
+                              type: boolean
                 config:
                   type: object
                   properties:

@@ -1,0 +1,231 @@
+# Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+# This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- $pqProfile := toString (dig "tls" "pq" "profile" "" .Values.proxy) }}
+{{- $pqRequire := eq (toString (dig "tls" "pq" "requirePQ" false .Values.proxy)) "true" }}
+{{- $pqAllowDowngrade := eq (toString (dig "tls" "pq" "allowDowngrade" false .Values.proxy)) "true" }}
+{{- $pqSet := or $pqRequire $pqProfile }}
+{{- $hasVAP := .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" }}
+{{- $kubeMinor := regexReplaceAll "[^0-9].*" (toString .Capabilities.KubeVersion.Minor) "" }}
+{{- $kubeAtLeast130 := and (ge (.Capabilities.KubeVersion.Major | int) 1) (ge ($kubeMinor | int) 30) }}
+{{- $vapOK := or $hasVAP $kubeAtLeast130 }}
+{{- $floorName := include "kafscale.proxyTLSFloorName" . }}
+{{- $floorExists := false }}
+{{- if .Capabilities.APIVersions.Has "kafscale.io/v1/ClusterProxyTLSFloor" }}
+{{- $floorExists = ne (toString (lookup "kafscale.io/v1" "ClusterProxyTLSFloor" "" $floorName)) "map[]" }}
+{{- end }}
+{{- $helmFloor := and .Values.proxy.enabled $vapOK (or $pqSet $pqAllowDowngrade $floorExists) }}
+{{- $operatorGuard := and (dig "proxyTLSFloorGuard" "enabled" false .Values.operator) $vapOK }}
+{{- if or $helmFloor $operatorGuard }}
+{{- $name := include "kafscale.proxyFloorJobName" . }}
+{{- $hook := "pre-install,pre-upgrade,post-install,post-upgrade" }}
+{{- $policy := "before-hook-creation,hook-succeeded,hook-failed" }}
+{{- $proxyNamespace := include "kafscale.proxyNamespace" . }}
+{{- $deployName := include "kafscale.componentName" (dict "root" . "component" "proxy") }}
+{{- $proxyImage := printf "%s:%s" .Values.proxy.image.repository (ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest) }}
+{{- $operatorUser := "" }}
+{{- if ne (include "kafscale.operatorServiceAccountName" .) "default" }}
+{{- $operatorUser = printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.operatorServiceAccountName" .) }}
+{{- end }}
+{{- $brokerNamespaces := list }}
+{{- range $endpoint := (default (list) .Values.proxy.etcdEndpoints) }}
+{{- $parts := splitList "." (trimSuffix ":2379" (regexReplaceAll "^[a-z]+://" $endpoint "")) }}
+{{- if ge (len $parts) 2 }}{{ $brokerNamespaces = append $brokerNamespaces (index $parts 1) }}{{ end }}
+{{- end }}
+{{- $secrets := list }}
+{{- if not (has $proxyNamespace $brokerNamespaces) }}
+{{- range $ref := list .Values.proxy.security.tlsSecretRef .Values.proxy.security.identitySecretRef .Values.proxy.security.aclSecretRef .Values.proxy.etcd.existingSecret }}
+{{- if $ref }}{{ $secrets = append $secrets $ref }}{{ end }}
+{{- end }}
+{{- end }}
+{{- $podLabels := list }}
+{{- $selector := fromYaml (include "kafscale.componentSelectorLabels" (dict "root" . "component" "proxy")) }}
+{{- range $key := keys $selector | sortAlpha }}{{ $podLabels = append $podLabels (printf "%s=%s" $key (get $selector $key)) }}{{ end }}
+{{- $crds := list "clusterproxytlsfloors.kafscale.io" }}
+{{- if $operatorGuard }}{{ $crds = append $crds "kafscaleclusters.kafscale.io" }}{{ end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/hook: {{ $hook }}
+    helm.sh/hook-weight: "-30"
+    helm.sh/hook-delete-policy: {{ $policy }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ $name }}
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/hook: {{ $hook }}
+    helm.sh/hook-weight: "-30"
+    helm.sh/hook-delete-policy: {{ $policy }}
+rules:
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["create"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    resourceNames: {{ $crds | toJson }}
+    verbs: ["get", "update"]
+  - apiGroups: ["kafscale.io"]
+    resources: ["clusterproxytlsfloors"]
+    resourceNames: {{ list "kafscale-crd-probe" $floorName | toJson }}
+    verbs: ["get"]
+{{- if $helmFloor }}
+  - apiGroups: ["kafscale.io"]
+    resources: ["clusterproxytlsfloors"]
+    verbs: ["create"]
+  - apiGroups: ["kafscale.io"]
+    resources: ["clusterproxytlsfloors"]
+    resourceNames: {{ list $floorName | toJson }}
+    verbs: ["update"]
+{{- end }}
+  - apiGroups: [""]
+    resources: ["pods", "services"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  - apiGroups: ["kafscale.io"]
+    resources: ["kafscaleclusters"]
+    verbs: ["list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ $name }}
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/hook: {{ $hook }}
+    helm.sh/hook-weight: "-30"
+    helm.sh/hook-delete-policy: {{ $policy }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/hook: {{ $hook }}
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: {{ $policy }}
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "kafscale.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: proxy-tls-floor-job
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ $name }}
+{{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+{{- range . }}
+        - name: {{ . }}
+{{- end }}
+{{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: floor
+          image: "{{ .Values.operator.image.repository }}:{{ ternary "latest" (default .Chart.AppVersion .Values.operator.image.tag) .Values.operator.image.useLatest }}"
+          imagePullPolicy: {{ ternary "Always" .Values.operator.image.pullPolicy .Values.operator.image.useLatest }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          args:
+            - proxy-tls-floor
+{{- if $operatorGuard }}
+            - --apply-cluster-crd
+            - --operator-namespace={{ .Release.Namespace }}
+{{- if dig "proxyTLSFloorGuard" "allowSharedOperatorNamespace" false .Values.operator }}
+            - --allow-shared-operator-namespace
+{{- end }}
+{{- end }}
+{{- if $operatorUser }}
+            - --operator-user={{ $operatorUser }}
+{{- end }}
+{{- with (dig "guard" "trustedSubjects" (list) .Values.proxy) }}
+            - --trusted-subjects={{ join "," . }}
+{{- end }}
+{{- if $helmFloor }}
+            - --floor-name={{ $floorName }}
+            - --instance={{ .Release.Name }}
+            - --namespace={{ $proxyNamespace }}
+            - --profile={{ $pqProfile }}
+            - --require-pq={{ $pqRequire }}
+            - --image={{ $proxyImage }}
+            - --chart-image={{ $proxyImage }}
+{{- $allowedImages := concat (default (list) (dig "guard" "allowedImages" (list) .Values.proxy)) (default (list) (dig "proxyTLSFloorGuard" "allowedProxyImages" (list) .Values.operator)) }}
+{{- if $allowedImages }}
+            - --allowed-images={{ join "," $allowedImages }}
+{{- end }}
+            - --service-type={{ .Values.proxy.service.type }}
+            - --ports=kafka
+            - --services={{ $deployName }}
+            - --wait-addresses=2m
+{{- if $secrets }}
+            - --secrets={{ join "," $secrets }}
+{{- end }}
+{{- range $key := keys (default dict .Values.proxy.service.annotations) | sortAlpha }}
+            - {{ printf "--service-annotation=%s=%s" $key (get $.Values.proxy.service.annotations $key) | quote }}
+{{- end }}
+            - --deployment={{ $deployName }}
+            - --pod-labels={{ join "," $podLabels }}
+{{- if $brokerNamespaces }}
+            - --broker-namespaces={{ join "," $brokerNamespaces }}
+{{- end }}
+{{- if $pqAllowDowngrade }}
+            - --allow-downgrade
+{{- end }}
+{{- if dig "guard" "allowSharedNamespace" false .Values.proxy }}
+            - --allow-shared-namespace
+{{- end }}
+{{- end }}
+{{- end }}

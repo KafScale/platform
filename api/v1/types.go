@@ -38,6 +38,9 @@ type (
 	LfsProxyMetricsSpec   = v1alpha1.LfsProxyMetricsSpec
 	LfsProxyHealthSpec    = v1alpha1.LfsProxyHealthSpec
 	LfsProxyS3Spec        = v1alpha1.LfsProxyS3Spec
+	ProxySpec             = v1alpha1.ProxySpec
+	ProxyTLSSpec          = v1alpha1.ProxyTLSSpec
+	ProxyTLSPQSpec        = v1alpha1.ProxyTLSPQSpec
 	KafscaleClusterStatus = v1alpha1.KafscaleClusterStatus
 	KafscaleCluster       = v1alpha1.KafscaleCluster
 	KafscaleClusterList   = v1alpha1.KafscaleClusterList

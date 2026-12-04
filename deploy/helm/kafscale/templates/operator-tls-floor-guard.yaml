@@ -1,0 +1,75 @@
+# Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+# This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- $guard := dig "proxyTLSFloorGuard" "enabled" false .Values.operator }}
+{{- $hasVAP := .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" }}
+{{- $kubeMinor := regexReplaceAll "[^0-9].*" (toString .Capabilities.KubeVersion.Minor) "" }}
+{{- $kubeAtLeast130 := and (ge (.Capabilities.KubeVersion.Major | int) 1) (ge ($kubeMinor | int) 30) }}
+{{- if and $guard (or $hasVAP $kubeAtLeast130) }}
+{{- if eq (include "kafscale.operatorServiceAccountName" .) "default" }}
+{{- fail "operator.proxyTLSFloorGuard.enabled needs a dedicated operator service account: set serviceAccount.name or serviceAccount.create=true" }}
+{{- end }}
+{{- $operatorUser := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.operatorServiceAccountName" .) }}
+{{- $vapName := printf "%s-%s-operator-tls-floor" .Release.Namespace .Release.Name | trunc 220 | trimSuffix "-" }}
+{{- $proxyName := printf "%s-%s-operator-proxy" .Release.Namespace .Release.Name | trunc 200 | trimSuffix "-" }}
+{{- $mounts := `["/etc/kafscale/security/acl", "/etc/kafscale/security/tls", "/etc/kafscale/security/identity", "/tmp", "/var/run/secrets/kubernetes.io/serviceaccount"]` }}
+{{- $podLabel := `has(OBJ.metadata.labels) && ("app" in OBJ.metadata.labels) && OBJ.metadata.labels["app"] == "kafscale-lfs-proxy"` }}
+{{- $podMine := printf `(%s) && ("cluster" in OBJ.metadata.labels) && has(params.metadata.annotations) && ("kafscale.io/cluster" in params.metadata.annotations) && OBJ.metadata.labels["cluster"] == params.metadata.annotations["kafscale.io/cluster"] && params.spec.namespace == request.namespace` $podLabel }}
+{{- $release := include "kafscale.operatorRelease" . }}
+{{- $paramRef := printf "paramRef:\n  selector:\n    matchLabels:\n      app: kafscale-proxy-tls-floor\n      kafscale.io/operator-release: %s\n  parameterNotFoundAction: Deny" ($release | quote) }}
+{{- $allowRef := $paramRef | replace "parameterNotFoundAction: Deny" "parameterNotFoundAction: Allow" }}
+{{- $svcVars := "- name: cluster\n  expression: 'has(params.metadata.annotations) && (\"kafscale.io/cluster\" in params.metadata.annotations) ? params.metadata.annotations[\"kafscale.io/cluster\"] : \"\"'\n- name: nsOK\n  expression: 'params.spec.namespace == request.namespace && variables.cluster != \"\"'\n- name: names\n  expression: '[variables.cluster + \"-lfs-proxy\", variables.cluster + \"-lfs-proxy-metrics\"]'" }}
+{{- $nameSuffix := `(NAMEREF.endsWith("-lfs-proxy") || NAMEREF.endsWith("-lfs-proxy-metrics"))` }}
+{{- $collector := `request.userInfo.username == "system:serviceaccount:kube-system:generic-garbage-collector" && request.operation == "DELETE" && has(oldObject.metadata.ownerReferences) && size(oldObject.metadata.ownerReferences.filter(o, has(o.controller) && o.controller)) == 1 && oldObject.metadata.ownerReferences.filter(o, has(o.controller) && o.controller)[0].kind == "KafscaleCluster"` }}
+---
+{{ include "kafscale.pq.policyHead" (dict "root" . "name" $vapName "noParam" true) }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kafscale.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["clusterproxytlsfloors"]
+    objectSelector:
+      matchLabels:
+        app: kafscale-proxy-tls-floor
+        kafscale.io/operator-release: {{ $release | quote }}
+  variables:
+{{ include "kafscale.pq.floorGuardVars" . | indent 4 }}
+  validations:
+{{ include "kafscale.pq.floorGuardRules" (dict "operatorUser" $operatorUser) | indent 4 }}
+---
+{{ include "kafscale.pq.binding" (dict "root" . "name" $vapName "paramRef" "" "matchRes" "") }}
+{{ include "kafscale.pq.guardSet" (dict "root" . "name" $proxyName "container" "lfs-proxy" "podMounts" $mounts "paramRef" $paramRef "matchRes" "" "podSelector" "objectSelector:\n  matchLabels:\n    app: kafscale-lfs-proxy" "svcNames" "" "svcSelector" "" "svcParamRef" $allowRef "createUser" $operatorUser "epRes" "" "execPrefix" "variables.cluster + \"-lfs-proxy-\"" "podLabel" $podLabel "podMine" $podMine "svcMatch" (printf "(%s) || (has(OBJ.spec.selector) && (\"app\" in OBJ.spec.selector) && OBJ.spec.selector[\"app\"] == \"kafscale-lfs-proxy\")" ($nameSuffix | replace "NAMEREF" "OBJ.metadata.name")) "svcNameOnly" $nameSuffix "svcVars" $svcVars "selectsCEL" "(\"app\" in object.spec.selector) && object.spec.selector[\"app\"] == \"kafscale-lfs-proxy\" && (\"cluster\" in object.spec.selector) && object.spec.selector[\"cluster\"] == variables.cluster" "selectorEq" "{\"app\": \"kafscale-lfs-proxy\", \"cluster\": string(variables.cluster)}" "collector" $collector) }}
+---
+{{ include "kafscale.pq.policyHead" (dict "root" . "name" (printf "%s-ns" $proxyName) "noParam" true) }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  matchConditions:
+    - name: labelled
+      expression: 'has(object.metadata.labels) && ("kafscale.io/cluster-namespace" in object.metadata.labels)'
+  validations:
+    - expression: 'object.metadata.labels["kafscale.io/cluster-namespace"] == request.namespace || (has(namespaceObject.metadata.annotations) && ("kafscale.io/proxy-for" in namespaceObject.metadata.annotations) && ("kafscale.io/cluster" in object.metadata.labels) && namespaceObject.metadata.annotations["kafscale.io/proxy-for"] == object.metadata.labels["kafscale.io/cluster-namespace"] + "/" + object.metadata.labels["kafscale.io/cluster"])'
+      message: 'objects labelled kafscale.io/cluster-namespace are allowed only in the cluster namespace and in a namespace whose annotation kafscale.io/proxy-for names that cluster'
+---
+{{ include "kafscale.pq.binding" (dict "root" . "name" (printf "%s-ns" $proxyName) "paramRef" "" "matchRes" "") }}
+{{- end }}

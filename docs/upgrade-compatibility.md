@@ -18,19 +18,41 @@ limitations under the License.
 # Upgrade and compatibility guide
 
 This is the canonical guide for upgrading from published v1.6.3
-(`092291b78b8abf1e5bde6cafd92550e9726b46e0`) to v2.2.0. It applies to v2.0.0,
-v2.0.1 and v2.1.0 as well, except for the Go module path described in [Go types](#go-types),
-the v2.1.0 changes in [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201-to-v210),
-and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210-to-v220).
+(`092291b78b8abf1e5bde6cafd92550e9726b46e0`) through v2.3.0.
+
+The shared 2.x steps in [CRD API version v1](#crd-api-version-v1) and
+[Go API migration](#go-api-migration) apply to v2.0.0, v2.0.1, v2.1.0, v2.2.0
+and v2.3.0, except for the Go module path described in [Go types](#go-types).
+Then read the section for the version hop you are making.
+
+| You are on | You are going to | Read |
+| --- | --- | --- |
+| v2.2.0 | v2.3.0 | [Upgrading from v2.2.0 to v2.3.0](#upgrading-from-v220-to-v230) |
+| v2.1.0 | v2.2.0 | [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210-to-v220) |
+| v2.0.1 | v2.1.0 | [Upgrading from v2.0.1 to v2.1.0](#upgrading-from-v201-to-v210) |
+| v1.6.3 or v2.0.0 | v2.0.x or later | [CRD API version v1](#crd-api-version-v1), [Go API migration](#go-api-migration) and [Upgrading from v1.6.3 to v2.0.x](#upgrading-from-v163-to-v20x) |
+
+Also see [Compatibility has separate boundaries](#compatibility-has-separate-boundaries) and [LFS checksum behavior](#lfs-checksum-behavior).
 
 ## Upgrading from v2.2.0 to v2.3.0
+
+### Broker shutdown grace period
 
 - Upgrading the operator restarts brokers once, one at a time, to apply the new
   60 second shutdown grace period. Set
   `operator.brokerTerminationGracePeriodSeconds` before the upgrade if you want
   a different value. See [Produce and Fetch responses](protocol.md#produce-and-fetch-responses).
 
+### Building from source
+
+- Building from source requires Go 1.27 or newer. The proxy uses the ML-KEM-1024 key exchange and ML-DSA certificate support that Go 1.27 added to `crypto/tls` and `crypto/x509`.
+
+Post-quantum proxy TLS settings, the floor guard and uninstall steps are in
+[Upgrading to 2.3.0](kafka-authentication.md#upgrading-to-230).
+
 ## Upgrading from v2.1.0 to v2.2.0
+
+### Etcd snapshot location
 
 - Managed etcd snapshots move to the cluster bucket (`spec.s3.bucket`) under
   `_kafscale/etcd-snapshots/<namespace>/<cluster>/`. Earlier releases used a
@@ -42,17 +64,25 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   snapshots from the last 7 days. This matters for in-memory etcd. If you set
   the snapshot bucket before, copy the snapshots by hand. See
   [Upgrading from separate snapshot buckets](operations.md#upgrading-from-separate-snapshot-buckets).
+### Snapshot prefix
+
 - `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` (`operator.etcdSnapshot.prefix`) is
   now a base prefix. The operator appends `<namespace>/<cluster>`.
+### protectBucket and versioning
+
 - `protectBucket` no longer turns on versioning when the snapshot bucket has
   the same name as `spec.s3.bucket`. It still applies the public access block. Versioning is
   enabled only for a separate snapshot bucket.
+### Missing S3 buckets
+
 - S3 segment and index writes and segment listings no longer create a missing
   bucket. They fail with `bucket <name> does not exist`. Broker startup still
   creates the bucket, and the operator creates the snapshot bucket only with
   `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_CREATE_BUCKET=1`. `kafscale-cli` commands
   that list segments now fail on a missing bucket instead of reporting no
   segments.
+### SSE-KMS (`spec.s3.kmsKeyArn`)
+
 - `spec.s3.kmsKeyArn` now applies to every S3 write. Earlier releases ignored
   it for these writes.
   - Snapshots are uploaded with SSE-KMS using that key.
@@ -72,13 +102,19 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   - Cloudflare R2 and other S3 providers without SSE-KMS reject these writes.
     If such a cluster has `spec.s3.kmsKeyArn` set, remove it before
     upgrading, or broker writes, LFS uploads and snapshots fail.
+### Produce and Fetch responses
+
 - Produce responses now return `LogAppendTime` `-1` and, from v5, the real log
   start offset of the partition. Fetch returns the same log start offset. See
   [Produce and Fetch responses](protocol.md#produce-and-fetch-responses).
+### IncrementalAlterConfigs
+
 - Brokers and proxies support `IncrementalAlterConfigs` for topic configs.
   Upgrade every broker before you run `kafka-configs.sh --alter` through a
   proxy, because the proxy advertises the API and an older broker does not
   support it. See [Changing topic configs](protocol.md#changing-topic-configs).
+### Index objects
+
 - Index objects are written with `If-None-Match: *`, like segments. A write
   that finds an index with other bytes fails and fences the partition log
   instead of overwriting it. A retry that finds the same bytes succeeds.
@@ -87,6 +123,8 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   and nil when it holds the same bytes.
   S3 errors with the code `ObjectLockedByBucketPolicy` are now reported as
   `object locked by bucket policy`.
+### Object Lock and S3 probes
+
 - Buckets with Object Lock or a policy that denies deletes can set
   `operator.s3Probe.skipDelete` (`KAFSCALE_S3_PROBE_SKIP_DELETE`) and
   `operator.s3Probe.prefix` (`KAFSCALE_S3_PROBE_PREFIX`). The operator snapshot
@@ -96,6 +134,8 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   `<operator.etcdSnapshot.prefix>/<namespace>/<cluster>/health/` in the snapshot
   bucket (default prefix `_kafscale/etcd-snapshots`) and under the broker probe
   prefix (default `__health/`) in the data bucket after one day.
+### Schema registry credentials
+
 - The schema registry chart now loads the whole
   `schemaRegistry.s3.credentialsSecret` with `envFrom`, mounts it, and reads
   rotated keys without a restart. Every key in that Secret becomes an env var
@@ -103,15 +143,21 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   reaches the registry. The pod template gains a
   `kafscale.io/s3-credentials-checksum` annotation, so the upgrade rolls the
   registry once.
+### Console LFS credentials
+
 - `console.lfs.s3.accessKey` and `console.lfs.s3.secretKey` are deprecated.
   Use `console.lfs.s3.credentialsSecret`. The console chart loads the whole
   `console.lfs.s3.credentialsSecret` with `envFrom`, so keep only S3 credentials in
   it. The console pod template gains a `kafscale.io/s3-credentials-checksum`
   annotation, so the upgrade rolls the console once when the Secret is set.
+### Iceberg processor
+
 - The Iceberg processor chart default for `config.schema.registry.base_url` is
   now empty. Releases that relied on the example URL must set it. The pod
   template gains `checksum/config` and, with referenced Secrets,
   `checksum/secrets`, so the upgrade rolls the processor once.
+### SQL processor TLS and authentication
+
 - The SQL processor answers an `SSLRequest` with `N`, or upgrades to TLS when
   `server.tls` is set, and can require a password. With
   `KAFSQL_METADATA_DISCOVERY=s3` it no longer lists generation folders such as
@@ -128,6 +174,8 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   `sslmode=verify-full` with the FQDN, or if you override
   `KAFSQL_PROXY_UPSTREAMS` to that host; the proxy checks the host of the
   address it dials. See the SQL processor user guide.
+### SQL processor metrics
+
 - The SQL processor duration histograms now record seconds and end in
   `_seconds`: `kafsql_s3_request_duration_ms` is now
   `kafsql_s3_request_duration_seconds`, `kafsql_query_duration_ms` is now
@@ -136,6 +184,8 @@ and the v2.2.0 changes in [Upgrading from v2.1.0 to v2.2.0](#upgrading-from-v210
   in buckets meant for seconds, so almost every value landed in `+Inf`. Update
   dashboards and alerts to the new names, and divide millisecond thresholds by
   1000. The query histogram has buckets up to 300 seconds.
+### SQL processor segment reads
+
 - The SQL processor reads up to `query.read_concurrency` segments of a query at
   a time (default 8, `KAFSQL_QUERY_READ_CONCURRENCY`), starting with one and
   doubling. All queries share a read-ahead limit, `query.max_parallel_reads`
@@ -164,15 +214,21 @@ v2.1.0 adds nontransactional idempotent producers, committed reads, new IDs for
 recreated topics, native `kafscale-cli` release archives, and a local Compose
 quick start.
 
+### Idempotent producers
+
 Upgrade every broker and every proxy to v2.1.0 before you enable idempotence
 (`enable.idempotence=true`, or any default Java producer). A mixed cluster
 rejects `InitProducerId`. Transactions remain unsupported. See
 [protocol guarantees and limits](protocol.md#idempotent-producers).
 
+### Topic IDs
+
 Deleting a topic and creating one with the same name now assigns a new topic
 ID. Clients that cached the old ID receive `UNKNOWN_TOPIC_ID` and must refresh
 metadata. Existing topics keep their IDs across the upgrade, partition
 expansion, restarts and operator reconciliation.
+
+### Go module
 
 Fetch the current module with:
 
@@ -181,6 +237,107 @@ go get github.com/KafScale/platform/v2@v2.1.0
 ```
 
 v2.0.1 remains the first `/v2` release you can fetch; see [Go types](#go-types).
+
+## Upgrading from v1.6.3 to v2.0.x
+
+These runtime notes apply when you move onto v2.0.0 or a later 2.0.x release.
+The CRD and Go module steps for this hop are in [CRD API version v1](#crd-api-version-v1)
+and [Go API migration](#go-api-migration). LFS credential and secret-value changes
+are in [LFS proxy S3 credential keys](#lfs-proxy-s3-credential-keys).
+
+### Consumer groups and offset retention
+
+- Empty groups written by older brokers receive a full retention period from first discovery. Apply the updated KafscaleCluster CRD before setting `spec.config.offsetsRetentionMinutes`; omit it for the seven-day default or set it to `0` to disable automatic expiry.
+- During a rolling upgrade, deleting a group through an older broker removes its metadata but leaves its offsets. Upgraded brokers discover those offsets and list the group again as `Empty`. After all brokers are upgraded, delete the inactive group again to remove its retained offsets.
+- Members recorded by older brokers without heartbeat timestamps receive one local session timeout to reconnect after coordinator takeover. They are not expired immediately during a rolling upgrade.
+- On coordinator takeover, recovered heartbeat times receive a five-second expiry margin for clock skew. Locally received heartbeats return to the configured session timeout.
+
+### Topic names
+
+- Topics that already exist with names outside the allowed characters, such as names with `@` or `/`, keep loading and accept Produce and Fetch as before. Only new creates are rejected. A topic named `<name>@<N>` shares an S3 prefix with generation N of `<name>`, so do not delete and re-create `<name>` while it exists. Move its data to a topic with a valid name and delete it first.
+
+### Schema registry rollback
+
+- Rolling back to a build from between #277 and #282 can register a new version and id for some Avro schemas, because those builds do not match the hashes that #282 stores. The schemas that differ are Avro schemas with the `5e-324` and `1e-323` double defaults, registered with and without `normalize=true`, and a schema with an empty nested namespace registered with `normalize=true`.
+
+### Proxy behavior when etcd is down
+
+- The proxy no longer keeps serving through an etcd outage without a time limit. Earlier builds kept using the last broker list with no limit.
+  - Within `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC` (default `60`) of the last successful etcd read, the Kafka listener keeps using its last metadata. Produces still wait, because brokers do not ack while etcd is down.
+  - Past the TTL the proxy reports NotReady, answers Kafka requests with `REQUEST_TIMED_OUT` (Fetch partitions get `NOT_LEADER_OR_FOLLOWER`, because the Java consumer throws on 7 there; an all-topics Metadata request gets an empty reply), closes the client connection, and still answers ApiVersions.
+  - The LFS HTTP API returns 503 `metadata_unavailable` as soon as etcd cannot be read, even within the TTL.
+  - The proxy serves again within a few seconds after etcd answers. etcd clients use a one-second maximum gRPC reconnect backoff, and each connection attempt is given at least five seconds, so recovery is no longer delayed by the default two-minute backoff. The limit does not apply when `KAFSCALE_PROXY_BACKENDS` lists static brokers.
+  - Full details: [Proxy behavior when etcd is down](operations.md#proxy-behavior-when-etcd-is-down).
+
+### Conditional segment writes
+
+- Brokers now upload segments with `PutObject` and `If-None-Match: *` (#324, #327).
+  - A broker that lost its partition lease can no longer overwrite segments written by the new owner.
+  - The S3 backend must honor the condition. AWS S3 and MinIO do. Backblaze B2 and the Google Cloud Storage XML API do not.
+  - Brokers check this at startup and refuse to start if a second write to the same probe key does not return `412 Precondition Failed` (#336). A backend that rejects the first conditional write with `501` or the error code `NotImplemented` fails startup at once with `backend rejects If-None-Match: *`. A first write that fails with the error code `InvalidArgument` or `InvalidRequest` fails startup at once with `backend rejected the conditional PutObject (If-None-Match: *)`. Allow `s3:DeleteObject` on `__health/` for probe cleanup, or set `KAFSCALE_S3_PROBE_SKIP_DELETE=true` (Helm `operator.s3Probe.skipDelete`) to keep the probes. `KAFSCALE_S3_PROBE_PREFIX` (Helm `operator.s3Probe.prefix`) moves them. See [Conditional writes](supported.md#conditional-writes).
+  - Code that implements `storage.S3Client` itself must make `UploadSegment` fail with `storage.ErrPreconditionFailed` when the key already exists.
+
+### LFS produce routing
+
+- With brokers found in etcd, the LFS HTTP API now sends `/lfs/produce` and multipart completion to the broker that owns the partition.
+  - A broker that does not lead the partition used to make these requests fail with HTTP 502 and leave the uploaded object in S3 as an orphan.
+  - The proxy now tries the current owner, and when no broker accepts the produce the request gets 503 `backend_unavailable` and the object is deleted.
+  - This also applies to static backends (`spec.lfsProxy.backends`): the produce goes to the owner from the etcd routes when it is known, and the listed brokers are used when it is not known or cannot be dialed. A non-owner answer gives 503 with the object deleted instead of 502 with an orphan, after the owner or another listed broker was tried.
+  - With only one address, for example a broker Service, and no reachable owner, there is no other broker to try.
+  - Clients that treat 502 from these endpoints as final should also retry on 503 (#318).
+
+## LFS proxy S3 credential keys
+
+These changes landed in v2.0.x and still apply when you upgrade onto that line
+or later.
+
+### Accepted key pairs
+
+Before this release, an operator managed LFS proxy (`spec.lfsProxy`) read only the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys of the `spec.s3.credentialsSecretRef` secret.
+
+- A secret with only the `KAFSCALE_S3_ACCESS_KEY` and `KAFSCALE_S3_SECRET_KEY` keys, the format the brokers and snapshot jobs use, kept the LFS proxy pods in `CreateContainerConfigError`. The proxy now accepts either pair.
+- No migration is needed: secrets with the `AWS_` keys work as before and keep priority when both pairs are present.
+- A secret that has neither pair, or does not exist, no longer blocks the pod; the proxy then uses the default AWS credential chain if one is available.
+- The operator flags such a secret, and one it cannot read, with the `S3Credentials` condition set to `False` and a warning in its log.
+- When the secret holds only part of a pair, the condition message names the keys found, because the etcd snapshot jobs can fail on such a secret instead of falling back.
+- The proxy logs which credential source it uses at startup, so check both the condition and that log if LFS uploads fail with S3 access errors after the upgrade.
+
+### Session tokens
+
+- The LFS proxy forwards `AWS_SESSION_TOKEN` alongside the AWS key pair.
+- When both pairs are present, it uses the AWS pair and its token; the KafScale fallback retains its own token.
+- A permanent AWS pair does not inherit a KafScale token.
+- The startup credential log includes `session_token=true/false` for static keys, without exposing the token.
+- The flag is omitted for default-chain credentials, which may resolve later through a provider.
+
+### Workload rollout and snapshot checks
+
+When `spec.s3.credentialsSecretRef` is set, the broker and LFS proxy pods roll once after the upgrade, because their pod templates gain the `kafscale.io/s3-credentials-checksum` annotation, and roll again whenever a credential key in the secret changes.
+
+- This also happens while the managed etcd snapshot check fails, for example with a 403 on the snapshot bucket: `Ready` then stays `False` with `SnapshotAccessFailed`, but the broker and LFS proxy workloads are still applied, with every spec change (for example image, replicas and resources), not only credential changes.
+- The cluster metadata in etcd is still published to match, so a scale-down does not leave removed brokers as partition leaders.
+- Earlier releases held back all broker and LFS proxy workload updates while the check failed.
+- If you relied on a failed snapshot check to freeze broker updates, that no longer happens.
+- Only a new cluster waits for that check before its brokers and LFS proxy are created.
+
+### Whitespace in secret values
+
+S3 key values in the secret that are empty or only whitespace now count as unset everywhere, and other values are trimmed before use.
+
+- Before, the operator condition, the operator snapshot check and the LFS proxy static keys trimmed them, but the brokers, the LFS proxy fallback keys and the AWS CLI in the etcd snapshot containers used the raw values, so a blank `KAFSCALE_S3_ACCESS_KEY` or `KAFSCALE_S3_SECRET_KEY` next to a valid `AWS_*` pair gave the snapshot containers an empty or blank key, and a padded value failed to sign.
+- The snapshot containers now select the pair in their script instead of through `secretKeyRef` environment variables: the `KAFSCALE_S3_ACCESS_KEY` and `KAFSCALE_S3_SECRET_KEY` pair when both keys are set, otherwise the `AWS_*` pair with `AWS_SESSION_TOKEN`.
+- Secrets with valid keys keep working with the same pair and token as before.
+- A secret with the `AWS_*` pair and blank `KAFSCALE_S3_ACCESS_KEY` and `KAFSCALE_S3_SECRET_KEY` keys now reports `S3Credentials` as `True` with `SecretKeysFound`.
+- This changes the managed etcd pod template, which the earlier change in this release already does, so an upgrade from the last release still restarts the managed etcd pods once.
+
+Whitespace here means space, tab, newline, carriage return, vertical tab and
+form feed, in the Go code and in the snapshot container scripts alike. Unicode
+spaces such as U+00A0 are kept as part of the value. In the last release the
+operator snapshot check, the operator checks of the `spec.s3` endpoint fields
+and `spec.s3.credentialsSecretRef`, and the LFS proxy S3 key, region and
+endpoint settings also trimmed Unicode spaces. They now keep them, so a value
+padded with U+00A0 is used as written, as the etcd snapshot containers already
+did. Remove such characters from the secret or the settings before upgrading.
 
 ## Compatibility has separate boundaries
 
@@ -223,10 +380,12 @@ helm upgrade --install kafscale deploy/helm/kafscale --namespace kafscale --rese
 
 `--reset-then-reuse-values` needs Helm 3.14 or later. It keeps the values you
 set at install and takes the chart defaults for keys that are new in 2.0, such
-as `schemaRegistry`. Do not use `--reuse-values` for this upgrade. It reuses
-only the 1.x values, and the upgrade fails with
-`nil pointer evaluating interface {}.enabled`. With Helm older than 3.14, save
-your values and pass them with `-f`:
+as `schemaRegistry`.
+
+Do not use `--reuse-values` for this upgrade. It reuses only the 1.x values,
+and the upgrade fails with `nil pointer evaluating interface {}.enabled`.
+
+With Helm older than 3.14, save your values and pass them with `-f`:
 
 ```sh
 umask 077
@@ -288,12 +447,15 @@ path is `/v2`.
 The Iceberg processor module is
 `github.com/KafScale/platform/v2/addons/processors/iceberg-processor`. It
 requires `github.com/KafScale/platform/v2` and replaces that module with the
-repository root. Standalone image builds require an explicit
+repository root.
+
+Standalone image builds require an explicit
 `--build-arg PLATFORM_VERSION=<published /v2 version>`. The build validates
 that published artifact, drops the local replace, and updates the required
 version. There is no default published version. `v2.0.0` is invalid; use
-`v2.0.1` or later.
-Missing or unavailable versions fail with an actionable error.
+`v2.0.1` or later. Missing or unavailable versions fail with an actionable
+error.
+
 `USE_LOCAL_PLATFORM=1` keeps the replace and builds from the checkout without
 requiring `PLATFORM_VERSION`. From the repository root:
 
@@ -434,11 +596,12 @@ expected value:
 
 The proxy writes the SHA-256 of the stored object to `sha256` for every
 algorithm, and every SDK envelope decoder rejects an envelope whose `sha256` is
-missing or empty before it reads the object. A mismatch
-rejects resolution before a record is returned. Objects whose SHA-256 matches
-the expected value return their exact bytes. With `none`, the SDKs still
-validate SHA-256. The Go resolver in `pkg/lfs` validates `checksum` with the
-named algorithm and skips validation for `none`.
+missing or empty before it reads the object.
+
+A mismatch rejects resolution before a record is returned. Objects whose
+SHA-256 matches the expected value return their exact bytes. With `none`, the
+SDKs still validate SHA-256. The Go resolver in `pkg/lfs` validates `checksum`
+with the named algorithm and skips validation for `none`.
 
 Disabling validation returns the downloaded bytes, including corrupt bytes:
 `validateChecksum: false` in the Node and browser SDKs, `validate_checksum=False`
@@ -446,165 +609,3 @@ in Python, and `validateChecksum` set to `false` in the Java `LfsResolver`
 constructor. Plain records pass through, and the envelope payload size limit
 still applies. See [issue #297](https://github.com/KafScale/platform/issues/297).
 
-## Deployment and rollback considerations
-
-- Building from source requires Go 1.26 or newer, as required by the maintained Protobuf reflection library.
-
-- Empty groups written by older brokers receive a full retention period from first discovery. Apply the updated KafscaleCluster CRD before setting `spec.config.offsetsRetentionMinutes`; omit it for the seven-day default or set it to `0` to disable automatic expiry.
-
-- During a rolling upgrade, deleting a group through an older broker removes its metadata but leaves its offsets. Upgraded brokers discover those offsets and list the group again as `Empty`. After all brokers are upgraded, delete the inactive group again to remove its retained offsets.
-
-- Members recorded by older brokers without heartbeat timestamps receive one local session timeout to reconnect after coordinator takeover. They are not expired immediately during a rolling upgrade.
-
-- On coordinator takeover, recovered heartbeat times receive a five-second expiry margin for clock skew. Locally received heartbeats return to the configured session timeout.
-
-- Topics that already exist with names outside the allowed characters, such as names with `@` or `/`, keep loading and accept Produce and Fetch as before. Only new creates are rejected. A topic named `<name>@<N>` shares an S3 prefix with generation N of `<name>`, so do not delete and re-create `<name>` while it exists. Move its data to a topic with a valid name and delete it first.
-
-- Schema registry rollback: rolling back to a main build from between #277 and #282 registers duplicate versions for 5 of the 54 edge schemas in our upgrade test.
-  - These are the Avro schemas with the `5e-324` and `1e-323` double defaults, registered with and without `normalize=true`, and the schema with an empty nested namespace registered with `normalize=true`.
-  - Those builds do not match the hashes that #282 stores, so re-registering one of these schemas creates a new version and id.
-  - The #282 review build `035b209` passed that 54-schema regression. This does not establish general rollback safety.
-
-- The proxy no longer keeps serving through an etcd outage without a time limit. Earlier builds kept using the last broker list with no limit.
-  - Within `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC` (default `60`) of the last successful etcd read, the Kafka listener keeps using its last metadata. Produces still wait, because brokers do not ack while etcd is down.
-  - Past the TTL the proxy reports NotReady, answers Kafka requests with `REQUEST_TIMED_OUT` (Fetch partitions get `NOT_LEADER_OR_FOLLOWER`, because the Java consumer throws on 7 there; an all-topics Metadata request gets an empty reply), closes the client connection, and still answers ApiVersions.
-  - The LFS HTTP API returns 503 `metadata_unavailable` as soon as etcd cannot be read, even within the TTL.
-  - The proxy serves again within a few seconds after etcd answers. etcd clients use a one-second maximum gRPC reconnect backoff, and each connection attempt is given at least five seconds, so recovery is no longer delayed by the default two-minute backoff. The limit does not apply when `KAFSCALE_PROXY_BACKENDS` lists static brokers.
-  - Full details: [Proxy behavior when etcd is down](operations.md#proxy-behavior-when-etcd-is-down).
-
-- Brokers now upload segments with `PutObject` and `If-None-Match: *` (#324, #327).
-  - A broker that lost its partition lease can no longer overwrite segments written by the new owner.
-  - The S3 backend must honor the condition. AWS S3 and MinIO do. Backblaze B2 and the Google Cloud Storage XML API do not.
-  - Brokers check this at startup and refuse to start if a second write to the same probe key does not return `412 Precondition Failed` (#336). A backend that rejects the first conditional write with `501` or the error code `NotImplemented` fails startup at once with `backend rejects If-None-Match: *`. A first write that fails with the error code `InvalidArgument` or `InvalidRequest` fails startup at once with `backend rejected the conditional PutObject (If-None-Match: *)`. Allow `s3:DeleteObject` on `__health/` for probe cleanup, or set `KAFSCALE_S3_PROBE_SKIP_DELETE=true` (Helm `operator.s3Probe.skipDelete`) to keep the probes. `KAFSCALE_S3_PROBE_PREFIX` (Helm `operator.s3Probe.prefix`) moves them. See [Conditional writes](supported.md#conditional-writes).
-  - Code that implements `storage.S3Client` itself must make `UploadSegment` fail with `storage.ErrPreconditionFailed` when the key already exists.
-
-- With brokers found in etcd, the LFS HTTP API now sends `/lfs/produce` and multipart completion to the broker that owns the partition.
-  - A broker that does not lead the partition used to make these requests fail with HTTP 502 and leave the uploaded object in S3 as an orphan.
-  - The proxy now tries the current owner, and when no broker accepts the produce the request gets 503 `backend_unavailable` and the object is deleted.
-  - This also applies to static backends (`spec.lfsProxy.backends`): the produce goes to the owner from the etcd routes when it is known, and the listed brokers are used when it is not known or cannot be dialed. A non-owner answer gives 503 with the object deleted instead of 502 with an orphan, after the owner or another listed broker was tried.
-  - With only one address, for example a broker Service, and no reachable owner, there is no other broker to try.
-  - Clients that treat 502 from these endpoints as final should also retry on 503 (#318).
-
-## LFS proxy S3 credential keys
-
-Before this release, an operator managed LFS proxy (`spec.lfsProxy`) read only the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys of the `spec.s3.credentialsSecretRef` secret.
-
-- A secret with only the `KAFSCALE_S3_ACCESS_KEY` and `KAFSCALE_S3_SECRET_KEY` keys, the format the brokers and snapshot jobs use, kept the LFS proxy pods in `CreateContainerConfigError`. The proxy now accepts either pair.
-- No migration is needed: secrets with the `AWS_` keys work as before and keep priority when both pairs are present.
-- A secret that has neither pair, or does not exist, no longer blocks the pod; the proxy then uses the default AWS credential chain if one is available.
-- The operator flags such a secret, and one it cannot read, with the `S3Credentials` condition set to `False` and a warning in its log.
-- When the secret holds only part of a pair, the condition message names the keys found, because the etcd snapshot jobs can fail on such a secret instead of falling back.
-- The proxy logs which credential source it uses at startup, so check both the condition and that log if LFS uploads fail with S3 access errors after the upgrade.
-
-The LFS proxy forwards `AWS_SESSION_TOKEN` alongside the AWS key pair. When both
-pairs are present, it uses the AWS pair and its token; the KafScale fallback
-retains its own token. A permanent AWS pair does not inherit a KafScale token.
-The startup credential log includes `session_token=true/false` for static keys,
-without exposing the token. The flag is omitted for default-chain credentials,
-which may resolve later through a provider.
-
-When `spec.s3.credentialsSecretRef` is set, the broker and LFS proxy pods roll once after the upgrade, because their pod templates gain the `kafscale.io/s3-credentials-checksum` annotation, and roll again whenever a credential key in the secret changes.
-
-- This also happens while the managed etcd snapshot check fails, for example with a 403 on the snapshot bucket: `Ready` then stays `False` with `SnapshotAccessFailed`, but the broker and LFS proxy workloads are still applied, with every spec change (for example image, replicas and resources), not only credential changes.
-- The cluster metadata in etcd is still published to match, so a scale-down does not leave removed brokers as partition leaders.
-- Earlier releases held back all broker and LFS proxy workload updates while the check failed.
-- If you relied on a failed snapshot check to freeze broker updates, that no longer happens.
-- Only a new cluster waits for that check before its brokers and LFS proxy are created.
-
-S3 key values in the secret that are empty or only whitespace now count as unset everywhere, and other values are trimmed before use.
-
-- Before, the operator condition, the operator snapshot check and the LFS proxy static keys trimmed them, but the brokers, the LFS proxy fallback keys and the AWS CLI in the etcd snapshot containers used the raw values, so a blank `KAFSCALE_S3_ACCESS_KEY` or `KAFSCALE_S3_SECRET_KEY` next to a valid `AWS_*` pair gave the snapshot containers an empty or blank key, and a padded value failed to sign.
-- The snapshot containers now select the pair in their script instead of through `secretKeyRef` environment variables: the `KAFSCALE_S3_ACCESS_KEY` and `KAFSCALE_S3_SECRET_KEY` pair when both keys are set, otherwise the `AWS_*` pair with `AWS_SESSION_TOKEN`.
-- Secrets with valid keys keep working with the same pair and token as before.
-- A secret with the `AWS_*` pair and blank `KAFSCALE_S3_ACCESS_KEY` and `KAFSCALE_S3_SECRET_KEY` keys now reports `S3Credentials` as `True` with `SecretKeysFound`.
-- This changes the managed etcd pod template, which the earlier change in this release already does, so an upgrade from the last release still restarts the managed etcd pods once.
-
-Whitespace here means space, tab, newline, carriage return, vertical tab and
-form feed, in the Go code and in the snapshot container scripts alike. Unicode
-spaces such as U+00A0 are kept as part of the value. In the last release the
-operator snapshot check, the operator checks of the `spec.s3` endpoint fields
-and `spec.s3.credentialsSecretRef`, and the LFS proxy S3 key, region and
-endpoint settings also trimmed Unicode spaces. They now keep them, so a value
-padded with U+00A0 is used as written, as the etcd snapshot containers already
-did. Remove such characters from the secret or the settings before upgrading.
-
-## Validation scope and rerun commands
-
-The QA reported on `bd1813ad2644c56736296f1e5dfff99901707ca8` in #298 passed
-required release gates, a 30-minute soak (35,981 exact-byte-validated records),
-three five-minute fuzz campaigns (28,794,235 executions), native Go/Python/Java/JS
-LFS round trips, and Java Protobuf old-record decoding after registry restart.
-Those are historical results on that revision, not a fresh certification of
-the candidate head. The referenced `/workspace/qa` files are external evidence,
-not repository files.
-
-For this change, the module API comparison reproduced exactly the two reported
-breaks on the original QA revision and found no incompatible exported changes
-against v1.6.3 after the repair. The resolver unit tests and the real MinIO S3
-overwrite probe failed against the original resolver and passed after the repair,
-including valid-object and validation-disabled checks. The md5 and crc32
-envelope cases in the Node, browser, Python and Java resolver tests failed
-before the `checksum_alg` repair and pass after it. Focused broker, metadata
-and proxy suites passed with the Go race detector. These results do not replace
-the historical soak or establish general upgrade/rollback safety.
-
-The focused regressions for this change are:
-
-```sh
-bash scripts/check_go_api_compatibility.sh
-npm --prefix lfs-client-sdk/js test
-npm --prefix lfs-client-sdk/js-browser test
-(cd lfs-client-sdk/python && python3 -m pytest)
-mvn -f lfs-client-sdk/java/pom.xml -Dtest=LfsResolverTest test
-go test -race ./pkg/broker ./pkg/metadata ./cmd/broker ./cmd/proxy
-```
-
-The API script uses pinned `golang.org/x/exp/cmd/apidiff`, checks all exported
-root-module packages against v1.6.3 after rewriting that checkout onto
-`github.com/KafScale/platform/v2`, and compiles an external fixture with the
-exact published Store method set plus comparable/map-key/unkeyed
-`CoordinatorConfig` usage.
-Runtime tests exercise the legacy constructor, group-offset fallback, optional
-capability dispatch, error propagation and broker OffsetFetch through an old
-Store implementation. Lease and retention tests exercise the new constructor.
-
-Run the real S3 overwrite probe against a disposable test S3 service with
-standard AWS credentials configured:
-
-```sh
-LFS_S3_ENDPOINT=http://127.0.0.1:9000 npm --prefix lfs-client-sdk/js run test:s3
-```
-
-It creates a unique bucket and runs one pass each for `sha256`, `md5`, `crc32` and `none` envelopes.
-
-- Each pass uploads 262,144 bytes, verifies exact valid bytes, overwrites the same key with a same-length first-byte mutation, requires default and explicit validation to reject it, and verifies disabled validation returns the altered bytes. It deletes its object and bucket afterward.
-- This is a real S3 API test; it does not rerun the historical native Kafka round trip.
-- Unit tests must fail against the old resolver and pass against the candidate.
-- Before a merge recommendation, inspect every PR review/comment against final head and repeat focused corruption and compatibility regressions.
-- Publishing and release version selection are separate decisions.
-
-## CodeQL port-conversion triage
-
-The two retained `go/incorrect-integer-conversion` warnings follow
-`cmd/proxy/main.go:portFromAddr` (`strconv.Atoi`) into the two `envPort` fallback
-casts. Local SARIF has matching source/sink flows; GitHub alerts #62 and #66
-are dismissed, which alone does not establish safety.
-
-The fallback previously accepted values outside both the TCP range and, on a
-64-bit machine, the `int32` range. A value such as `4294967297` could narrow to
-`1` if it reached the cast. This is a real configuration-validation defect;
-the evidence does not establish an exploitable vulnerability. Parsing address
-ports as unsigned 16-bit values and bounding both configured and fallback ports
-to `1..65535` makes the narrowing safe. Invalid fallback values use `9092`.
-Boundary tests cover `1`, `65535`, zero, negative, `65536`, signed-32-bit edges,
-wraparound candidates, malformed input and overflow. No alert was dismissed or
-reclassified by this change.
-
-### Security dependency updates
-
-Builds use Go 1.26.11. The operator's default managed etcd image is
-`gcr.io/etcd-development/etcd:v3.6.14`, pinned by digest, and snapshot tools
-include etcdctl/etcdutl 3.6.14. Allow pulls from `gcr.io` when using the default.
-An explicit `KAFSCALE_OPERATOR_ETCD_IMAGE` selects the supplied image instead;
-update custom images to a patched etcd release as well. Docker Compose uses
-etcd 3.5.33 to preserve its existing 3.5 data-format release line.

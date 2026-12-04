@@ -64,3 +64,19 @@ app.kubernetes.io/component: {{ .component }}
 {{- fail "these values come from a chart before 2.0 and lack the 2.0 defaults: upgrade with --reset-then-reuse-values (Helm 3.14+) or with -f and your saved values, not --reuse-values (see docs/upgrade-compatibility.md)" -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "kafscale.proxyTLSFloorName" -}}
+{{- printf "%s.%s" (include "kafscale.proxyNamespace" .) .Release.Name | trunc 253 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "kafscale.proxyTLSPolicyName" -}}
+{{- printf "%s-%s-proxy-tls" .Release.Namespace .Release.Name | trunc 220 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "kafscale.operatorRelease" -}}
+{{- printf "%s.%s" .Release.Namespace .Release.Name | trunc 63 | trimAll "-_." -}}
+{{- end -}}
+
+{{- define "kafscale.proxyFloorJobName" -}}
+{{- printf "%s-proxy-tls-floor" (include "kafscale.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}

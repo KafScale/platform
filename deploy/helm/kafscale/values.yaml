@@ -23,6 +23,10 @@ rbac:
   create: true
 
 operator:
+  proxyTLSFloorGuard:
+    enabled: false
+    allowedProxyImages: []
+    allowSharedOperatorNamespace: false
   replicaCount: 1
   image:
     repository: ghcr.io/kafscale/kafscale-operator
@@ -192,6 +196,12 @@ console:
     tls: []
 
 proxy:
+  namespace: ""
+  guard:
+    allowSharedNamespace: false
+    trustedControllers: []
+    trustedSubjects: []
+    allowedImages: []
   # mTLS Secrets are projected as files so new connections see rotations.
   security:
     maxHandshakes: 64
@@ -201,6 +211,11 @@ proxy:
     tlsSecretRef: ""       # tls.crt, tls.key, ca.crt, principals.json
     identitySecretRef: ""  # key: at least 32 random bytes, shared with brokers
     aclSecretRef: ""       # acl.json: also required if the LFS module is enabled
+  tls:
+    pq:
+      requirePQ: false
+      profile: ""
+      allowDowngrade: false
   enabled: false
   replicaCount: 2
   image:

@@ -73,6 +73,7 @@ type proxy struct {
 	// backend, not merely on "a backend exists". See fetchProbe.
 	readyzFetchProbe  bool
 	security          *proxySecurity
+	tlsObserver       *authn.TLSObserver
 	lfs               *lfsModule // nil when LFS disabled
 	createTopicsCache createTopicsVersionCache
 }
@@ -102,6 +103,7 @@ func main() {
 	if security != nil {
 		security.warnSharedIP(logger)
 	}
+	tlsObserver := mustLoadProxyTLSObserver(ctx, logger, security, os.Exit)
 	if advertisedHost == "" {
 		logger.Warn("KAFSCALE_PROXY_ADVERTISED_HOST not set; clients may not resolve the proxy address")
 	}
@@ -116,6 +118,7 @@ func main() {
 
 	p := &proxy{
 		security:             security,
+		tlsObserver:          tlsObserver,
 		addr:                 addr,
 		advertisedHost:       advertisedHost,
 		advertisedPort:       advertisedPort,
@@ -193,7 +196,7 @@ func main() {
 		// Start LFS HTTP API if configured
 		lfsHTTPAddr := strings.TrimSpace(os.Getenv("KAFSCALE_LFS_PROXY_HTTP_ADDR"))
 		if lfsHTTPAddr != "" {
-			lfsmod.startHTTPServer(ctx, lfsHTTPAddr)
+			startLFSHTTPServer(ctx, lfsmod, lfsHTTPAddr, tlsObserver, logger, os.Exit)
 		}
 		// Start LFS metrics server if configured
 		lfsMetricsAddr := strings.TrimSpace(os.Getenv("KAFSCALE_LFS_PROXY_METRICS_ADDR"))
@@ -645,8 +648,8 @@ func (p *proxy) initMetadataCache(ctx context.Context) {
 
 func (p *proxy) startHealthServer(ctx context.Context, addr string) {
 	mux := http.NewServeMux()
-	if p.security != nil {
-		mux.Handle("/metrics", p.security.metricsHandler())
+	if handler := p.metricsHandler(); handler != nil {
+		mux.Handle("/metrics", handler)
 	}
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if atomic.LoadUint32(&p.started) == 0 {

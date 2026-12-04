@@ -1,0 +1,114 @@
+# Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+# This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- include "kafscale.requireCurrentValues" . }}
+{{- if .Values.proxy.enabled }}
+{{- $pqProfile := toString (dig "tls" "pq" "profile" "" .Values.proxy) }}
+{{- $pqRequire := eq (toString (dig "tls" "pq" "requirePQ" false .Values.proxy)) "true" }}
+{{- $pqAllowDowngrade := eq (toString (dig "tls" "pq" "allowDowngrade" false .Values.proxy)) "true" }}
+{{- $pqSet := or $pqRequire $pqProfile }}
+{{- $hasVAP := .Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy" }}
+{{- $kubeMinor := regexReplaceAll "[^0-9].*" (toString .Capabilities.KubeVersion.Minor) "" }}
+{{- $kubeAtLeast130 := and (ge (.Capabilities.KubeVersion.Major | int) 1) (ge ($kubeMinor | int) 30) }}
+{{- $vapOK := or $hasVAP $kubeAtLeast130 }}
+{{- if and $pqSet (not $vapOK) }}
+{{- fail "proxy.tls.pq requires Kubernetes 1.30 or later (ValidatingAdmissionPolicy)" }}
+{{- end }}
+{{- $floorName := include "kafscale.proxyTLSFloorName" . }}
+{{- $proxyNamespace := include "kafscale.proxyNamespace" . }}
+{{- $floorExists := false }}
+{{- if .Capabilities.APIVersions.Has "kafscale.io/v1/ClusterProxyTLSFloor" }}
+{{- $floorExists = ne (toString (lookup "kafscale.io/v1" "ClusterProxyTLSFloor" "" $floorName)) "map[]" }}
+{{- end }}
+{{- if and $vapOK (or $pqSet $pqAllowDowngrade $floorExists) }}
+{{- $deployName := include "kafscale.componentName" (dict "root" . "component" "proxy") }}
+{{- $vapName := include "kafscale.proxyTLSPolicyName" . }}
+{{- $proxyImage := printf "%s:%s" .Values.proxy.image.repository (ternary "latest" (default .Chart.AppVersion .Values.proxy.image.tag) .Values.proxy.image.useLatest) }}
+{{- $selector := fromYaml (include "kafscale.componentSelectorLabels" (dict "root" . "component" "proxy")) }}
+{{- $selectorCEL := include "kafscale.pq.celMap" $selector }}
+{{- $deployMounts := `["/etc/kafscale/security/acl", "/etc/kafscale/security/tls", "/etc/kafscale/security/identity", "/tmp"]` }}
+{{- $podMounts := `["/etc/kafscale/security/acl", "/etc/kafscale/security/tls", "/etc/kafscale/security/identity", "/tmp", "/var/run/secrets/kubernetes.io/serviceaccount"]` }}
+{{- $deployAllowText := `the Deployment and the ClusterProxyTLSFloor both carry the annotation kafscale.io/pq-allow-downgrade "true"` }}
+{{- $floorAllowExpr := include "kafscale.pq.annotationSet" "params" }}
+{{- $labelMatch := printf `has(OBJ.metadata.labels) && ("app.kubernetes.io/instance" in OBJ.metadata.labels) && OBJ.metadata.labels["app.kubernetes.io/instance"] == %s && ("app.kubernetes.io/component" in OBJ.metadata.labels) && OBJ.metadata.labels["app.kubernetes.io/component"] == "proxy"` (.Release.Name | quote) }}
+{{- $paramRef := printf "paramRef:\n  name: %s\n  parameterNotFoundAction: Deny" $floorName }}
+{{- $matchRes := printf "matchResources:\n  namespaceSelector:\n    matchLabels:\n      kubernetes.io/metadata.name: %s" $proxyNamespace }}
+{{- $writerList := concat (list "system:masters" (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.proxyFloorJobName" .))) (dig "guard" "trustedSubjects" (list) .Values.proxy) }}
+{{- $quotedWriters := list }}
+{{- range $writerList }}{{ $quotedWriters = append $quotedWriters (quote .) }}{{ end }}
+{{- $writers := printf "[%s]" (join ", " $quotedWriters) }}
+{{- $svcVars := printf "- name: nsOK\n  expression: 'params.spec.namespace == request.namespace'\n- name: names\n  expression: '[%s]'" ($deployName | quote) }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vapName }}-dep
+  labels:
+{{ include "kafscale.labels" . | indent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: kafscale.io/v1
+    kind: ClusterProxyTLSFloor
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+        resourceNames: [{{ $deployName | quote }}]
+  matchConditions:
+    - name: proxy
+      expression: 'object.metadata.name == {{ $deployName | quote }}'
+  variables:
+    - name: mine
+      expression: 'true'
+    - name: deployAllow
+      expression: '{{ include "kafscale.pq.annotationSet" "object" }}'
+    - name: floorAllow
+      expression: '{{ $floorAllowExpr }}'
+    - name: allow
+      expression: 'variables.deployAllow && variables.floorAllow'
+{{ include "kafscale.pq.variables" (dict "spec" "object.spec.template.spec" "old" "oldObject.spec.template.spec" "container" "proxy") | indent 4 }}
+  validations:
+{{ include "kafscale.pq.validations" (dict "spec" "object.spec.template.spec" "kind" "Deployment" "allowText" $deployAllowText "mounts" $deployMounts "relax" false) | indent 4 }}
+    - expression: 'variables.allow || ({{ $labelMatch | replace "OBJ" "object.spec.template" }})'
+      message: 'the proxy pod template must keep the labels app.kubernetes.io/instance={{ .Release.Name }} and app.kubernetes.io/component=proxy unless {{ $deployAllowText }}'
+---
+{{ include "kafscale.pq.binding" (dict "root" . "name" (printf "%s-dep" $vapName) "paramRef" $paramRef "matchRes" $matchRes) }}
+{{ include "kafscale.pq.guardSet" (dict "root" . "name" $vapName "container" "proxy" "podMounts" $podMounts "paramRef" $paramRef "matchRes" $matchRes "podSelector" (printf "objectSelector:\n  matchLabels:\n    app.kubernetes.io/instance: %s\n    app.kubernetes.io/component: proxy" (.Release.Name | quote)) "svcNames" (printf "[%s]" ($deployName | quote)) "svcSelector" "" "svcParamRef" "" "createUser" "" "epRes" $matchRes "execPrefix" (printf "%s" ((printf "%s-" $deployName) | quote)) "podLabel" $labelMatch "podMine" (printf "(%s) && params.spec.namespace == request.namespace" $labelMatch) "svcMatch" (printf "OBJ.metadata.name == %s || (has(OBJ.spec.selector) && (\"app.kubernetes.io/instance\" in OBJ.spec.selector) && OBJ.spec.selector[\"app.kubernetes.io/instance\"] == %s && (\"app.kubernetes.io/component\" in OBJ.spec.selector) && OBJ.spec.selector[\"app.kubernetes.io/component\"] == \"proxy\")" ($deployName | quote) (.Release.Name | quote)) "svcNameOnly" (printf "NAMEREF == %s" ($deployName | quote)) "svcVars" $svcVars "selectsCEL" (printf "(\"app.kubernetes.io/instance\" in object.spec.selector) && object.spec.selector[\"app.kubernetes.io/instance\"] == %s && (\"app.kubernetes.io/component\" in object.spec.selector) && object.spec.selector[\"app.kubernetes.io/component\"] == \"proxy\"" (.Release.Name | quote)) "selectorEq" $selectorCEL "collector" "false") }}
+---
+{{ include "kafscale.pq.policyHead" (dict "root" . "name" (printf "%s-floor" $vapName) "noParam" true) }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kafscale.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["clusterproxytlsfloors"]
+  matchConditions:
+    - name: this-release
+      expression: '(request.operation == "DELETE" ? oldObject.metadata.name : object.metadata.name) == {{ $floorName | quote }}'
+  variables:
+{{ include "kafscale.pq.floorGuardVars" . | indent 4 }}
+  validations:
+    - expression: 'request.operation != "CREATE" || (object.metadata.name == {{ $floorName | quote }} && object.spec.namespace == {{ $proxyNamespace | quote }})'
+      message: 'the release already has a ClusterProxyTLSFloor named {{ $floorName }}; do not create another floor for this release, and spec.namespace must be {{ $proxyNamespace }}'
+{{ include "kafscale.pq.floorGuardRules" (dict "operatorUser" "" "writers" $writers) | indent 4 }}
+---
+{{ include "kafscale.pq.binding" (dict "root" . "name" (printf "%s-floor" $vapName) "paramRef" "" "matchRes" "") }}
+{{- end }}
+{{- end }}

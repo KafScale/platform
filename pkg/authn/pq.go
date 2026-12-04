@@ -1,0 +1,295 @@
+// Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+// This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package authn
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"log/slog"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+const (
+	TLSProfileEnv        = "KAFSCALE_PROXY_TLS_PROFILE"
+	TLSRequirePQEnv      = "KAFSCALE_PROXY_TLS_REQUIRE_PQ"
+	TLSProfileHybridCNSA = "hybrid-cnsa"
+	TLSProfileStrict     = "pq-strict"
+	StrictSuiteNotice    = "AES-256 is not enforced because Go fixes the TLS 1.3 cipher suites, so AES-128 may be negotiated"
+	ClassicalCertNotice  = "the certificate is classical, so the server identity is not quantum resistant"
+	ListenerKafka        = "kafka"
+	ListenerLFSHTTP      = "lfs_http"
+)
+
+type PQPolicy struct {
+	Profile   string
+	RequirePQ bool
+}
+
+func LoadPQPolicy() (PQPolicy, error) {
+	return ParsePQPolicy(os.Getenv(TLSProfileEnv), os.Getenv(TLSRequirePQEnv))
+}
+
+func ParsePQPolicy(profile, requirePQ string) (PQPolicy, error) {
+	var policy PQPolicy
+	switch profile = strings.TrimSpace(profile); profile {
+	case "", TLSProfileHybridCNSA, TLSProfileStrict:
+		policy.Profile = profile
+	default:
+		return PQPolicy{}, fmt.Errorf("%s must be empty, %s or %s, got %q", TLSProfileEnv, TLSProfileHybridCNSA, TLSProfileStrict, profile)
+	}
+	switch strings.ToLower(strings.TrimSpace(requirePQ)) {
+	case "", "false", "0":
+	case "true", "1":
+		policy.RequirePQ = true
+	default:
+		return PQPolicy{}, fmt.Errorf("%s must be true or false, got %q", TLSRequirePQEnv, requirePQ)
+	}
+	return policy, nil
+}
+
+func (p PQPolicy) Enforced() bool {
+	return p.RequirePQ || p.Profile != ""
+}
+
+func (p PQPolicy) Groups() []tls.CurveID {
+	switch p.Profile {
+	case TLSProfileHybridCNSA:
+		return []tls.CurveID{tls.SecP384r1MLKEM1024}
+	case TLSProfileStrict:
+		return []tls.CurveID{tls.MLKEM1024}
+	}
+	return nil
+}
+
+func (p PQPolicy) Accepts(group tls.CurveID) bool {
+	if groups := p.Groups(); groups != nil {
+		return slices.Contains(groups, group)
+	}
+	return !p.RequirePQ || IsPQGroup(group)
+}
+
+func (p PQPolicy) Apply(config *tls.Config) {
+	if groups := p.Groups(); groups != nil {
+		config.CurvePreferences = groups
+		config.MinVersion = tls.VersionTLS13
+	}
+}
+
+func IsPQGroup(group tls.CurveID) bool {
+	switch group {
+	case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024:
+		return true
+	}
+	return false
+}
+
+func GroupName(group tls.CurveID) string {
+	if group == 0 {
+		return "none"
+	}
+	return group.String()
+}
+
+func IsMLDSA(cert *x509.Certificate) bool {
+	return cert != nil && cert.PublicKeyAlgorithm == x509.MLDSA
+}
+
+func isMLDSASignature(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	switch cert.SignatureAlgorithm {
+	case x509.MLDSA44, x509.MLDSA65, x509.MLDSA87:
+		return true
+	}
+	return false
+}
+
+type TLSObserver struct {
+	policy      PQPolicy
+	logger      *slog.Logger
+	handshakes  *prometheus.CounterVec
+	weak        *prometheus.CounterVec
+	rejected    *prometheus.CounterVec
+	limiter     *logLimiter
+	mu          sync.Mutex
+	serverCerts map[[sha256.Size]byte]struct{}
+}
+
+func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration) *TLSObserver {
+	return &TLSObserver{
+		policy:      policy,
+		logger:      logger,
+		handshakes:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
+		weak:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_weak_total", Help: "Accepted proxy TLS sessions or certificates with weaker cryptography, by reason."}, []string{"reason"}),
+		rejected:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_rejected_total", Help: "Proxy TLS handshakes rejected by the post-quantum policy, by reason."}, []string{"reason"}),
+		limiter:     &logLimiter{interval: interval, now: time.Now, last: map[string]time.Time{}, suppressed: map[string]int{}},
+		serverCerts: map[[sha256.Size]byte]struct{}{},
+	}
+}
+
+func (o *TLSObserver) Policy() PQPolicy {
+	return o.policy
+}
+
+func (o *TLSObserver) Collectors() []prometheus.Collector {
+	return []prometheus.Collector{o.handshakes, o.weak, o.rejected}
+}
+
+func (o *TLSObserver) LogStartup() {
+	o.logger.Info("proxy TLS key exchange policy", "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ, "groups", fmt.Sprint(o.policy.Groups()))
+	if o.policy.Profile == TLSProfileStrict {
+		o.logger.Warn("TLS profile "+TLSProfileStrict+": "+StrictSuiteNotice, "profile", o.policy.Profile)
+	}
+}
+
+func (o *TLSObserver) Configure(config *tls.Config, listener string) {
+	o.policy.Apply(config)
+	if o.policy.Enforced() {
+		config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts) {
+				return nil, nil
+			}
+			return nil, o.reject(listener, slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), fmt.Sprint(hello.SupportedCurves))
+		}
+	}
+	verify := config.VerifyConnection
+	config.VerifyConnection = func(state tls.ConnectionState) error {
+		if o.policy.Enforced() && !o.policy.Accepts(state.CurveID) {
+			return o.reject(listener, IsPQGroup(state.CurveID), GroupName(state.CurveID))
+		}
+		if verify != nil {
+			if err := verify(state); err != nil {
+				return err
+			}
+		}
+		o.Observe(state, listener)
+		return nil
+	}
+}
+
+func (o *TLSObserver) reject(listener string, pq bool, groups string) error {
+	reason := "classical_fallback"
+	if pq {
+		reason = "profile_mismatch"
+	}
+	o.rejected.WithLabelValues(reason).Inc()
+	o.log(slog.LevelWarn, "reject:"+listener+":"+reason, "proxy TLS handshake rejected by the post-quantum policy", "listener", listener, "reason", reason, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)
+	return fmt.Errorf("tls: key exchange rejected by the post-quantum policy (%s)", reason)
+}
+
+func (o *TLSObserver) Observe(state tls.ConnectionState, listener string) {
+	group := GroupName(state.CurveID)
+	pq := IsPQGroup(state.CurveID)
+	o.handshakes.WithLabelValues(group).Inc()
+	o.log(slog.LevelInfo, "handshake:"+listener+":"+group, "proxy TLS handshake", "listener", listener, "negotiated_group", group, "pq", pq, "tls_version", tls.VersionName(state.Version), "cipher_suite", tls.CipherSuiteName(state.CipherSuite))
+	if !pq {
+		o.warn(listener, "classical_kex", "the key exchange group is not an ML-KEM hybrid or ML-KEM", "negotiated_group", group)
+	}
+	if state.Version < tls.VersionTLS13 {
+		o.warn(listener, "old_tls", "the connection uses a TLS version below 1.3", "tls_version", tls.VersionName(state.Version))
+	}
+	if o.policy.Profile != "" && !strings.Contains(tls.CipherSuiteName(state.CipherSuite), "AES_256") {
+		o.warn(listener, "weak_suite", "the cipher suite is not AES-256", "cipher_suite", tls.CipherSuiteName(state.CipherSuite), "profile", o.policy.Profile)
+	}
+	if len(state.PeerCertificates) > 0 {
+		o.checkCertificate(state.PeerCertificates[0], "peer", listener)
+	}
+}
+
+func (o *TLSObserver) CheckServerCertificates(certs []tls.Certificate, listener string) {
+	for _, cert := range certs {
+		if cert.Leaf != nil {
+			o.checkCertificate(cert.Leaf, "server", listener)
+		}
+	}
+}
+
+func (o *TLSObserver) checkCertificate(leaf *x509.Certificate, role, listener string) {
+	if IsMLDSA(leaf) {
+		if !isMLDSASignature(leaf) {
+			o.log(slog.LevelWarn, "issuer:"+listener+":"+role, "proxy TLS certificate issuer signature is classical", "detail", "classical_issuer_signature", "listener", listener, "role", role, "subject", leaf.Subject.String(), "signature_algorithm", leaf.SignatureAlgorithm.String())
+		}
+		return
+	}
+	if role == "peer" {
+		o.weak.WithLabelValues("classical_cert").Inc()
+		o.log(slog.LevelWarn, "weak:"+listener+":classical_cert:peer", "weak proxy TLS cryptography", "listener", listener, "reason", "classical_cert", "detail", "the leaf certificate key is not ML-DSA", "role", role, "subject", leaf.Subject.String(), "public_key_algorithm", leaf.PublicKeyAlgorithm.String())
+		return
+	}
+	sum := sha256.Sum256(leaf.Raw)
+	o.mu.Lock()
+	_, seen := o.serverCerts[sum]
+	if !seen {
+		o.serverCerts[sum] = struct{}{}
+	}
+	o.mu.Unlock()
+	if seen {
+		return
+	}
+	o.weak.WithLabelValues("classical_cert").Inc()
+	o.logger.Warn("weak proxy TLS cryptography", "reason", "classical_cert", "detail", "the leaf certificate key is not ML-DSA", "listener", listener, "role", role, "subject", leaf.Subject.String(), "public_key_algorithm", leaf.PublicKeyAlgorithm.String(), "signature_algorithm", leaf.SignatureAlgorithm.String())
+	if o.policy.Profile != "" {
+		o.logger.Warn("TLS profile "+o.policy.Profile+" is set but "+ClassicalCertNotice, "listener", listener, "subject", leaf.Subject.String(), "public_key_algorithm", leaf.PublicKeyAlgorithm.String())
+	}
+}
+
+func (o *TLSObserver) warn(listener, reason, detail string, attrs ...any) {
+	o.weak.WithLabelValues(reason).Inc()
+	o.log(slog.LevelWarn, "weak:"+listener+":"+reason, "weak proxy TLS cryptography", append([]any{"listener", listener, "reason", reason, "detail", detail}, attrs...)...)
+}
+
+func (o *TLSObserver) log(level slog.Level, key, msg string, attrs ...any) {
+	allowed, suppressed := o.limiter.allow(key)
+	if !allowed {
+		return
+	}
+	if suppressed > 0 {
+		attrs = append(attrs, "suppressed", suppressed)
+	}
+	o.logger.Log(context.Background(), level, msg, attrs...)
+}
+
+type logLimiter struct {
+	mu         sync.Mutex
+	interval   time.Duration
+	now        func() time.Time
+	last       map[string]time.Time
+	suppressed map[string]int
+}
+
+func (l *logLimiter) allow(key string) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if last, ok := l.last[key]; ok && now.Sub(last) < l.interval {
+		l.suppressed[key]++
+		return false, 0
+	}
+	suppressed := l.suppressed[key]
+	l.last[key] = now
+	delete(l.suppressed, key)
+	return true, suppressed
+}

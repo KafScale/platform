@@ -75,5 +75,8 @@ func createKindCluster(t *testing.T, ctx context.Context, clusterName string) {
 		}
 		args = kindCreateClusterArgs(clusterName, mode, path)
 	}
+	if image := strings.TrimSpace(os.Getenv("KAFSCALE_KIND_NODE_IMAGE")); image != "" {
+		args = append(args, "--image", image)
+	}
 	runCmdGetOutput(t, ctx, "kind", args...)
 }

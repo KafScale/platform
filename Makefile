@@ -15,7 +15,7 @@
 
 SHELL := /bin/bash
 
-GO_MIN_VERSION := 1.26
+GO_MIN_VERSION := 1.27
 NODE_MIN_VERSION := 24
 NPM_MIN_VERSION := 11
 LOCAL_NODE_DIR := $(abspath .tools/node)
@@ -66,6 +66,7 @@ MINIO_REGION ?= us-east-1
 MINIO_ROOT_USER ?= minioadmin
 MINIO_ROOT_PASSWORD ?= minioadmin
 MINIO_BUCKET ?= kafscale
+KAFSCALE_KIND_NODE_IMAGE ?= kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
 KAFSCALE_KIND_CLUSTER ?= kafscale-demo
 ifndef KAFSCALE_KIND_KUBECONFIG
 KAFSCALE_KIND_KUBECONFIG := $(shell mktemp -t kafscale-kind-kubeconfig.XXXXXX 2>/dev/null || mktemp)
@@ -499,6 +500,7 @@ test-operator-kind: docker-build-broker docker-build-operator docker-build-conso
 	KAFSCALE_E2E=1 \
 	KAFSCALE_E2E_KIND=1 \
 	KAFSCALE_KIND_RECREATE=1 \
+	KAFSCALE_KIND_NODE_IMAGE=$(KAFSCALE_KIND_NODE_IMAGE) \
 	KAFSCALE_MINIO_IMAGE=$(MINIO_IMAGE) \
 	KAFSCALE_BROKER_IMAGE=$(BROKER_IMAGE) \
 	KAFSCALE_OPERATOR_IMAGE=$(OPERATOR_IMAGE) \

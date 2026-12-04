@@ -190,6 +190,8 @@ Limits:
 | `KAFSCALE_PROXY_TLS_MAX_HANDSHAKES_PER_IP` | Proxy | `maxHandshakesPerIP` | 8 | Pending connections per source IP, 1 to 60000 |
 | `KAFSCALE_PROXY_TLS_HANDSHAKE_TIMEOUT_MS` | Proxy | `handshakeTimeoutMs` | 1000 | Total handshake deadline in ms, 1 to 60000. In Helm, 0 or an empty value uses the default. |
 | `KAFSCALE_PROXY_TLS_HANDSHAKE_QUEUE_MS` | Proxy | `handshakeQueueMs` | 100 | Wait for a handshake slot in ms, 1 to 60000 |
+| `KAFSCALE_PROXY_TLS_REQUIRE_PQ` | Proxy | `proxy.tls.pq.requirePQ` / `spec.proxy.tls.pq.requirePQ` | false | See [Post-quantum key exchange](#post-quantum-key-exchange) |
+| `KAFSCALE_PROXY_TLS_PROFILE` | Proxy | `proxy.tls.pq.profile` / `spec.proxy.tls.pq.profile` | empty | See [Post-quantum key exchange](#post-quantum-key-exchange) |
 
 Helm values live under `proxy.security`. CRD fields live under `spec.security`.
 
@@ -199,6 +201,222 @@ How the settings combine:
 - mTLS needs the client CA and principal mapping files, plus the forwarding key.
 - Invalid or incomplete configuration fails startup.
 - TLS 1.3 is required.
+
+## Post-quantum key exchange
+
+Since Go 1.24, the proxy's TLS listeners use the hybrid post-quantum key exchange X25519MLKEM768 by default with every client that offers it.
+Clients that do not offer it fall back to a classical group such as X25519.
+This covers the Kafka listener and the LFS HTTPS listener.
+`requirePQ` and the profiles apply only to those two listeners.
+
+What this does not cover:
+
+- Only the key exchange is post-quantum. Certificates and signatures stay classical (RSA, ECDSA or Ed25519) unless you install an ML-DSA certificate, so the server identity is not quantum resistant.
+- Do not describe a KafScale deployment as quantum resistant on the strength of these settings.
+- Proxy-to-broker traffic stays plaintext inside the cluster, as described in [Trust boundary](#trust-boundary-and-what-is-not-covered).
+- The settings do not apply to SQL processor pgwire or kafsql-proxy TLS, the LFS backend TLS client, the console, the broker, etcd, the S3 clients or the iceberg processor. Those endpoints keep the Go default, which already prefers hybrid X25519MLKEM768, but `requirePQ` and the profiles do not apply to them.
+
+### Settings
+
+| Environment variable | Helm value | CRD field | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `KAFSCALE_PROXY_TLS_REQUIRE_PQ` | `proxy.tls.pq.requirePQ` | `spec.proxy.tls.pq.requirePQ` | false | Reject handshakes that do not negotiate an ML-KEM group |
+| `KAFSCALE_PROXY_TLS_PROFILE` | `proxy.tls.pq.profile` | `spec.proxy.tls.pq.profile` | empty | Key exchange profile, see the table below |
+| none | `proxy.tls.pq.allowDowngrade` | `spec.proxy.tls.pq.allowDowngrade` | false | Allow one change to a weaker setting |
+
+| Profile | Key exchange | TLS version | Notes |
+| --- | --- | --- | --- |
+| empty (default) | Go default list, X25519MLKEM768 first | Listener default | The proxy never sets `CurvePreferences`. Classical clients still connect unless `requirePQ` is true. |
+| `hybrid-cnsa` | SecP384r1MLKEM1024 only | 1.3 only | CNSA 2.0 style: a hybrid of P-384 and ML-KEM-1024. Go 1.26 and later clients offer it by default. |
+| `pq-strict` | ML-KEM-1024 only, no classical part | 1.3 only | Follows the key exchange of draft-becker-cnsa2-tls-profile-06. Clients must offer `MLKEM1024` explicitly, for example Go 1.27 with `CurvePreferences: []tls.CurveID{tls.MLKEM1024}`. |
+
+Limits of `pq-strict`:
+
+- AES-256 is not enforced. Go fixes the TLS 1.3 cipher suites and picks TLS_AES_128_GCM_SHA256 when the client offers it, so AES-128 may be negotiated. The proxy logs a WARN about this at startup and counts every such session as `weak_suite`. It does not reject them.
+- CNSA 2.0 requires AES-256, so the name `cnsa2` is reserved until Go can enforce AES-256.
+- CNSA 2.0 also requires ML-DSA-87 certificates. Issuing and installing them is the admin's job, through the same `tlsSecretRef` Secret. Check that every client can verify ML-DSA certificates before you switch.
+
+How the settings combine:
+
+- With `requirePQ` true or any profile set, a client that offers no accepted group is rejected during the handshake.
+- A profile also sets TLS 1.3 as the minimum on both listeners.
+- Building the proxy needs Go 1.27, which added ML-KEM-1024 to `crypto/tls`. Release images use Go 1.27.4.
+
+### Logs and metrics
+
+The proxy health port serves these counters on `/metrics` when the Kafka listener or the LFS HTTPS listener uses TLS.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `kafscale_proxy_tls_handshakes_total` | `group` | Handshakes by negotiated key exchange group, counted when the group is negotiated and before the client Finished message is read |
+| `kafscale_proxy_tls_weak_total` | `reason` | Accepted sessions or certificates with weaker cryptography |
+| `kafscale_proxy_tls_rejected_total` | `reason` | Handshakes rejected by `requirePQ` or a profile |
+
+`kafscale_proxy_tls_weak_total` reasons. Each one also logs a WARN:
+
+- `classical_kex`: the group is not an ML-KEM hybrid or ML-KEM. With `requirePQ` or a profile this is rejected instead.
+- `classical_cert`: the leaf certificate key is not ML-DSA. Server certificates are logged and counted once per certificate. Client certificates are counted on every handshake and the log is rate limited.
+- `old_tls`: the session uses TLS 1.2. Only the LFS HTTPS listener allows TLS 1.2, and only when neither `requirePQ` nor a profile is set.
+- `weak_suite`: a profile is set (`hybrid-cnsa` or `pq-strict`) and the cipher suite is not AES-256. Go clients often negotiate TLS_AES_128_GCM_SHA256, so `hybrid-cnsa` also counts this reason.
+
+`kafscale_proxy_tls_rejected_total` reasons are `classical_fallback` (no ML-KEM group was offered or negotiated) and `profile_mismatch` (the client offered ML-KEM groups, but not the one the profile requires).
+
+Each handshake also logs `negotiated_group` and `pq=true` or `pq=false` at info level.
+
+Handshake, rejection, `classical_kex`, `old_tls`, `weak_suite` and client `classical_cert` logs are rate limited to one line per minute for each listener and reason or group, with a `suppressed` count. Server `classical_cert` logs are deduplicated per certificate, not rate limited.
+
+At startup, a profile with a server certificate whose leaf key is not ML-DSA logs a WARN that the certificate is classical.
+
+### Fail closed
+
+The proxy refuses to start when:
+
+- `KAFSCALE_PROXY_TLS_PROFILE` or `KAFSCALE_PROXY_TLS_REQUIRE_PQ` has an unknown value.
+- Either one is set, but not every enabled listener uses TLS. The Kafka listener must have a TLS certificate. If the LFS HTTP listener is enabled, it must have TLS as well.
+- A startup self test cannot complete a handshake that meets the policy, for example `GODEBUG=tlsmlkem=0` with `requirePQ` set.
+
+### Operator-managed proxy
+
+Set the policy on the cluster. It needs `spec.security.tlsSecretRef`.
+
+#### Example
+
+```yaml
+spec:
+  proxy:
+    tls:
+      pq:
+        requirePQ: true
+        profile: hybrid-cnsa
+```
+
+#### How the operator applies the policy
+
+- The operator renders the proxy environment from `spec.proxy.tls.pq` on every reconcile. A `kubectl edit` of the Deployment environment is put back on the next reconcile, and recreated pods use the operator-owned template.
+- The last applied policy is stored on the Deployment as the `kafscale.io/proxy-tls-policy` annotation. While a policy is enforced, or the guard is on, it is also stored in a cluster scoped `ClusterProxyTLSFloor` object (`kafscale.io/v1`) named `<proxy namespace>.<cluster namespace>.<cluster>` (labels `app=kafscale-proxy-tls-floor`, `cluster`, `kafscale.io/cluster-namespace` and `kafscale.io/operator-release`) that the cluster resource does not own. `spec.namespace` holds the proxy namespace, and the floor also holds the profile, `requirePQ`, the LFS proxy image, the container ports, the Service names, the Service type, the protected Secret names, the Service annotations and the protected Service addresses. Deleting and recreating the KafscaleCluster does not drop that floor.
+- The guard is off by default. Without `operator.proxyTLSFloorGuard.enabled=true` the chart installs no policy, no floor and no hook Job, and the operator starts no extra check. A plain `helm upgrade` or operator upgrade from 2.2.0 with default values behaves as before. A `spec.proxy.tls.pq` policy without the guard works from the spec and the Deployment annotation and never fails on a missing CRD, but the floor that survives deleting and recreating the cluster resource exists only when the CRD is installed, which the guard does. See [Upgrading to 2.3.0](#upgrading-to-230).
+#### Enabling the guard
+
+- Enabling the guard (`operator.proxyTLSFloorGuard.enabled=true`, Kubernetes 1.30 or later) sets `KAFSCALE_PROXY_TLS_GUARD=true` on the operator. The operator then needs the `ClusterProxyTLSFloor` CRD. The chart installs and upgrades that CRD with a Helm hook Job (pre-install, pre-upgrade, post-install and post-upgrade), which runs `kafscale-operator proxy-tls-floor` with a ClusterRole that can only get, create and update `customresourcedefinitions` and `clusterproxytlsfloors` and get named floors. Nothing has to be applied by hand.
+#### Admission policies
+
+- The Helm chart installs ValidatingAdmissionPolicies for the operator proxy when the guard is on. They are cluster wide and have `failurePolicy: Fail`. The floor is their parameter, selected by the label `app=kafscale-proxy-tls-floor`, and `spec.namespace` must match the namespace of the object. The Pod and Deployment policies are narrowed with `resourceNames` or an `objectSelector`, and the Service policies match the Service names, because Kubernetes evaluates `parameterNotFoundAction: Deny` before match conditions. The policies that cannot be narrowed (`-eps`, `-net`, `-sec`, `-exec`, and the operator `-svc` and `-sts`) allow when the floor is missing. A missing floor therefore denies only writes to the proxy objects of that cluster, never other workloads in the namespace, and never the brokers, the broker StatefulSet or its scale.
+  - Only the operator service account may create, update or delete an operator floor, and the name must be `<namespace>.<name>` with the namespace in `spec.namespace`. `spec.namespace` is immutable.
+  - Lowering, deleting and any change of `spec.image`, `spec.ports`, `spec.services`, `spec.serviceType`, `spec.namespace`, the labels or the annotations is denied unless the floor already carries `kafscale.io/pq-allow-downgrade: "true"` before the request. A request that only adds the annotation does not unlock anything: a delete is admitted only after the floor was lowered to no policy under the annotation, so adding the annotation and deleting does not let a weaker floor be created again. A delete is also admitted while its namespace is being deleted. With `spec.proxy.tls.pq.allowDowngrade` the operator annotates the floor itself, changes the floor and clears the annotation in one update, and logs and emits an Event. On the operator set the Service allow annotations also require the operator service account, so a user who can edit Services cannot use the window.
+  - While the floor is active, `spec.ports` must be set. The operator always writes it.
+  - A Pod policy covers Pods with the proxy labels that run a container named `lfs-proxy`, on create and update: only the proxy container, no init containers or sidecars, the profile and `requirePQ` not weaker than the floor, the proxy image equal to `spec.image`, no `command` or `args`, and only the mounts the operator renders. A Deployment policy requires the proxy pod template labels, so a Deployment cannot drop them to escape the Pod policy.
+  - An ephemeral container policy denies `kubectl debug` (`pods/ephemeralcontainers`) on those Pods while the floor is active. There is no annotation that allows it. It is admitted again after the floor was lowered.
+  - A Service policy guards the proxy Service and its metrics Service by name: the selector, target ports, type, `externalName`, `externalIPs`, cloud load balancer TLS annotations and owner references. Selector and port changes, and deleting the Service, need the annotation on the Service and the floor, except that a delete is admitted while the namespace is terminating and for the generic garbage collector. The `status` of the Service can only be written by the Kubernetes service and cloud controllers, plus `proxy.guard.trustedControllers`. A separate policy denies any Service in the proxy namespace that sets `externalIPs`, and any other Service that selects the proxy pods. EndpointSlices and Endpoints of the proxy Service can only be written by the Kubernetes endpoint controllers. These last two policies allow the request when the floor is missing, because they cannot be narrowed.
+  - If the operator disables LFS or metrics, it sets the two allow annotations on the Service and the floor itself when `spec.proxy.tls.pq.allowDowngrade` is true, deletes the Service and releases the annotations. Without `allowDowngrade` the delete is denied and the reconcile error names the setting to use.
+#### Proxy image changes
+
+- `spec.lfsProxy.image` other than the operator built-in image or an image listed in `operator.proxyTLSFloorGuard.allowedProxyImages` is a downgrade. It needs `spec.proxy.tls.pq.allowDowngrade: true`, emits the Events `ProxyImageDowngradeBlocked` or `ProxyImageDowngrade`, and the operator keeps the image of the floor until it is allowed.
+#### Admin-level limits
+
+- Admin-level limits remain. The policies do not stop a cluster administrator who deletes a policy or its binding, edits the `ValidatingAdmissionPolicy` objects, or runs an API server with the `ValidatingAdmissionPolicy` admission plugin disabled. `helm template` renders the policies only when the capability or Kubernetes 1.30 or later is passed. Restrict who may change `admissionregistration.k8s.io` objects. Ingress and Gateway API objects can route to the proxy Service from outside the proxy TLS listener, so restrict who may create them in front of the proxy, and deny `externalIPs` cluster wide with the `DenyServiceExternalIPs` admission plugin or a policy of your own.
+- The floor is not trusted for the image. Setting `spec.image` is part of the protected fields, so changing it needs the annotation, and the operator only accepts its built-in or allowlisted image.
+#### Known limits
+
+- Known limits: one operator release per cluster resource, because a policy of another cluster whose floor is missing cannot be told apart from this one; an operator floor of a deleted cluster stays until the operator service account or an administrator who first removes the policies deletes it.
+
+#### Dedicated proxy namespace
+
+With the guard on, the proxy namespace is the security boundary, because Kubernetes admission cannot tell a trusted writer of Pods, Services or EndpointSlices from another one in a namespace that other workloads share.
+
+##### Opting a namespace in
+
+- A cluster administrator opts a namespace in. Annotate the Namespace with `kafscale.io/proxy-for: <cluster namespace>/<cluster>`, then set `spec.lfsProxy.namespace` (operator) or `proxy.namespace` (Helm). Only an administrator can write a Namespace, so a user of a cluster cannot point the proxy at a namespace they chose. Without the annotation the operator sets `ProxyNamespaceIsolated` to False with the reason `ProxyNamespaceNotAllowed`, emits an Event and writes nothing, so no Secret is mounted there.
+- The operator creates the proxy Deployment, Services and NetworkPolicy in that namespace, labelled `kafscale.io/cluster` and `kafscale.io/cluster-namespace` and not owned by the cluster resource (an owner reference cannot cross namespaces). It adopts an existing object only when it carries those labels of this cluster, and refuses any other object. Create the TLS, identity, ACL and S3 Secrets the proxy mounts in the proxy namespace. The `-sec` policy keeps other Pods from mounting them. Secrets are protected only for a dedicated proxy namespace, never in a namespace that holds brokers. The operator knows its brokers. The hook Job lists the live KafscaleClusters (read only) and the namespaces of `proxy.etcdEndpoints`, and writes no Secret names when the proxy namespace holds a cluster, so broker Pods are never blocked. It reports that namespace as a broker namespace and fails unless `proxy.guard.allowSharedNamespace` is set.
+##### Isolation checks
+
+- One function, `NamespaceRisks`, decides whether a namespace is isolated. The operator, the hook Job and the operator start-up check all call it. It reports a broker namespace, a non-admin subject that can write Pods, Services, Endpoints, EndpointSlices, workloads or `pods/exec`, attach or ephemeral containers, that can impersonate, bind or escalate, or that can read Secrets, a Pod with the proxy labels that is not managed by the proxy Deployment, a Service that selects the proxy Pods and an EndpointSlice that is not managed by the endpoint controllers. The trusted set is exact: the Kubernetes control plane users, `system:masters`, service accounts in `kube-system`, the operator service account and `proxy.guard.trustedSubjects` (`KAFSCALE_PROXY_TRUSTED_SUBJECTS`). `system:authenticated`, `system:unauthenticated` and the service account groups are never trusted, and a wildcard rule counts. A finding sets the reason `ProxyNamespaceNotIsolated`, holds `Ready` at False and creates nothing. A stray Pod or Service is reported, never deleted.
+- The opt-out is explicit and logged: `spec.lfsProxy.allowSharedNamespace: true` (Helm `proxy.guard.allowSharedNamespace=true`) sets the reason `ProxyNamespaceSharedAccepted`, and the operator logs a WARNING with the risks.
+- Operator namespace: keep the operator in its own namespace and do not give workloads rights there, because the operator service account writes the floors. With the guard on, the hook Job runs the same check on the release namespace and fails unless `operator.proxyTLSFloorGuard.allowSharedOperatorNamespace=true`, and the operator logs a WARNING at start.
+##### Moving the proxy
+
+- Moving the proxy to another namespace, or refusing the new one, removes the old Deployment, Services and floor. The operator does that itself with a finalizer, `kafscale.io/proxy-cleanup`, which it sets when the proxy runs outside the cluster namespace or the guard is on. Old namespaces are found through the cluster labels and the floors, so there is no status field. A stuck finalizer is visible on the cluster resource and an administrator can remove it.
+- The operator waits for the schema: at start it checks that the served KafscaleCluster CRD has `spec.lfsProxy.namespace`, and it holds a dedicated proxy namespace with the reason `KafscaleClusterCRDOutdated` until it has. The hook Job applies the embedded CRD of this release, guarded by the annotation `kafscale.io/crd-schema`, so a newer CRD is never replaced.
+- Broker scaling is never blocked by the guard. Scaling the broker StatefulSet, the proxy `/scale` subresource, and EndpointSlice changes of the brokers are admitted with the floor active, with the floor missing, and with the proxy in another namespace. The envtest suite covers each case.
+##### External IPs
+
+- `spec.externalIPs` can intercept the proxy address (CVE-2020-8554) and is part of the default `edit` role, so it is denied on every Service in every namespace while a floor is active, unless an administrator labels the Namespace `kafscale.io/allow-external-ips: "true"`. Only administrators write a Namespace. The rule holds from the first request, so it does not wait for an address to be recorded. The protected addresses on the floor (`spec.protectedIPs`, the cluster IPs and load balancer IPs of the proxy Services) are a second layer: an `externalIP` equal to one is denied even in a labelled namespace, and so is a load balancer status write of one by anyone but the Kubernetes controllers. A Service that already had `externalIPs` when the guard was enabled is not rewritten, but the operator (on every reconcile, with the condition `ProxyNamespaceIsolated` False and the reason `ExternalIPsPresent`, holding the cluster not ready) and the hook Job (which fails) list it. Remove the field or label its namespace. Updates that add no new address to such a Service are still admitted, so controllers keep working. The operator requeues every few seconds until a `LoadBalancer` proxy Service has its address in `protectedIPs`. The Helm hook Job also runs after install and upgrade (`post-install,post-upgrade`) and waits up to two minutes for the ClusterIP and the load balancer address before it writes them. Ingress and Gateway API objects can also route to the proxy Service, so restrict who may create them. Enabling the `DenyServiceExternalIPs` admission plugin remains the cluster wide defence.
+- Other controllers that must write EndpointSlices or load balancer status of a proxy Service are added with `proxy.guard.trustedControllers`.
+
+#### Disabling the guard, LFS or metrics, and uninstalling
+
+- Disable LFS or its metrics Service while the guard is on: set `spec.proxy.tls.pq.allowDowngrade` first and unset it afterwards. The operator then annotates its own Services and floor, deletes the Service and releases the annotations. There is nothing to annotate by hand.
+
+```sh
+kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":true}}}}}'
+kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"lfsProxy":{"enabled":false}}}'
+kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+```
+
+- Delete the cluster resource while the guard is on. The finalizer lets the operator remove the Deployment and Services of a dedicated proxy namespace itself. The floor is kept, so a later cluster of the same name cannot start weaker, unless `allowDowngrade` is set, in which case the operator lowers and removes it. Without `allowDowngrade` an administrator removes an orphaned floor after deleting the policy bindings.
+
+```sh
+kubectl delete kafscalecluster CLUSTER
+```
+
+- Remove the guard completely. Delete the policy bindings first, which needs the right to change `admissionregistration.k8s.io` objects, then the floors.
+
+```sh
+helm upgrade RELEASE CHART --namespace NAMESPACE --reuse-values --set operator.proxyTLSFloorGuard.enabled=false
+kubectl delete validatingadmissionpolicybinding -l app.kubernetes.io/instance=RELEASE
+kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance=RELEASE
+kubectl delete clusterproxytlsfloors -l app=kafscale-proxy-tls-floor
+```
+
+### Standalone Helm proxy
+
+Set `proxy.tls.pq.requirePQ` and `proxy.tls.pq.profile`. They need `proxy.security.tlsSecretRef`.
+This path covers the Kafka listener and the LFS HTTPS listener, the same as the operator-managed proxy.
+
+#### Requirements
+
+- A policy requires Kubernetes 1.30 or later, because the chart installs ValidatingAdmissionPolicies. On a cluster that does not serve that API, `helm install` and `helm upgrade` fail when a pq policy is set. For `helm template`, pass a Kubernetes version of 1.30 or later, or `--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`. With no policy set, nothing in this section is rendered.
+#### Floor and hook Job
+
+- A policy installs a `ClusterProxyTLSFloor` CRD and one cluster scoped floor named `<proxy namespace>.<release>` through a Helm hook Job that runs before and after install and upgrade. The Job runs the operator image with `proxy-tls-floor`, a ServiceAccount and a ClusterRole that can only get, create and update the CRD and the floors, and it waits until the CRD is served before it writes the floor. Nothing has to be applied by hand. Helm cannot create a custom resource whose CRD is in the same release, which is why a Job writes both. The floor holds the profile, `requirePQ`, the proxy image, ports, Service names and Service type, and `spec.namespace`. The policies take it as their parameter with `parameterNotFoundAction: Deny` and are narrowed by `resourceNames` and `objectSelector`, so a missing floor never blocks unrelated workloads. A CRD parameter kind is not affected by [kubernetes/kubernetes#130887](https://github.com/kubernetes/kubernetes/issues/130887).
+#### Isolation and namespace
+
+- The proxy stays in the release namespace unless you set `proxy.namespace` to a namespace the administrator annotated with `kafscale.io/proxy-for` (see Dedicated proxy namespace). With a policy set, the hook Job runs the same isolation check as the operator against the live API and fails `helm install` and `helm upgrade` with the list of risks. `proxy.guard.allowSharedNamespace=true` accepts that risk, logged. `proxy.guard.trustedSubjects` adds exact subjects to the trusted set, `proxy.guard.trustedControllers` adds controllers that may write EndpointSlices and load balancer status, and `proxy.guard.allowedImages` lists proxy images that are not a downgrade. The check does not run under `helm template`.
+#### What the policies reject
+
+- The Deployment policy applies to the Deployment named by the chart and requires the release's pod template labels. While the floor is active it rejects, on create and update: a proxy profile or `requirePQ` weaker than the floor or than the previous object, a profile or `requirePQ` variable defined twice, a proxy image that differs from `spec.image` of the floor, any `command` or `args` on the proxy container, any init container, any container other than `proxy`, and a volume mount outside the paths the chart renders. Pod, ephemeral container, Service, EndpointSlice and Endpoints policies work as in the operator list above.
+#### Allowing a downgrade
+
+- A weaker policy, or a command, args, init container, extra container or extra mount, needs the annotation `kafscale.io/pq-allow-downgrade: "true"` on the Deployment and on the floor. Set `proxy.tls.pq.allowDowngrade=true` for one `helm upgrade`. The hook Job annotates the floor, lowers it and the Deployment gets its annotation from the chart. Run a second `helm upgrade` without `allowDowngrade`, which clears the annotation again.
+- The chart image, which includes every chart version bump, and the images in `proxy.guard.allowedImages` are not a downgrade, so a normal `helm upgrade` needs no annotation. Any other proxy image is a protected change and needs `proxy.tls.pq.allowDowngrade=true` for one upgrade.
+- A policy on the floor allows only the operator service account of an operator floor. Helm floors written by the hook Job are protected by the same rule set: lowering, deleting and changing the protected fields need the annotation first, a delete is admitted only after the floor was lowered to no policy, and the delete is also admitted while its namespace is being deleted.
+#### Turning the policy off
+
+- To turn the policy off, upgrade once with `proxy.tls.pq.allowDowngrade=true` and no profile. The Job annotates and empties the floor and the Deployment loses the pq environment. A normal `helm upgrade` after that works, and a later upgrade with a profile raises the floor again.
+#### Uninstall
+
+- Uninstall leaves the policies, bindings and floor in place, so a later install cannot silently lower the floor.
+- The floor is not a Helm object: the hook Job creates it, and `helm uninstall` does not delete it.
+- The proxy Service cannot be deleted while the floor is active unless the Service and the floor both carry `kafscale.io/pq-allow-downgrade=true`.
+- To uninstall and keep a strict floor, annotate the floor and the Service with that key, then run `helm uninstall`, then remove the annotation from the floor so a later install cannot lower it.
+- To uninstall after turning the policy off, run `helm upgrade` once with `proxy.tls.pq.allowDowngrade=true` and no profile, then `helm uninstall`. The Job lowers the floor under the annotation and the chart annotates the proxy Service. Then delete the policy bindings and the floor as in the section above.
+
+### Upgrading to 2.3.0
+
+A plain upgrade of a 2.2.0 install with default values needs no manual step and cannot fail on the proxy TLS guard.
+
+#### Upgrade with default values
+
+- Automatic: the chart renders no CRD, Job, policy or floor, and the operator checks nothing new. The operator ClusterRole gains read access to `clusterproxytlsfloors` and the other floor kinds, which is harmless. Brokers scale as before, and the proxy stays in its current namespace.
+#### Opting in
+
+- Opt in with `operator.proxyTLSFloorGuard.enabled=true` (operator) or a `proxy.tls.pq` policy (Helm). The `ClusterProxyTLSFloor` CRD is applied by the hook Job (pre and post install and upgrade) and by nothing you run. The `serviceAccount` check, the dedicated namespace check and the `spec.ports` requirement apply only then.
+#### Hook Job
+
+- The hook Job runs as `pre-install`, `pre-upgrade`, `post-install` and `post-upgrade` hooks and is idempotent. The pre hooks write the floor before the proxy exists, and the post hooks record the Service addresses after it exists. With a policy set and a `LoadBalancer` Service on a cluster with no load balancer controller, a post hook waits up to 2m for an address that never arrives, then logs a warning and succeeds, so set `helm --timeout` above 2m (the Helm default is 5m). It never lowers a floor and never replaces a newer CRD.
+#### Shared or dedicated namespace
+
+- When the hook Job finds that the proxy namespace is also a broker namespace (a live KafscaleCluster or a `proxy.etcdEndpoints` namespace is the proxy namespace), it reports the broker namespace risk and fails. Secret names that overlap do not matter for this check. Set `proxy.guard.allowSharedNamespace=true` to accept it. The Job then logs a WARNING and writes no Secret names to the floor, so the Secret protection no longer applies in that namespace. If the floor already names Secrets, because the cluster was created after the install, broker Pods that mount those Secrets stay denied until the next `helm upgrade` runs the Job and clears the names.
+- Opt in to a dedicated proxy namespace by annotating the Namespace and setting `spec.lfsProxy.namespace` or `proxy.namespace`. Helm does not upgrade the `crds/` directory, so with the operator guard on the hook Job applies the KafscaleCluster CRD of this release. Without the guard, apply it first, otherwise the API server prunes `spec.lfsProxy.namespace` and `spec.lfsProxy.allowSharedNamespace`: `kubectl apply --server-side --force-conflicts -f deploy/helm/kafscale/crds/kafscaleclusters.yaml`. Changing the namespace of a proxy removes the old objects, the operator does that itself.
 
 ## Rotation and reload
 
