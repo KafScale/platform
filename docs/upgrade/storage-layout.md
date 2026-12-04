@@ -32,6 +32,7 @@ The promise covers the keys that KafScale writes and reads itself. In the cluste
 | LFS objects | `<namespace>/@lfs/<topic>/<yyyy>/<mm>/<dd>/obj-<uuid>` | The topic part is `<topic>@<generation>` for a recreated topic. The proxy still reads the 1.x prefix `<namespace>/<topic>/lfs/`. |
 | Schema registry objects | `<namespace>/@schemas/sha256/...`, `<namespace>/@schemas/ids/...` and `<namespace>/@schemas/probe/` | Schema metadata itself lives in etcd. |
 | etcd snapshots | `_kafscale/etcd-snapshots/<namespace>/<cluster>/<timestamp>.db` and `.sha256` | `operator.etcdSnapshot.prefix` sets the base prefix. The operator always appends `<namespace>/<cluster>`. The `_kafscale/` prefix is reserved. |
+| Snapshot access probes | `<prefix>/<namespace>/<cluster>/health/` in the snapshot bucket | The default prefix is `_kafscale/etcd-snapshots`. These keys already sit under the reserved `_kafscale/` prefix. Probe objects are temporary. |
 | Startup probes | `__health/` | `KAFSCALE_S3_PROBE_PREFIX` (Helm `operator.s3Probe.prefix`) moves it. Probe objects are temporary. |
 
 The 1.x LFS prefix is read for old objects only. New writes never use it.

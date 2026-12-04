@@ -19,7 +19,7 @@ limitations under the License.
 
 This guide moves a v1.6.3 cluster to v2.0.1.[^v200]
 
-It is written and checked against v1.6.3, the last 1.x release. Back to the [upgrade guide](README.md). Release notes: [v2.0.1](../releases/v2.0.1.md). The 2.0 changes are listed in the [v2.0 release notes](../releases/v2.0.0.md).
+It covers a v1.6.3 cluster, the last 1.x release. Back to the [upgrade guide](README.md). Release notes: [v2.0.1](../releases/v2.0.1.md). The 2.0 changes are listed in the [v2.0 release notes](../releases/v2.0.0.md).
 
 **S3 layout: segment and index keys do not change.** New LFS writes use a new prefix and recreated topics use a generation prefix. Existing objects stay where they are. See the [storage layout promise](storage-layout.md).
 
