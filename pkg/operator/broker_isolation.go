@@ -18,9 +18,6 @@ package operator
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
@@ -41,8 +38,8 @@ const (
 	brokerPolicyRiskReason        = "BrokerNetworkPolicyNotOwned"
 	brokerKeyRotationReason       = "ForwardingKeyRotationRequired"
 	brokerKeyMismatchReason       = "ForwardingKeyMismatch"
-	keyHistorySecret              = "kafscale-forwarding-key-history"
-	keyHistoryHMACEntry           = "hmac-key"
+	brokerHistoryFullReason       = "ForwardingKeyHistoryFull"
+	brokerHistoryDamagedReason    = "ForwardingKeyHistoryDamaged"
 	proxyIdentitySecretAnnotation = "kafscale.io/identity-secret"
 )
 
@@ -204,65 +201,6 @@ func identityKey(ctx context.Context, c client.Reader, namespace, name string) (
 	return secret.Data["key"], nil
 }
 
-type keyHistory struct {
-	secret *corev1.Secret
-	entry  string
-	seen   []string
-}
-
-func loadKeyHistory(ctx context.Context, c client.Reader, cluster *kafscalev1.KafscaleCluster) (*keyHistory, error) {
-	namespace := operatorNamespaceFromEnv()
-	if namespace == "" {
-		return nil, fmt.Errorf("%s is not set, so the operator cannot read the forwarding key history", proxyOperatorNamespaceEnvKey)
-	}
-	history := &keyHistory{secret: &corev1.Secret{}, entry: cluster.Namespace + "." + cluster.Name}
-	err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: keyHistorySecret}, history.secret)
-	switch {
-	case apierrors.IsNotFound(err):
-		history.secret = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: keyHistorySecret}, Data: map[string][]byte{}}
-	case err != nil:
-		return nil, err
-	case history.secret.Data == nil:
-		history.secret.Data = map[string][]byte{}
-	}
-	if value := string(history.secret.Data[history.entry]); value != "" {
-		history.seen = strings.Split(value, ",")
-	}
-	return history, nil
-}
-
-func (h *keyHistory) fingerprint(key []byte) string {
-	secret := h.secret.Data[keyHistoryHMACEntry]
-	if len(key) == 0 || len(secret) == 0 {
-		return ""
-	}
-	mac := hmac.New(sha256.New, secret)
-	_, _ = mac.Write(key)
-	return hex.EncodeToString(mac.Sum(nil))
-}
-
-func (h *keyHistory) record(ctx context.Context, c client.Client, keys ...[]byte) error {
-	if len(h.secret.Data[keyHistoryHMACEntry]) == 0 {
-		h.secret.Data[keyHistoryHMACEntry] = []byte(rand.Text() + rand.Text())
-	}
-	added := false
-	for _, key := range keys {
-		if fingerprint := h.fingerprint(key); fingerprint != "" && !contains(h.seen, fingerprint) {
-			h.seen = append(h.seen, fingerprint)
-			added = true
-		}
-	}
-	if !added {
-		return nil
-	}
-	sort.Strings(h.seen)
-	h.secret.Data[h.entry] = []byte(strings.Join(h.seen, ","))
-	if h.secret.ResourceVersion == "" {
-		return c.Create(ctx, h.secret)
-	}
-	return c.Update(ctx, h.secret)
-}
-
 func rotationMessage(cluster *kafscalev1.KafscaleCluster, missing bool) string {
 	secret := cluster.Spec.Security.IdentitySecretRef
 	if missing {
@@ -277,10 +215,6 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 	if err != nil {
 		return condition, err
 	}
-	history, err := loadKeyHistory(ctx, r.Client, cluster)
-	if err != nil {
-		return condition, err
-	}
 	var key, proxyKey []byte
 	if name := cluster.Spec.Security.IdentitySecretRef; name != "" {
 		if key, err = identityKey(ctx, r.Client, cluster.Namespace, name); err != nil {
@@ -290,20 +224,37 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 			return condition, err
 		}
 	}
-	var exposed [][]byte
-	if len(exposures) > 0 {
-		exposed = append(exposed, key)
+	proxy := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition)
+	pending := unsavedKeysKey{owner: r, cluster: cluster.Namespace + "/" + cluster.Name}
+	var keys [][]byte
+	if stored, ok := unsavedKeys.Load(pending); ok {
+		keys = stored.([][]byte)
 	}
-	if proxy := meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition); proxy != nil && proxy.Reason == proxyNamespaceRiskReason {
-		exposed = append(exposed, proxyKey)
+	if proxy == nil || proxy.Reason != proxyNamespaceDeniedReason {
+		if len(exposures) > 0 {
+			keys = appendKey(keys, key)
+		}
+		if proxy != nil && proxy.Reason == proxyNamespaceRiskReason {
+			keys = appendKey(keys, proxyKey)
+		}
 	}
-	if err := history.record(ctx, r.Client, exposed...); err != nil {
+	history, err := recordKeys(ctx, r.Client, cluster, keys)
+	if err == nil && history.state != historyDamaged {
+		unsavedKeys.Delete(pending)
+	} else if len(keys) > 0 {
+		unsavedKeys.Store(pending, keys)
+	}
+	if err != nil {
 		return condition, err
 	}
 	current := history.fingerprint(key)
 	switch {
 	case len(exposures) > 0:
 		condition.Reason, condition.Message = brokerNamespaceRiskReason, strings.Join(append(exposures, policies...), "; ")
+	case history.state == historyDamaged:
+		condition.Reason, condition.Message = brokerHistoryDamagedReason, fmt.Sprintf("the forwarding key history %s of this cluster in the operator namespace is missing or damaged, so the operator cannot tell whether the current key was exposed; an administrator must rotate the forwarding key and reset the history", keyHistoryName(cluster))
+	case history.state == historyFull:
+		condition.Reason, condition.Message = brokerHistoryFullReason, fmt.Sprintf("the forwarding key history %s of this cluster holds more than %d exposed keys; an administrator must rotate the forwarding key and reset the history", keyHistoryName(cluster), keyHistoryCap)
 	case len(history.seen) > 0 && (current == "" || contains(history.seen, current)):
 		condition.Reason, condition.Message = brokerKeyRotationReason, strings.Join(append([]string{rotationMessage(cluster, current == "")}, policies...), "; ")
 	case len(key) > 0 && len(proxyKey) > 0 && !hmac.Equal(key, proxyKey):

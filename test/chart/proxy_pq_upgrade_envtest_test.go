@@ -339,6 +339,9 @@ func TestProxyPQUpgradeWithTheGuardAndNoHooksWarns(t *testing.T) {
 	var last error
 	if err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 60*time.Second, true, func(ctx context.Context) (bool, error) {
 		last = relabelService(ctx, p, "pq-kafscale-console")
+		if last != nil && !strings.Contains(last.Error(), "paramKind") {
+			return false, last
+		}
 		return last == nil, nil
 	}); err != nil {
 		t.Fatal("the new policies must resolve the floor kind once the API server serves it", last)

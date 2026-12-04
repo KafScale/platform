@@ -38,7 +38,7 @@ func RunProxyStartupChecks(ctx context.Context, reader client.Reader, log logr.L
 		case err != nil:
 			log.Error(err, "could not check the operator namespace isolation")
 		case len(risks) > 0:
-			log.Info("WARNING: the operator namespace is not isolated, so anyone who can run pods or mint tokens there can write the operator ClusterProxyTLSFloor objects", "namespace", namespace, "risks", strings.Join(risks, "; "))
+			log.Info("WARNING: the operator namespace is not isolated, so anyone who can run pods or mint tokens there can write the operator ClusterProxyTLSFloor objects and the forwarding key history Secrets kafscale-key-history*", "namespace", namespace, "risks", strings.Join(risks, "; "))
 		}
 	}
 }

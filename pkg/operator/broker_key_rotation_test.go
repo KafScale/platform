@@ -70,13 +70,17 @@ func (rc *rotationCase) expect(reason, why string) *metav1.Condition {
 func (rc *rotationCase) history() []string {
 	rc.t.Helper()
 	secret := &corev1.Secret{}
-	if err := rc.c.Get(context.Background(), client.ObjectKey{Namespace: historyNamespace, Name: keyHistorySecret}, secret); err != nil {
+	if err := rc.c.Get(context.Background(), client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryName(rc.cluster)}, secret); err != nil {
 		rc.t.Fatal(err)
 	}
-	if len(secret.Data[keyHistoryHMACEntry]) < 32 || len(secret.OwnerReferences) != 0 {
+	if len(secret.Data[keyHistoryHMACEntry]) < 32 || len(secret.OwnerReferences) != 0 || secret.Annotations[proxyClusterLabel] != "tenant/demo" {
 		rc.t.Fatal("the history needs an operator-held HMAC key and no owner", secret)
 	}
-	return strings.Split(string(secret.Data["tenant.demo"]), ",")
+	index := &corev1.Secret{}
+	if err := rc.c.Get(context.Background(), client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryIndex}, index); err != nil || string(index.Data[keyHistoryEntry(rc.cluster)]) != "tenant/demo" {
+		rc.t.Fatal("the index must list the cluster", index, err)
+	}
+	return strings.Split(string(secret.Data[keyHistoryList]), ",")
 }
 
 func (rc *rotationCase) setKey(namespace, key string) {
@@ -194,7 +198,7 @@ func TestBrokerNamespaceExposureWithoutAKeyArmsNothing(t *testing.T) {
 	rc.expect(brokerNamespaceRiskReason, "exposed")
 	rc.do(rc.c.Delete(ctx, binding))
 	rc.expect(brokerNamespaceCondition, "with no key during the exposure there is nothing to rotate")
-	if err := rc.c.Get(ctx, client.ObjectKey{Namespace: historyNamespace, Name: keyHistorySecret}, &corev1.Secret{}); err == nil {
+	if err := rc.c.Get(ctx, client.ObjectKey{Namespace: historyNamespace, Name: keyHistoryName(rc.cluster)}, &corev1.Secret{}); err == nil {
 		t.Fatal("nothing must be written for a missing key")
 	}
 	noKey := rc.cluster.DeepCopy()
@@ -300,7 +304,7 @@ func TestBrokerNamespaceRotationFailsClosed(t *testing.T) {
 	}
 	role, binding := secretReader()
 	rc := rotationFixture(t, funcs, role, binding)
-	for _, step := range []string{"list", historyNamespace + "/" + keyHistorySecret, "tenant/identity", "px/identity", "create"} {
+	for _, step := range []string{"list", historyNamespace + "/" + keyHistoryIndex, historyNamespace + "/" + keyHistoryName(rc.cluster), "tenant/identity", "px/identity", "create"} {
 		failing = step
 		if condition := rc.sync(); condition.Status != metav1.ConditionUnknown || condition.Reason != proxyCheckFailedReason {
 			t.Fatal("a failed check is Unknown, never True", step, condition)
@@ -310,7 +314,7 @@ func TestBrokerNamespaceRotationFailsClosed(t *testing.T) {
 	rc.expect(brokerNamespaceRiskReason, "exposed")
 	rc.do(rc.c.Delete(context.Background(), binding))
 	pending := rc.expect(brokerKeyRotationReason, "pending")
-	for _, step := range []string{"list", historyNamespace + "/" + keyHistorySecret} {
+	for _, step := range []string{"list", historyNamespace + "/" + keyHistoryIndex} {
 		failing = step
 		if kept := rc.sync(); kept.Reason != brokerKeyRotationReason || kept.Message != pending.Message {
 			t.Fatal("a failed check keeps a False finding", step, kept)
@@ -323,24 +327,3 @@ func TestBrokerNamespaceRotationFailsClosed(t *testing.T) {
 	}
 }
 
-func TestKeyHistoryEdges(t *testing.T) {
-	ctx := context.Background()
-	t.Setenv(proxyOperatorNamespaceEnvKey, historyNamespace)
-	cluster, _ := gateCluster("px")
-	empty := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: keyHistorySecret, Namespace: historyNamespace}}
-	c, _, r := plainReconciler(t, cluster, nil, empty)
-	history, err := loadKeyHistory(ctx, r.Client, cluster)
-	if err != nil || len(history.seen) != 0 || history.fingerprint([]byte("first")) != "" {
-		t.Fatal("an empty history has no HMAC key yet", history, err)
-	}
-	if err := history.record(ctx, c, nil, []byte("first"), []byte("first")); err != nil {
-		t.Fatal(err)
-	}
-	again, err := loadKeyHistory(ctx, r.Client, cluster)
-	if err != nil || len(again.seen) != 1 || again.fingerprint([]byte("first")) != again.seen[0] || again.fingerprint([]byte("other")) == again.seen[0] {
-		t.Fatal("the existing Secret is updated with one fingerprint", again, err)
-	}
-	if again.fingerprint(nil) != "" {
-		t.Fatal("an empty key has no fingerprint")
-	}
-}
