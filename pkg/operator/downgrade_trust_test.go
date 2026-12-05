@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -452,5 +453,19 @@ func TestDowngradeTrustNeedsAnArmedFloor(t *testing.T) {
 	cluster.Spec.Proxy.TLS.PQ.Profile = "bogus"
 	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
 		t.Fatal("an invalid profile fails")
+	}
+	cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileStrict
+	boom := errors.New("boom")
+	lists := 0
+	wrapReconciler(t, r, &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*unstructured.UnstructuredList); ok {
+			if lists++; lists == 3 {
+				return boom
+			}
+		}
+		return c.List(ctx, list, opts...)
+	}})
+	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); !errors.Is(err, boom) {
+		t.Fatal("a floor read error after the policy is resolved surfaces", err)
 	}
 }
