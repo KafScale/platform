@@ -407,6 +407,9 @@ func TestAnUntrustedAllowDowngradeKeepsTheImageTheServiceAndTheFloors(t *testing
 		t.Fatal(err)
 	}
 	wrapReconciler(t, r, failOn(boom, "get", "Unstructured"))
+	if err := r.removeFloorsOutside(ctx, cluster, "elsewhere"); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
 	if err := r.deleteProxyService(ctx, cluster, lfsProxyName(cluster)); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
