@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/KafScale/platform/v2/pkg/authn"
+	"os"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -70,6 +72,9 @@ func (r *ClusterReconciler) reconcileLfsProxyResources(ctx context.Context, clus
 
 func (r *ClusterReconciler) writeLfsProxy(ctx context.Context, cluster *kafscalev1.KafscaleCluster, endpoints []string) error {
 	if err := r.preflightProxyObjects(ctx, cluster); err != nil {
+		return err
+	}
+	if err := r.reconcileGuardClientAccess(ctx, cluster); err != nil {
 		return err
 	}
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, endpoints); err != nil {
@@ -134,6 +139,9 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		setACLChecksum(&deploy.Spec.Template, checksum)
 		setS3CredentialsChecksum(&deploy.Spec.Template, s3Checksum, s3ChecksumKnown)
 		deploy.Spec.Template.Spec = renderedProxyPodSpec(r.lfsProxyContainer(cluster, endpoints, decision.image))
+		if _, configured := guardConsoleSubject(); configured {
+			deploy.Spec.Template.Spec.ServiceAccountName = proxyGuardAccount(cluster)
+		}
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
@@ -215,6 +223,9 @@ func (r *ClusterReconciler) reconcileLfsProxyMetricsService(ctx context.Context,
 func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
 	allowed, err := r.proxyNamespaceAllowed(ctx, cluster)
 	if err != nil || !allowed {
+		return err
+	}
+	if err := r.removeGuardAccessOutside(ctx, cluster, ""); err != nil {
 		return err
 	}
 	if err := r.prepareProxyTLSConsent(ctx, cluster); err != nil {
@@ -329,6 +340,9 @@ func (r *ClusterReconciler) lfsProxyContainer(cluster *kafscalev1.KafscaleCluste
 			e.Name = strings.Replace(e.Name, "KAFSCALE_LFS_PROXY_", "KAFSCALE_PROXY_", 1)
 			env = append(env, e)
 		}
+	}
+	if _, configured := guardConsoleSubject(); configured {
+		env = append(env, corev1.EnvVar{Name: authn.GuardConsoleUserEnv, Value: os.Getenv(authn.GuardConsoleUserEnv)})
 	}
 	env = append(env, corev1.EnvVar{Name: "KAFSCALE_PROXY_LFS_ENABLED", Value: "true"})
 

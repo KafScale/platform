@@ -16,6 +16,7 @@
 package authn
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -150,18 +151,22 @@ func isMLDSASignature(cert *x509.Certificate) bool {
 }
 
 type TLSObserver struct {
-	rejecting   bool
-	policy      PQPolicy
-	logger      *slog.Logger
-	handshakes  *prometheus.CounterVec
-	weak        *prometheus.CounterVec
-	rejected    *prometheus.CounterVec
-	limiter     *logLimiter
-	mu          sync.Mutex
-	serverCerts map[[sha256.Size]byte]struct{}
-	pending     map[string]time.Time
-	clients     map[string]WeakTLSClient
-	now         func() time.Time
+	rejecting    bool
+	policy       PQPolicy
+	logger       *slog.Logger
+	handshakes   *prometheus.CounterVec
+	weak         *prometheus.CounterVec
+	rejected     *prometheus.CounterVec
+	limiter      *logLimiter
+	mu           sync.Mutex
+	serverCerts  map[[sha256.Size]byte]struct{}
+	pending      map[string]time.Time
+	clients      map[string]WeakTLSClient
+	clientOrder  *list.List
+	clientIndex  map[string]*list.Element
+	pendingOrder *list.List
+	pendingIndex map[string]*list.Element
+	now          func() time.Time
 }
 
 func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration, guardEnabled ...bool) *TLSObserver {
@@ -169,6 +174,7 @@ func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration
 		policy:      policy,
 		rejecting:   len(guardEnabled) > 0 && guardEnabled[0] && policy.Profile == TLSProfileStrict,
 		clients:     map[string]WeakTLSClient{},
+		clientOrder: list.New(), clientIndex: map[string]*list.Element{}, pendingOrder: list.New(), pendingIndex: map[string]*list.Element{},
 		logger:      logger,
 		handshakes:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
 		weak:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_weak_total", Help: "Accepted proxy TLS sessions or certificates with weaker cryptography, by reason."}, []string{"reason"}),
@@ -199,7 +205,6 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 	if o.rejecting {
 		o.policy.Apply(config)
 	} else if o.policy.Enforced() {
-		// Prefer the configured profile, retaining fallback groups while observing.
 		groups := o.policy.Groups()
 		for _, group := range append(slices.Clone(pqGroups), tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521) {
 			if !slices.Contains(groups, group) {
@@ -208,10 +213,8 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 		}
 		config.CurvePreferences = groups
 	}
-	// Each handshake gets its own closure, preserving the address and offered
-	// groups without retaining connections in a process-wide map.
 	getConfig, verify := config.GetConfigForClient, config.VerifyConnection
-	configure := func(c *tls.Config, remote, groups string, verify func(tls.ConnectionState) error) {
+	configure := func(c *tls.Config, remote, groups string, strictReady bool, verify func(tls.ConnectionState) error) {
 		c.GetConfigForClient = nil
 		c.VerifyConnection = func(state tls.ConnectionState) error {
 			if o.rejecting && !o.policy.Accepts(state.CurveID) {
@@ -222,11 +225,11 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 					return err
 				}
 			}
-			o.observeClient(state, listener, remote, groups)
+			o.observeClientReadiness(state, listener, remote, groups, strictReady)
 			return nil
 		}
 	}
-	configure(config, "", "", verify)
+	configure(config, "", "", true, verify)
 	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 		remote, groups := remoteAddr(hello.Conn), fmt.Sprint(hello.SupportedCurves)
 		if o.rejecting && (!slices.Contains(hello.SupportedVersions, tls.VersionTLS13) || !slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts)) {
@@ -247,7 +250,7 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 		if o.rejecting {
 			o.policy.Apply(c)
 		}
-		configure(c, remote, groups, connectionVerify)
+		configure(c, remote, groups, slices.Contains(hello.SupportedVersions, tls.VersionTLS13) && slices.Contains(hello.SupportedCurves, tls.MLKEM1024), connectionVerify)
 		return c, nil
 	}
 }
@@ -270,37 +273,33 @@ func (o *TLSObserver) reject(listener, remote string, pq bool, groups string) er
 
 func (o *TLSObserver) recordRejection(remote string) {
 	now := o.now()
-	o.dropExpiredRejections(now)
-	if _, known := o.pending[remote]; !known && len(o.pending) >= maxPendingRejections {
-		o.dropOldestRejection()
+	for e := o.pendingOrder.Front(); e != nil && now.Sub(o.pending[e.Value.(string)]) >= pendingRejectionTTL; e = o.pendingOrder.Front() {
+		o.removePending(e.Value.(string))
+	}
+	if e := o.pendingIndex[remote]; e != nil {
+		o.pendingOrder.MoveToBack(e)
+	} else {
+		if len(o.pending) >= maxPendingRejections {
+			o.removePending(o.pendingOrder.Front().Value.(string))
+		}
+		o.pendingIndex[remote] = o.pendingOrder.PushBack(remote)
 	}
 	o.pending[remote] = now
 }
 
-func (o *TLSObserver) dropExpiredRejections(now time.Time) {
-	for remote, seen := range o.pending {
-		if now.Sub(seen) >= pendingRejectionTTL {
-			delete(o.pending, remote)
-		}
+func (o *TLSObserver) removePending(remote string) {
+	if e := o.pendingIndex[remote]; e != nil {
+		o.pendingOrder.Remove(e)
 	}
-}
-
-func (o *TLSObserver) dropOldestRejection() {
-	var oldest string
-	var seen time.Time
-	for remote, when := range o.pending {
-		if oldest == "" || when.Before(seen) {
-			oldest, seen = remote, when
-		}
-	}
-	delete(o.pending, oldest)
+	delete(o.pendingIndex, remote)
+	delete(o.pending, remote)
 }
 
 func (o *TLSObserver) ConsumeRejection(remote string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	seen, ok := o.pending[remote]
-	delete(o.pending, remote)
+	o.removePending(remote)
 	return ok && o.now().Sub(seen) < pendingRejectionTTL
 }
 
@@ -316,6 +315,10 @@ func (o *TLSObserver) Observe(state tls.ConnectionState, listener string) {
 }
 
 func (o *TLSObserver) observeClient(state tls.ConnectionState, listener, remote, groups string) {
+	o.observeClientReadiness(state, listener, remote, groups, state.Version >= tls.VersionTLS13 && state.CurveID == tls.MLKEM1024)
+}
+
+func (o *TLSObserver) observeClientReadiness(state tls.ConnectionState, listener, remote, groups string, strictReady bool) {
 	subject := ""
 	if len(state.PeerCertificates) > 0 {
 		subject = state.PeerCertificates[0].Subject.String()
@@ -329,6 +332,9 @@ func (o *TLSObserver) observeClient(state tls.ConnectionState, listener, remote,
 	pq := IsPQGroup(state.CurveID)
 	o.handshakes.WithLabelValues(group).Inc()
 	o.log(slog.LevelInfo, "handshake:"+listener+":"+group, "proxy TLS handshake", "listener", listener, "negotiated_group", group, "pq", pq, "tls_version", tls.VersionName(state.Version), "cipher_suite", tls.CipherSuiteName(state.CipherSuite))
+	if !strictReady {
+		warn("not_strict_ready", "the client did not offer both TLS 1.3 and ML-KEM-1024")
+	}
 	if !pq {
 		warn("classical_kex", "the key exchange group is not an ML-KEM hybrid or ML-KEM", "negotiated_group", group)
 	}
@@ -385,7 +391,20 @@ func (o *TLSObserver) checkCertificate(leaf *x509.Certificate, role, listener st
 }
 
 func (o *TLSObserver) log(level slog.Level, key, msg string, attrs ...any) {
-	allowed, suppressed := o.limiter.allow(key)
+	var allowed bool
+	var suppressed int
+	if level >= slog.LevelWarn {
+		reason := strings.SplitN(key, ":", 2)[0]
+		for i := 0; i+1 < len(attrs); i += 2 {
+			if attrs[i] == "reason" {
+				reason, _ = attrs[i+1].(string)
+				break
+			}
+		}
+		allowed, suppressed = o.limiter.allowWarning(key, reason)
+	} else {
+		allowed, suppressed = o.limiter.allow(key)
+	}
 	if !allowed {
 		return
 	}
@@ -395,35 +414,73 @@ func (o *TLSObserver) log(level slog.Level, key, msg string, attrs ...any) {
 	o.logger.Log(context.Background(), level, msg, attrs...)
 }
 
+const maxWarningsPerReason = 64
+
+type warningBudget struct {
+	at                time.Time
+	count, suppressed int
+}
+
 type logLimiter struct {
 	mu         sync.Mutex
 	interval   time.Duration
 	now        func() time.Time
 	last       map[string]time.Time
 	suppressed map[string]int
+	budgets    map[string]warningBudget
+	sweepAt    time.Time
 }
 
 func (l *logLimiter) allow(key string) (bool, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.allowLocked(key, "")
+}
+
+func (l *logLimiter) allowWarning(key, reason string) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.allowLocked(key, reason)
+}
+
+func (l *logLimiter) allowLocked(key, reason string) (bool, int) {
 	now := l.now()
+	total := l.suppressed[key]
+	if l.sweepAt.IsZero() || now.Sub(l.sweepAt) >= l.interval {
+		for k, at := range l.last {
+			if now.Sub(at) >= l.interval {
+				delete(l.last, k)
+				delete(l.suppressed, k)
+			}
+		}
+		l.sweepAt = now
+	}
 	if last, ok := l.last[key]; ok && now.Sub(last) < l.interval {
 		l.suppressed[key]++
 		return false, 0
 	}
-	suppressed := l.suppressed[key]
-	if len(l.last) >= 4096 {
-		oldest := ""
-		var at time.Time
-		for k, seen := range l.last {
-			if oldest == "" || seen.Before(at) {
-				oldest, at = k, seen
-			}
+	if reason != "" {
+		if l.budgets == nil {
+			l.budgets = map[string]warningBudget{}
 		}
-		delete(l.last, oldest)
-		delete(l.suppressed, oldest)
+		budget := l.budgets[reason]
+		if budget.at.IsZero() || now.Sub(budget.at) >= l.interval {
+			budget.at, budget.count = now, 0
+		}
+		if budget.count >= maxWarningsPerReason {
+			budget.suppressed++
+			l.budgets[reason] = budget
+			return false, 0
+		}
+		total += budget.suppressed
+		budget.suppressed = 0
+		budget.count++
+		l.budgets[reason] = budget
+	}
+	if len(l.last) >= 4096 {
+		return false, 0
 	}
 	l.last[key] = now
 	delete(l.suppressed, key)
-	return true, suppressed
+	return true, total
 }

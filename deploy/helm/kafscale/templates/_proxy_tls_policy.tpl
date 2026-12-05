@@ -55,6 +55,8 @@ Licensed under the Apache License, Version 2.0 (the "License").
   expression: 'size(variables.oldProxies) == 1 && has(variables.oldProxies[0].env) && variables.oldProxies[0].env.exists(e, e.name == "KAFSCALE_PROXY_TLS_REQUIRE_PQ" && has(e.value) && e.value == "true")'
 - name: oldImage
   expression: 'size(variables.oldProxies) == 1 ? variables.oldProxies[0].image : ""'
+- name: legacyGuardUnchanged
+  expression: 'request.operation == "UPDATE" && size(variables.guards) == 0 && size(variables.oldProxies) == 1 && (!has(variables.oldProxies[0].env) || !variables.oldProxies[0].env.exists(e, e.name == "KAFSCALE_PROXY_TLS_GUARD")) && {{ $spec }} == {{ $old }}'
 - name: unchanged
   expression: 'request.operation == "UPDATE" && variables.rank == variables.oldProfile && variables.requirePQ == variables.oldRequire'
 {{- end -}}
@@ -66,7 +68,7 @@ Licensed under the Apache License, Version 2.0 (the "License").
 {{- $mounts := .mounts -}}
 {{- $relax := .relax -}}
 {{- if .guard }}
-- expression: '!variables.mine || variables.allow || (variables.floorRank < 2 && variables.oldProfile < 2) || (size(variables.guards) == 1 && has(variables.guards[0].value) && variables.guards[0].value == "true" && !has(variables.guards[0].valueFrom))'
+- expression: '!variables.mine || variables.allow || (variables.floorRank < 2 && variables.oldProfile < 2) || (size(variables.guards) == 1 && has(variables.guards[0].value) && variables.guards[0].value == "true" && !has(variables.guards[0].valueFrom)) || ({{ if $relax }}variables.oldMine && {{ end }}variables.legacyGuardUnchanged)'
   message: 'pq-strict requires KAFSCALE_PROXY_TLS_GUARD=true unless {{ $allowText }}'
 {{- end }}
 - expression: '!variables.mine || variables.allow || (size(variables.profiles) <= 1 && size(variables.requires) <= 1)'

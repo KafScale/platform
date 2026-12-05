@@ -58,6 +58,14 @@ spec:
             - name: metrics
               containerPort: {{ .Values.operator.metrics.port }}
           env:
+{{- if .Values.console.enabled }}
+            - name: KAFSCALE_GUARD_CONSOLE_USER
+              value: {{ printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "console")) | quote }}
+            - name: KAFSCALE_GUARD_READER_ROLE
+              value: {{ printf "%s-proxy-reader" (include "kafscale.componentName" (dict "root" . "component" "console")) | quote }}
+            - name: KAFSCALE_GUARD_REVIEW_ROLE
+              value: {{ printf "%s-token-review" (include "kafscale.componentName" (dict "root" . "component" "console")) | quote }}
+{{- end }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:

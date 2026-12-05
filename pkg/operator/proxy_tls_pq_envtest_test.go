@@ -76,7 +76,6 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatal(err)
 	}
-	// Verify the API server preserves the generation used by the Guard view.
 	cluster.Status.Conditions = []metav1.Condition{{Type: "KafscaleClusterCRDCurrent", Status: metav1.ConditionTrue, Reason: "Current", Message: "current", ObservedGeneration: cluster.Generation, LastTransitionTime: metav1.Now()}}
 	if err := c.Status().Update(ctx, cluster); err != nil {
 		t.Fatal(err)

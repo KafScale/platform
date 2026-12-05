@@ -451,14 +451,14 @@ test('the Guard tab lists every cluster with its checks', () => {
   const page = app(() => status(false));
   const overview = page.get('guard-overview');
   const clusters = [
-    { namespace: 'tenant', name: 'demo', state: 'at_risk', headline: 'At risk', summary: 'cluster summary', since: hoursAgo(5), docs_url: 'https://github.com/KafScale/platform/blob/main/docs/x.md', policy: { profile: 'hybrid-cnsa', require_pq: true }, checks: [guardCheck('at_risk'), guardCheck('ok', { status: 'True', reason: 'ok', message: '', since: '', docs_url: '' })] },
-    { namespace: 'tenant', name: 'plain', state: 'on_no_policy', headline: 'On, no policy', summary: 'no policy', policy: { profile: '', require_pq: false }, checks: [] },
-    { namespace: 'tenant', name: 'req', state: 'protected', headline: 'Protected', summary: 'fine', policy: { profile: '', require_pq: true }, checks: [] },
+    { namespace: 'tenant', name: 'demo', state: 'at_risk', headline: 'At risk', summary: 'cluster summary', since: hoursAgo(5), docs_url: 'https://github.com/KafScale/platform/blob/main/docs/x.md', policy: { profile: 'hybrid-cnsa', require_pq: true, rejecting: false }, checks: [guardCheck('at_risk'), guardCheck('ok', { status: 'True', reason: 'ok', message: '', since: '', docs_url: '' })] },
+    { namespace: 'tenant', name: 'plain', state: 'on_no_policy', headline: 'On, no policy', summary: 'no policy', policy: { profile: '', require_pq: false, rejecting: false }, checks: [] },
+    { namespace: 'tenant', name: 'req', state: 'protected', headline: 'Protected', summary: 'fine', policy: { profile: '', require_pq: true, rejecting: false }, checks: [] },
     { namespace: 'tenant', name: 'old', state: 'protected', headline: 'Protected', summary: 'fine', policy: { profile: 'pq-strict', require_pq: false, rejecting: true }, checks: [] },
   ];
   page.context.renderGuardOverview(guardState('at_risk', { clusters }));
   const shown = texts(overview);
-  for (const wanted of ['tenant/demo', 'cluster summary', 'Proxy policy: profile hybrid-cnsa, requirePQ on. Logging only; weak clients are accepted.', 'No quantum safe proxy policy is set.', 'Proxy policy: requirePQ on. Logging only; weak clients are accepted.', 'Proxy policy: profile pq-strict. Rejecting clients without ML-KEM-1024.', 'BrokerNamespaceIsolated', 'False (ForwardingKeyHistoryFull)', 'check summary', 'operator message', 'Check', 'Status', 'Result']) {
+  for (const wanted of ['tenant/demo', 'cluster summary', 'Proxy policy: profile hybrid-cnsa, requirePQ on. Verified replicas are logging only; weak clients are accepted.', 'No proxy policy is configured in the cluster spec. Verified replicas are logging only; weak clients are accepted.', 'Proxy policy: requirePQ on. Verified replicas are logging only; weak clients are accepted.', 'Proxy policy: profile pq-strict. Verified replicas are rejecting clients without ML-KEM-1024.', 'BrokerNamespaceIsolated', 'False (ForwardingKeyHistoryFull)', 'check summary', 'operator message', 'Check', 'Status', 'Result']) {
     assert.ok(shown.includes(wanted), wanted);
   }
   assert.ok(shown.includes('This condition status has lasted 5 hours.'));
@@ -553,7 +553,7 @@ test('a guard answer that arrives before any card exists is kept for the next re
 
 test('Guard client list renders metadata as text and identifies unavailable replicas', async () => {
   const subject = '<img src=x onerror=alert(1)>';
-  const page = app(() => status(false), undefined, { guardClients: () => ({ ok: true, status: 200, json: async () => ({ available: true, unavailable_proxies: ['px/proxy-b'], clients: [{ proxy: 'px/proxy-a', ip: '192.0.2.1', subject, listener: 'kafka', reason: 'classical_kex', groups: '[X25519]', rejected: false, count: 4, first_seen: '2026-12-05T10:00:00Z', last_seen: '2026-12-05T11:00:00Z' }] }) }) });
+  const page = app(() => status(false), undefined, { guardClients: () => ({ ok: true, status: 200, json: async () => ({ available: true, unavailable_proxies: ['px/proxy-b'], clients: [{ proxy: 'px/proxy-a', ip: '192.0.2.1', subject, listener: 'kafka', reason: 'not_strict_ready', groups: '[X25519]', rejected: false, count: 4, first_seen: '2026-12-05T10:00:00Z', last_seen: '2026-12-05T11:00:00Z' }] }) }) });
   await page.context.fetchGuardClients();
   const shown = texts(page.get('guard-clients'));
   for (const text of ['px/proxy-a', '192.0.2.1', subject, 'Accepted', '4', 'Some proxies could not be read: px/proxy-b']) assert.ok(shown.includes(text), text);
@@ -566,4 +566,46 @@ test('Guard client list distinguishes unavailable from no recent clients', async
     await page.context.fetchGuardClients();
     assert.deepEqual(texts(page.get('guard-clients')), ['Weak client list unavailable.']);
   }
+});
+
+
+test('Guard client filter separates strict readiness from classical certificates', () => {
+  const page = app(() => status(false));
+  const data = { available: true, proxies: [{ proxy: 'px/proxy-a', available: true, rejecting: false }], unavailable_proxies: [], clients: [
+    { proxy: 'px/proxy-a', ip: '192.0.2.1', reason: 'not_strict_ready', listener: 'kafka', groups: '[SecP384r1MLKEM1024]', count: 1 },
+    { proxy: 'px/proxy-a', ip: '192.0.2.2', reason: 'classical_cert', listener: 'kafka', count: 1 },
+  ] };
+  page.context.renderGuardClients(data);
+  assert.ok(texts(page.get('guard-clients')).includes('192.0.2.1'));
+  assert.ok(!texts(page.get('guard-clients')).includes('192.0.2.2'));
+  assert.ok(texts(page.get('guard-clients')).includes('px/proxy-a: Logging only'));
+  page.get('guard-client-reason').value = 'all';
+  page.context.renderGuardClients(data);
+  assert.ok(texts(page.get('guard-clients')).includes('192.0.2.2'));
+});
+
+test('Desired strict profile alone cannot claim runtime rejection', () => {
+  const page = app(() => status(false));
+  assert.ok(page.context.guardPolicyText({ profile: 'pq-strict' }).includes('Replica runtime mode has not been verified.'));
+});
+
+test('Logout discards an in-flight client list containing personal data', async () => {
+  const pending = deferred();
+  const page = app(() => status(false), undefined, { guardClients: () => pending.promise });
+  const load = page.context.fetchGuardClients();
+  page.context.showLogin();
+  pending.resolve({ ok: true, status: 200, json: async () => ({ available: true, clients: [{ ip: '192.0.2.9', reason: 'not_strict_ready' }], unavailable_proxies: [] }) });
+  await load;
+  assert.deepEqual(texts(page.get('guard-clients')), []);
+});
+
+
+test('Expired authentication clears a previously displayed client address', async () => {
+  let authenticated = true;
+  const page = app(() => status(false), undefined, { guardClients: () => authenticated ? { ok: true, status: 200, json: async () => ({ available: true, clients: [{ ip: '192.0.2.1', reason: 'not_strict_ready' }], unavailable_proxies: [] }) } : { ok: false, status: 401 } });
+  await page.context.fetchGuardClients();
+  assert.ok(texts(page.get('guard-clients')).includes('192.0.2.1'));
+  authenticated = false;
+  await page.context.fetchGuardClients();
+  assert.deepEqual(texts(page.get('guard-clients')), []);
 });

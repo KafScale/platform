@@ -20,97 +20,348 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
+	"reflect"
 	"sort"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
+
+const guardReplicaTimeout = 2 * time.Second
 
 type GuardClient struct {
 	authn.WeakTLSClient
 	Proxy string `json:"proxy"`
 }
+type GuardProxy struct {
+	Proxy     string `json:"proxy"`
+	Cluster   string `json:"cluster,omitempty"`
+	Available bool   `json:"available"`
+	Rejecting bool   `json:"rejecting"`
+	Profile   string `json:"profile"`
+	RequirePQ bool   `json:"require_pq"`
+}
 type GuardClients struct {
 	Available          bool          `json:"available"`
 	Clients            []GuardClient `json:"clients"`
+	Proxies            []GuardProxy  `json:"proxies"`
 	UnavailableProxies []string      `json:"unavailable_proxies"`
 }
 type GuardClientLister interface {
 	ListClients(context.Context) (GuardClients, error)
 }
-type kubeGuardClientLister struct{ client kubernetes.Interface }
+type GuardClientOptions struct {
+	Clusters                                                      GuardClusterLister
+	StandaloneNamespace, StandaloneDeployment, StandaloneInstance string
+	TokenFile                                                     string
+}
+type kubeGuardClientLister struct {
+	client     kubernetes.Interface
+	httpClient *http.Client
+	options    GuardClientOptions
+	readToken  func() ([]byte, error)
+	mu         sync.Mutex
+	at         time.Time
+	cached     GuardClients
+}
+type guardTarget struct {
+	namespace, deployment, cluster string
+	selector                       map[string]string
+	clusterUID                     string
+}
+type guardReplica struct {
+	pod     corev1.Pod
+	cluster string
+	port    int32
+}
 
-func NewKubeGuardClientLister(config *rest.Config) (GuardClientLister, error) {
+func NewKubeGuardClientLister(config *rest.Config, options ...GuardClientOptions) (GuardClientLister, error) {
 	copied := rest.CopyConfig(config)
-	copied.Timeout = 5 * time.Second
+	copied.Timeout = guardReplicaTimeout
 	client, err := kubernetes.NewForConfig(copied)
 	if err != nil {
 		return nil, err
 	}
-	return &kubeGuardClientLister{client: client}, nil
+	opts := GuardClientOptions{TokenFile: authn.GuardTokenPath}
+	if len(options) > 0 {
+		opts = options[0]
+		if opts.TokenFile == "" {
+			opts.TokenFile = authn.GuardTokenPath
+		}
+	}
+	l := &kubeGuardClientLister{client: client, options: opts, httpClient: &http.Client{Timeout: guardReplicaTimeout, Transport: &http.Transport{Proxy: nil, MaxConnsPerHost: 4}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	l.readToken = func() ([]byte, error) { return os.ReadFile(opts.TokenFile) }
+	return l, nil
+}
+
+func (l *kubeGuardClientLister) targets(ctx context.Context) ([]guardTarget, error) {
+	var targets []guardTarget
+	if l.options.Clusters != nil {
+		clusters, err := l.options.Clusters.ListClusters(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range clusters {
+			if !c.Spec.LfsProxy.Enabled {
+				continue
+			}
+			ns := strings.TrimSpace(c.Spec.LfsProxy.Namespace)
+			if ns == "" {
+				ns = c.Namespace
+			}
+			targets = append(targets, guardTarget{namespace: ns, deployment: c.Name + "-lfs-proxy", cluster: c.Namespace + "/" + c.Name, clusterUID: string(c.UID), selector: map[string]string{"app": "kafscale-lfs-proxy", "cluster": c.Name}})
+		}
+	}
+	if o := l.options; o.StandaloneNamespace != "" && o.StandaloneDeployment != "" && o.StandaloneInstance != "" {
+		targets = append(targets, guardTarget{namespace: o.StandaloneNamespace, deployment: o.StandaloneDeployment, selector: map[string]string{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": o.StandaloneInstance}})
+	}
+	return targets, nil
+}
+
+func (l *kubeGuardClientLister) replicas(ctx context.Context, target guardTarget) ([]guardReplica, error) {
+	dep, err := l.client.AppsV1().Deployments(target.namespace).Get(ctx, target.deployment, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if dep.UID == "" {
+		return nil, fmt.Errorf("proxy Deployment has no UID")
+	}
+	if target.cluster != "" {
+		parts := strings.SplitN(target.cluster, "/", 2)
+		if target.namespace == parts[0] {
+			owner := metav1.GetControllerOf(dep)
+			if owner == nil || owner.Kind != "KafscaleCluster" || string(owner.UID) != target.clusterUID {
+				return nil, fmt.Errorf("proxy Deployment is not owned by the cluster")
+			}
+		} else if dep.Labels["kafscale.io/cluster"] != parts[1] || dep.Labels["kafscale.io/cluster-namespace"] != parts[0] {
+			return nil, fmt.Errorf("proxy Deployment has another cluster identity")
+		}
+	}
+	for k, v := range target.selector {
+		if dep.Spec.Template.Labels[k] != v {
+			return nil, fmt.Errorf("proxy Deployment has another release or cluster selector")
+		}
+	}
+	selector := labels.SelectorFromSet(target.selector).String()
+	sets, err := l.client.AppsV1().ReplicaSets(target.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
+	if err != nil {
+		return nil, err
+	}
+	owned := map[string]*appsv1.ReplicaSet{}
+	for i := range sets.Items {
+		rs := &sets.Items[i]
+		owner := metav1.GetControllerOf(rs)
+		if owner != nil && owner.APIVersion == "apps/v1" && owner.Kind == "Deployment" && owner.Name == dep.Name && owner.UID == dep.UID {
+			owned[string(rs.UID)] = rs
+		}
+	}
+	var replicas []guardReplica
+	continuation := ""
+	for {
+		pods, err := l.client.CoreV1().Pods(target.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector, Limit: 100, Continue: continuation})
+		if err != nil {
+			return nil, err
+		}
+		for _, pod := range pods.Items {
+			owner := metav1.GetControllerOf(&pod)
+			if owner == nil || owner.APIVersion != "apps/v1" || owner.Kind != "ReplicaSet" {
+				continue
+			}
+			rs := owned[string(owner.UID)]
+			if rs == nil || rs.Name != owner.Name || !guardPodMatchesTemplate(&pod, rs) {
+				continue
+			}
+			port := int32(0)
+			for _, c := range pod.Spec.Containers {
+				for _, p := range c.Ports {
+					if p.Name == "health" {
+						port = p.ContainerPort
+					}
+				}
+			}
+			replicas = append(replicas, guardReplica{pod: pod, cluster: target.cluster, port: port})
+		}
+		continuation = pods.Continue
+		if continuation == "" {
+			break
+		}
+	}
+	if len(replicas) == 0 {
+		return nil, fmt.Errorf("no verified proxy replicas")
+	}
+	return replicas, nil
+}
+
+func guardPodMatchesTemplate(pod *corev1.Pod, rs *appsv1.ReplicaSet) bool {
+	if len(pod.Spec.EphemeralContainers) > 0 || !reflect.DeepEqual(pod.Spec.InitContainers, rs.Spec.Template.Spec.InitContainers) || pod.Spec.HostNetwork != rs.Spec.Template.Spec.HostNetwork || pod.Spec.HostPID != rs.Spec.Template.Spec.HostPID || pod.Spec.HostIPC != rs.Spec.Template.Spec.HostIPC || !reflect.DeepEqual(pod.Spec.SecurityContext, rs.Spec.Template.Spec.SecurityContext) || !reflect.DeepEqual(pod.Spec.HostAliases, rs.Spec.Template.Spec.HostAliases) || !reflect.DeepEqual(pod.Spec.RuntimeClassName, rs.Spec.Template.Spec.RuntimeClassName) {
+		return false
+	}
+	expected := rs.Spec.Template.Spec.DeepCopy()
+	actual := pod.Spec.DeepCopy()
+	if expected.ServiceAccountName == "" {
+		expected.ServiceAccountName = "default"
+	}
+	if actual.ServiceAccountName != expected.ServiceAccountName {
+		return false
+	}
+	for _, v := range expected.Volumes {
+		found := false
+		for _, p := range actual.Volumes {
+			if v.Name == p.Name && reflect.DeepEqual(v, p) {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	for i := range actual.Containers {
+		mounts := actual.Containers[i].VolumeMounts[:0]
+		for _, m := range actual.Containers[i].VolumeMounts {
+			if strings.HasPrefix(m.Name, "kube-api-access-") && m.MountPath == "/var/run/secrets/kubernetes.io/serviceaccount" && m.ReadOnly {
+				continue
+			}
+			mounts = append(mounts, m)
+		}
+		actual.Containers[i].VolumeMounts = mounts
+	}
+	return reflect.DeepEqual(actual.Containers, expected.Containers)
+}
+
+func (l *kubeGuardClientLister) readReplica(ctx context.Context, replica guardReplica, token string) (authn.TLSClientSnapshot, error) {
+	var snapshot authn.TLSClientSnapshot
+	if replica.pod.Status.Phase != corev1.PodRunning || net.ParseIP(replica.pod.Status.PodIP) == nil || replica.port <= 0 {
+		return snapshot, fmt.Errorf("proxy is not running with a health address")
+	}
+	ctx, cancel := context.WithTimeout(ctx, guardReplicaTimeout)
+	defer cancel()
+	addr := net.JoinHostPort(replica.pod.Status.PodIP, strconv.Itoa(int(replica.port)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/tls/clients", nil)
+	if err != nil {
+		return snapshot, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := l.httpClient.Do(req)
+	if err != nil {
+		return snapshot, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return snapshot, fmt.Errorf("proxy returned status %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if err != nil {
+		return snapshot, err
+	}
+	if len(raw) > 4<<20 {
+		return snapshot, fmt.Errorf("proxy response is too large")
+	}
+	var payload struct {
+		Rejecting *bool                 `json:"rejecting"`
+		Profile   string                `json:"profile"`
+		RequirePQ bool                  `json:"require_pq"`
+		Clients   []authn.WeakTLSClient `json:"clients"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return snapshot, err
+	}
+	if payload.Rejecting == nil || payload.Clients == nil || len(payload.Clients) > authn.MaxWeakTLSClients {
+		return snapshot, fmt.Errorf("proxy response has no runtime mode or invalid clients")
+	}
+	return authn.TLSClientSnapshot{Rejecting: *payload.Rejecting, Profile: payload.Profile, RequirePQ: payload.RequirePQ, Clients: payload.Clients}, nil
 }
 
 func (l *kubeGuardClientLister) ListClients(ctx context.Context) (GuardClients, error) {
-	result := GuardClients{Available: true, Clients: []GuardClient{}, UnavailableProxies: []string{}}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.at.IsZero() && time.Since(l.at) < guardCacheTTL {
+		return l.cached, nil
+	}
+	result := GuardClients{Available: true, Clients: []GuardClient{}, Proxies: []GuardProxy{}, UnavailableProxies: []string{}}
 	ctx, cancel := context.WithTimeout(ctx, guardListTimeout)
 	defer cancel()
-	pods, err := l.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{LabelSelector: "app=kafscale-lfs-proxy", Limit: 100})
-	if err == nil {
-		standalone, listErr := l.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/component=proxy", Limit: 100})
-		if listErr != nil {
-			return result, listErr
-		}
-		pods.Items = append(pods.Items, standalone.Items...)
-		if standalone.Continue != "" {
-			pods.Continue = standalone.Continue
-		}
-	}
+	targets, err := l.targets(ctx)
 	if err != nil {
 		return result, err
 	}
-	if pods.Continue != "" {
-		result.UnavailableProxies = append(result.UnavailableProxies, "additional proxies beyond the 100-pod limit")
+	rawToken, err := l.readToken()
+	if err != nil {
+		return result, fmt.Errorf("guard audience token unavailable")
 	}
-	for _, pod := range pods.Items {
-		name := pod.Namespace + "/" + pod.Name
-		if pod.Status.Phase != corev1.PodRunning {
-			result.UnavailableProxies = append(result.UnavailableProxies, name)
-			continue
-		}
-		port := int32(0)
-		for _, container := range pod.Spec.Containers {
-			for _, p := range container.Ports {
-				if p.Name == "health" {
-					port = p.ContainerPort
-				}
-			}
-		}
-		if port == 0 {
-			result.UnavailableProxies = append(result.UnavailableProxies, name)
-			continue
-		}
-		stream, err := l.client.CoreV1().RESTClient().Get().Namespace(pod.Namespace).Resource("pods").Name(fmt.Sprintf("%s:%d", pod.Name, port)).SubResource("proxy").Suffix("tls", "clients").Stream(ctx)
+	token := strings.TrimSpace(string(rawToken))
+	if token == "" {
+		return result, fmt.Errorf("guard audience token is empty")
+	}
+	slots := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	for _, target := range targets {
+		replicas, err := l.replicas(ctx, target)
 		if err != nil {
-			result.UnavailableProxies = append(result.UnavailableProxies, name)
+			mu.Lock()
+			result.UnavailableProxies = append(result.UnavailableProxies, target.namespace+"/"+target.deployment)
+			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster})
+			mu.Unlock()
 			continue
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(stream, (4<<20)+1))
-		_ = stream.Close()
-		var clients []authn.WeakTLSClient
-		if readErr != nil || len(raw) > 4<<20 || json.Unmarshal(raw, &clients) != nil || len(clients) > authn.MaxWeakTLSClients {
-			result.UnavailableProxies = append(result.UnavailableProxies, name)
-			continue
-		}
-		for _, client := range clients {
-			result.Clients = append(result.Clients, GuardClient{WeakTLSClient: client, Proxy: name})
+		for _, replica := range replicas {
+			name := replica.pod.Namespace + "/" + replica.pod.Name
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			wg.Add(1)
+			go func(replica guardReplica, name string) {
+				defer wg.Done()
+				select {
+				case slots <- struct{}{}:
+					defer func() { <-slots }()
+				case <-ctx.Done():
+					mu.Lock()
+					result.UnavailableProxies = append(result.UnavailableProxies, name)
+					result.Proxies = append(result.Proxies, GuardProxy{Proxy: name, Cluster: replica.cluster})
+					mu.Unlock()
+					return
+				}
+				snapshot, err := l.readReplica(ctx, replica, token)
+				mu.Lock()
+				defer mu.Unlock()
+				proxy := GuardProxy{Proxy: name, Cluster: replica.cluster, Available: err == nil, Rejecting: snapshot.Rejecting, Profile: snapshot.Profile, RequirePQ: snapshot.RequirePQ}
+				result.Proxies = append(result.Proxies, proxy)
+				if err != nil {
+					result.UnavailableProxies = append(result.UnavailableProxies, name)
+					return
+				}
+				for _, client := range snapshot.Clients {
+					result.Clients = append(result.Clients, GuardClient{WeakTLSClient: client, Proxy: name})
+				}
+			}(replica, name)
 		}
 	}
-	sort.SliceStable(result.Clients, func(i, j int) bool { return result.Clients[i].LastSeen.After(result.Clients[j].LastSeen) })
+	wg.Wait()
+	sort.Slice(result.Clients, func(i, j int) bool {
+		a, b := result.Clients[i], result.Clients[j]
+		if a.LastSeen.Equal(b.LastSeen) {
+			return a.Proxy+a.IP+a.Listener+a.Reason < b.Proxy+b.IP+b.Listener+b.Reason
+		}
+		return a.LastSeen.After(b.LastSeen)
+	})
+	sort.Slice(result.Proxies, func(i, j int) bool { return result.Proxies[i].Proxy < result.Proxies[j].Proxy })
+	sort.Strings(result.UnavailableProxies)
+	l.cached, l.at = result, time.Now()
 	return result, nil
 }
 
@@ -121,7 +372,7 @@ func (h *consoleHandlers) handleGuardClients(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if h.guard.Clients == nil {
-		writeJSON(w, GuardClients{Clients: []GuardClient{}, UnavailableProxies: []string{}})
+		writeJSON(w, GuardClients{Clients: []GuardClient{}, Proxies: []GuardProxy{}, UnavailableProxies: []string{}})
 		return
 	}
 	result, err := h.guard.Clients.ListClients(r.Context())

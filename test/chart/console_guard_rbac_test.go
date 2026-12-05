@@ -44,18 +44,36 @@ func TestConsoleGuardRBAC(t *testing.T) {
 		t.Fatal("a disabled console has no service account or role", docs)
 	}
 	docs := renderConsole(t, "templates/console-rbac.yaml", "--set", "console.enabled=true")
-	if len(docs) != 3 {
-		t.Fatalf("want a ServiceAccount, a ClusterRole and a ClusterRoleBinding, got %d", len(docs))
+	if len(docs) != 5 {
+		t.Fatalf("want console identity, cluster read binding, and two unbound scoped roles, got %d", len(docs))
 	}
 	var account corev1.ServiceAccount
 	var role rbacv1.ClusterRole
 	var binding rbacv1.ClusterRoleBinding
-	for i, target := range []any{&account, &role, &binding} {
-		if err := yaml.Unmarshal([]byte(docs[i]), target); err != nil {
+	for _, doc := range docs {
+		var kind struct {
+			Kind     string
+			Metadata struct{ Name string }
+		}
+		if err := yaml.Unmarshal([]byte(doc), &kind); err != nil {
+			t.Fatal(err)
+		}
+		var target any
+		switch {
+		case kind.Kind == "ServiceAccount":
+			target = &account
+		case kind.Kind == "ClusterRole" && kind.Metadata.Name == "guard-kafscale-console":
+			target = &role
+		case kind.Kind == "ClusterRoleBinding":
+			target = &binding
+		default:
+			continue
+		}
+		if err := yaml.Unmarshal([]byte(doc), target); err != nil {
 			t.Fatal(err)
 		}
 	}
-	wantRules := []rbacv1.PolicyRule{{APIGroups: []string{"kafscale.io"}, Resources: []string{"kafscaleclusters"}, Verbs: []string{"get", "list"}}, {APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"list"}}, {APIGroups: []string{""}, Resources: []string{"pods/proxy"}, Verbs: []string{"get"}}}
+	wantRules := []rbacv1.PolicyRule{{APIGroups: []string{"kafscale.io"}, Resources: []string{"kafscaleclusters"}, Verbs: []string{"get", "list"}}}
 	if !reflect.DeepEqual(role.Rules, wantRules) {
 		t.Fatalf("the console reads KafscaleClusters and nothing else: %+v", role.Rules)
 	}
@@ -95,5 +113,56 @@ func TestConsoleGuardRBAC(t *testing.T) {
 				t.Fatalf("KAFSCALE_PROXY_TLS_GUARD set = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestConsoleHasNoClusterWidePodProxyAccess(t *testing.T) {
+	docs := renderConsole(t, "templates/console-rbac.yaml", "--set", "console.enabled=true", "--set", "proxy.enabled=true", "--set", "proxy.namespace=proxy-ns")
+	roles := map[string]rbacv1.ClusterRole{}
+	for _, doc := range docs {
+		var kind struct{ Kind string }
+		if err := yaml.Unmarshal([]byte(doc), &kind); err != nil {
+			t.Fatal(err)
+		}
+		if kind.Kind == "ClusterRole" {
+			var role rbacv1.ClusterRole
+			_ = yaml.Unmarshal([]byte(doc), &role)
+			roles[role.Name] = role
+			for _, rule := range role.Rules {
+				for _, resource := range rule.Resources {
+					if resource == "pods/proxy" {
+						t.Fatal("pod proxy access must not be granted", role)
+					}
+				}
+			}
+		}
+	}
+	foundNamespaced := false
+	for _, doc := range docs {
+		var kind struct{ Kind string }
+		_ = yaml.Unmarshal([]byte(doc), &kind)
+		if kind.Kind == "ClusterRoleBinding" {
+			var binding rbacv1.ClusterRoleBinding
+			_ = yaml.Unmarshal([]byte(doc), &binding)
+			for _, subject := range binding.Subjects {
+				if subject.Name == "guard-kafscale-console" {
+					for _, rule := range roles[binding.RoleRef.Name].Rules {
+						for _, resource := range rule.Resources {
+							if resource == "pods" {
+								t.Fatal("cluster-wide Pod discovery", binding)
+							}
+						}
+					}
+				}
+			}
+		}
+		if kind.Kind == "RoleBinding" {
+			var binding rbacv1.RoleBinding
+			_ = yaml.Unmarshal([]byte(doc), &binding)
+			foundNamespaced = binding.Namespace == "proxy-ns"
+		}
+	}
+	if !foundNamespaced {
+		t.Fatal("no proxy namespace reader binding")
 	}
 }

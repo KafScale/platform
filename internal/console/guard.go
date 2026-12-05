@@ -140,7 +140,7 @@ type guardCheck struct {
 type guardPolicy struct {
 	Profile   string `json:"profile"`
 	RequirePQ bool   `json:"require_pq"`
-	Rejecting bool   `json:"rejecting"`
+	Rejecting *bool  `json:"rejecting,omitempty"`
 }
 
 type guardCluster struct {
@@ -157,6 +157,7 @@ type guardCluster struct {
 }
 
 type guardResponse struct {
+	Proxies      []GuardProxy   `json:"proxies"`
 	Available    bool           `json:"available"`
 	GuardEnabled bool           `json:"guard_enabled"`
 	State        string         `json:"state,omitempty"`
@@ -226,7 +227,11 @@ func guardChecks(cluster *kafscalev1.KafscaleCluster) []guardCheck {
 		for _, condition := range cluster.Status.Conditions {
 			if condition.Type == name && (name != guardPolicyCondition || cluster.Spec.LfsProxy.Enabled) {
 				check := guardCheckFor(condition, cluster.Generation)
-				if name == guardPolicyCondition && check.Severity == guardSeverityOK && cluster.Spec.Proxy.TLS.PQ.Profile == "" && !cluster.Spec.Proxy.TLS.PQ.RequirePQ {
+				noPolicy := cluster.Spec.Proxy.TLS.PQ.Profile == "" && !cluster.Spec.Proxy.TLS.PQ.RequirePQ
+				if strings.HasPrefix(condition.Message, "proxy TLS policy is profile ") {
+					noPolicy = condition.Message == `proxy TLS policy is profile "" require_pq=false`
+				}
+				if name == guardPolicyCondition && check.Severity == guardSeverityOK && noPolicy {
 					check.Summary = "No proxy TLS policy is set."
 				}
 				checks = append(checks, check)
@@ -259,7 +264,7 @@ func guardNewest(checks []guardCheck) string {
 func guardClusterFor(enabled bool, cluster *kafscalev1.KafscaleCluster) guardCluster {
 	pq := cluster.Spec.Proxy.TLS.PQ
 	profile := strings.TrimSpace(pq.Profile)
-	result := guardCluster{Namespace: cluster.Namespace, Name: cluster.Name, Policy: guardPolicy{Profile: profile, RequirePQ: pq.RequirePQ, Rejecting: enabled && cluster.Spec.LfsProxy.Enabled && profile == "pq-strict"}, Checks: []guardCheck{}}
+	result := guardCluster{Namespace: cluster.Namespace, Name: cluster.Name, Policy: guardPolicy{Profile: profile, RequirePQ: pq.RequirePQ}, Checks: []guardCheck{}}
 	if !enabled {
 		result.State, result.Summary, result.DocsURL = guardStateOff, "The quantum guard is not enabled, so the proxy is not protected against a forwarding key leak or a classical key exchange.", guardDocsStageB
 		result.Headline = guardHeadlines[result.State]
@@ -284,10 +289,10 @@ func guardClusterFor(enabled bool, cluster *kafscalev1.KafscaleCluster) guardClu
 		result.State, result.Summary, result.Since, result.DocsURL = guardStateNoPolicy, "The guard is on and no quantum safe proxy policy is set yet. This is a normal step before you set a profile or requirePQ.", guardNewest(result.Checks), guardDocsStageB
 	case guardPendingChecks(cluster, result.Checks):
 		result.State, result.Reason, result.Summary, result.DocsURL = guardStateDegraded, guardPendingReason, "A proxy policy is set, but the operator has not reported every guard check yet.", guardDocsStageB
-	case !result.Policy.Rejecting:
+	case profile != "pq-strict":
 		result.State, result.Summary, result.Since, result.DocsURL = guardStateNoPolicy, "The guard is on. The proxy accepts weak TLS clients and logs warnings; only pq-strict rejects them.", guardNewest(result.Checks), guardDocsStageB
 	default:
-		result.State, result.Summary, result.Since = guardStateProtected, "The guard is on and pq-strict rejects clients without ML-KEM-1024. All guard checks passed; classical certificates and non AES-256 suites still produce warnings.", guardNewest(result.Checks)
+		result.State, result.Summary, result.Since = guardStateProtected, "The operator reports that guard checks passed and pq-strict is configured. Replica runtime mode must also be verified.", guardNewest(result.Checks)
 	}
 	result.Headline = guardHeadlines[result.State]
 	if result.State == guardStateNoPolicy && cluster.Spec.LfsProxy.Enabled && (profile != "" || pq.RequirePQ) {
@@ -305,10 +310,17 @@ func guardHasCondition(cluster *kafscalev1.KafscaleCluster, kind string) bool {
 	return false
 }
 
-func guardOverview(enabled bool, clusters []kafscalev1.KafscaleCluster) guardResponse {
-	response := guardResponse{Available: true, GuardEnabled: enabled, Clusters: []guardCluster{}}
+func guardOverview(enabled bool, clusters []kafscalev1.KafscaleCluster, snapshots ...GuardClients) guardResponse {
+	response := guardResponse{Available: true, GuardEnabled: enabled, Clusters: []guardCluster{}, Proxies: []GuardProxy{}}
+	if len(snapshots) > 0 {
+		response.Proxies = snapshots[0].Proxies
+	}
 	for i := range clusters {
-		response.Clusters = append(response.Clusters, guardClusterFor(enabled, &clusters[i]))
+		cluster := guardClusterFor(enabled, &clusters[i])
+		if len(snapshots) > 0 {
+			applyGuardRuntime(&cluster, snapshots[0])
+		}
+		response.Clusters = append(response.Clusters, cluster)
 	}
 	sort.SliceStable(response.Clusters, func(i, j int) bool {
 		a, b := response.Clusters[i], response.Clusters[j]
@@ -348,5 +360,52 @@ func (h *consoleHandlers) handleGuard(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "guard status unavailable", http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, guardOverview(h.guard.Enabled, clusters))
+	snapshot := GuardClients{}
+	if h.guard.Clients != nil {
+		if loaded, err := h.guard.Clients.ListClients(r.Context()); err == nil {
+			snapshot = loaded
+		} else {
+			h.logger.Printf("guard runtime: %v", err)
+		}
+	}
+	writeJSON(w, guardOverview(h.guard.Enabled, clusters, snapshot))
+}
+
+func applyGuardRuntime(cluster *guardCluster, snapshot GuardClients) {
+	found, available, rejecting, logging := false, snapshot.Available, false, false
+	for _, proxy := range snapshot.Proxies {
+		if proxy.Cluster != cluster.Namespace+"/"+cluster.Name {
+			continue
+		}
+		found = true
+		if !proxy.Available {
+			available = false
+			continue
+		}
+		if proxy.Rejecting {
+			rejecting = true
+		} else {
+			logging = true
+		}
+	}
+	if found && available && rejecting != logging {
+		value := rejecting
+		cluster.Policy.Rejecting = &value
+	}
+	if cluster.State == guardStateAtRisk || cluster.State == guardStateDegraded || cluster.State == guardStateOff {
+		return
+	}
+	if cluster.Policy.Profile == "" && !cluster.Policy.RequirePQ && !found {
+		return
+	}
+	switch {
+	case !found || !available:
+		cluster.State, cluster.Headline, cluster.Reason, cluster.Summary = guardStateDegraded, "Runtime unavailable", "ProxyRuntimeUnavailable", "The operator checks passed, but the console could not verify every proxy replica's runtime mode."
+	case rejecting && logging:
+		cluster.State, cluster.Headline, cluster.Reason, cluster.Summary = guardStateDegraded, "Mixed proxy modes", "ProxyRuntimeMixed", "Some proxy replicas reject weak key exchanges and others only log. Check the replica list and rollout."
+	case rejecting:
+		cluster.State, cluster.Headline, cluster.Summary = guardStateProtected, "Protected", "Every reported proxy replica is rejecting clients without ML-KEM-1024. Classical certificates and non AES-256 suites still WARN."
+	default:
+		cluster.State, cluster.Headline, cluster.Summary = guardStateNoPolicy, "On, logging", "Every reported proxy replica is accepting weak clients and logging WARNs."
+	}
 }

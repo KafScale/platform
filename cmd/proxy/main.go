@@ -18,7 +18,6 @@ package main
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -652,19 +651,7 @@ func (p *proxy) startHealthServer(ctx context.Context, addr string) {
 	if handler := p.metricsHandler(); handler != nil {
 		mux.Handle("/metrics", handler)
 	}
-	mux.HandleFunc("/tls/clients", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", "application/json")
-		clients := []authn.WeakTLSClient{}
-		if p.tlsObserver != nil {
-			clients = p.tlsObserver.RecentClients()
-		}
-		_ = json.NewEncoder(w).Encode(clients)
-	})
+	mux.Handle("/tls/clients", proxyGuardClientsHandler(p.tlsObserver))
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if atomic.LoadUint32(&p.started) == 0 {
 			http.Error(w, "starting", http.StatusServiceUnavailable)

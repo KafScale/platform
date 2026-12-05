@@ -89,7 +89,61 @@ func TestWeakClientLogsRateLimitedPerIPAndReason(t *testing.T) {
 	if strings.Count(logs.String(), "reason=classical_kex") != 2 {
 		t.Fatal(logs.String())
 	}
-	if len(o.RecentClients()) != 2 {
+	if len(o.RecentClients()) != 4 {
 		t.Fatal(o.RecentClients())
+	}
+}
+
+func TestHybridClientsReportStrictReadinessFromClientHello(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		groups []tls.CurveID
+		ready  bool
+	}{
+		{"hybrid only", []tls.CurveID{tls.SecP384r1MLKEM1024}, false},
+		{"default hybrid", []tls.CurveID{tls.X25519MLKEM768}, false},
+		{"strict", []tls.CurveID{tls.MLKEM1024}, true},
+		{"offers strict but negotiates hybrid", []tls.CurveID{tls.SecP384r1MLKEM1024, tls.MLKEM1024}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, logs := newTestObserver(t, PQPolicy{Profile: TLSProfileHybridCNSA})
+			state, err := pqHandshake(t, o, tls.VersionTLS13, curves(tc.groups...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			matches := 0
+			for _, client := range o.RecentClients() {
+				if client.Reason == "not_strict_ready" {
+					matches++
+					if client.Rejected || client.IP != "127.0.0.1" {
+						t.Fatal(client)
+					}
+				}
+			}
+			if (matches == 0) != tc.ready {
+				t.Fatalf("ready=%v matches=%d negotiated=%v logs=%s", tc.ready, matches, state.CurveID, logs.String())
+			}
+		})
+	}
+}
+
+func TestWarningFloodHasGlobalBudgetAndSummary(t *testing.T) {
+	o, logs := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	o.now = func() time.Time { return now }
+	o.limiter.now = o.now
+	for i := 0; i < 10000; i++ {
+		_ = o.reject(ListenerKafka, fmt.Sprintf("[2001:db8::%x]:9092", i+1), false, "[X25519]")
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != maxWarningsPerReason {
+		t.Fatalf("unbounded warning flood: %d", n)
+	}
+	if len(o.limiter.last) > maxWarningsPerReason || len(o.clients) != MaxWeakTLSClients || len(o.pending) != maxPendingRejections {
+		t.Fatal("unbounded retained state", len(o.limiter.last), len(o.clients), len(o.pending))
+	}
+	now = now.Add(time.Hour)
+	_ = o.reject(ListenerKafka, "192.0.2.1:9092", false, "[X25519]")
+	if !strings.Contains(logs.String(), "suppressed=9936") {
+		t.Fatal("missing aggregate suppression summary")
 	}
 }

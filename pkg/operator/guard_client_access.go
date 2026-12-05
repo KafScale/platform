@@ -1,0 +1,114 @@
+// Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+// This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package operator
+
+import (
+	"context"
+	"os"
+	"strings"
+
+	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
+	"github.com/KafScale/platform/v2/pkg/authn"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+)
+
+func proxyGuardAccount(cluster *kafscalev1.KafscaleCluster) string {
+	return shortenWithHash("", lfsProxyName(cluster), "-guard", 63)
+}
+
+func guardConsoleSubject() (rbacv1.Subject, bool) {
+	parts := strings.Split(os.Getenv(authn.GuardConsoleUserEnv), ":")
+	if len(parts) != 4 || parts[0] != "system" || parts[1] != "serviceaccount" || parts[2] == "" || parts[3] == "" || os.Getenv("KAFSCALE_GUARD_READER_ROLE") == "" || os.Getenv("KAFSCALE_GUARD_REVIEW_ROLE") == "" {
+		return rbacv1.Subject{}, false
+	}
+	return rbacv1.Subject{Kind: "ServiceAccount", Namespace: parts[2], Name: parts[3]}, true
+}
+
+func (r *ClusterReconciler) reconcileGuardClientAccess(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
+	console, configured := guardConsoleSubject()
+	if !configured {
+		return nil
+	}
+	ns, name := proxyNamespace(cluster), proxyGuardAccount(cluster)
+	objects := []client.Object{
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name + "-reader", Namespace: ns}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: ns + "." + name}},
+	}
+	for _, obj := range objects {
+		_, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
+			if err := r.adoptable(cluster, obj); err != nil {
+				return err
+			}
+			obj.SetLabels(map[string]string{proxyClusterLabel: cluster.Name, proxyClusterNamespaceLabel: cluster.Namespace, "app": "kafscale-guard-access"})
+			switch v := obj.(type) {
+			case *rbacv1.RoleBinding:
+				v.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: os.Getenv("KAFSCALE_GUARD_READER_ROLE")}
+				v.Subjects = []rbacv1.Subject{console}
+			case *rbacv1.ClusterRoleBinding:
+				v.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: os.Getenv("KAFSCALE_GUARD_REVIEW_ROLE")}
+				v.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: ns, Name: name}}
+			}
+			return r.ownProxyObject(cluster, obj)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *ClusterReconciler) removeGuardAccessOutside(ctx context.Context, cluster *kafscalev1.KafscaleCluster, keep string) error {
+	if _, configured := guardConsoleSubject(); !configured {
+		return nil
+	}
+	selector := client.MatchingLabels{proxyClusterLabel: cluster.Name, proxyClusterNamespaceLabel: cluster.Namespace, "app": "kafscale-guard-access"}
+	accounts := &corev1.ServiceAccountList{}
+	bindings := &rbacv1.RoleBindingList{}
+	reviews := &rbacv1.ClusterRoleBindingList{}
+	for _, list := range []client.ObjectList{accounts, bindings, reviews} {
+		if err := r.Client.List(ctx, list, selector); err != nil {
+			return err
+		}
+	}
+	var stale []client.Object
+	for i := range accounts.Items {
+		if accounts.Items[i].Namespace != keep {
+			stale = append(stale, &accounts.Items[i])
+		}
+	}
+	for i := range bindings.Items {
+		if bindings.Items[i].Namespace != keep {
+			stale = append(stale, &bindings.Items[i])
+		}
+	}
+	for i := range reviews.Items {
+		v := &reviews.Items[i]
+		if len(v.Subjects) != 1 || v.Subjects[0].Namespace != keep {
+			stale = append(stale, v)
+		}
+	}
+	for _, obj := range stale {
+		if err := client.IgnoreNotFound(r.Client.Delete(ctx, obj)); err != nil {
+			return err
+		}
+	}
+	return nil
+}

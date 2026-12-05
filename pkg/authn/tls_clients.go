@@ -25,8 +25,6 @@ import (
 const MaxWeakTLSClients = 1024
 const WeakTLSClientTTL = 2 * time.Hour
 
-// WeakTLSClient contains connection metadata only, never certificates or keys.
-// Entries are per client IP, listener and reason, independent of source ports.
 type WeakTLSClient struct {
 	IP        string    `json:"ip"`
 	Subject   string    `json:"subject,omitempty"`
@@ -52,10 +50,11 @@ func clientIP(remote string) string {
 }
 
 func (o *TLSObserver) pruneClients(now time.Time) {
-	for key, client := range o.clients {
-		if now.Sub(client.LastSeen) >= WeakTLSClientTTL {
-			delete(o.clients, key)
-		}
+	for e := o.clientOrder.Front(); e != nil && now.Sub(o.clients[e.Value.(string)].LastSeen) >= WeakTLSClientTTL; e = o.clientOrder.Front() {
+		key := e.Value.(string)
+		o.clientOrder.Remove(e)
+		delete(o.clientIndex, key)
+		delete(o.clients, key)
 	}
 }
 
@@ -72,24 +71,22 @@ func (o *TLSObserver) recordClient(remote, subject, listener, reason, groups str
 	client, found := o.clients[key]
 	if !found {
 		if len(o.clients) >= MaxWeakTLSClients {
-			oldest := ""
-			var at time.Time
-			for k, c := range o.clients {
-				if oldest == "" || c.LastSeen.Before(at) || c.LastSeen.Equal(at) && k < oldest {
-					oldest, at = k, c.LastSeen
-				}
-			}
-			delete(o.clients, oldest)
+			oldest := o.clientOrder.Front()
+			key := oldest.Value.(string)
+			o.clientOrder.Remove(oldest)
+			delete(o.clientIndex, key)
+			delete(o.clients, key)
 		}
+		o.clientIndex[key] = o.clientOrder.PushBack(key)
 		client = WeakTLSClient{IP: ip, Listener: listener, Reason: reason, FirstSeen: now}
 	}
-	// Cap certificate-controlled text retained in memory and sent to the console.
 	if len(subject) > 512 {
 		subject = subject[:512]
 	}
 	if len(groups) > 2048 {
 		groups = groups[:2048]
 	}
+	o.clientOrder.MoveToBack(o.clientIndex[key])
 	client.Subject, client.Groups, client.Rejected = subject, groups, rejected
 	client.Count++
 	client.LastSeen = now
@@ -111,4 +108,19 @@ func (o *TLSObserver) RecentClients() []WeakTLSClient {
 		return result[i].LastSeen.After(result[j].LastSeen)
 	})
 	return result
+}
+
+const GuardAudience = "kafscale-guard"
+const GuardConsoleUserEnv = "KAFSCALE_GUARD_CONSOLE_USER"
+const GuardTokenPath = "/var/run/secrets/kafscale-guard/token"
+
+type TLSClientSnapshot struct {
+	Rejecting bool            `json:"rejecting"`
+	Profile   string          `json:"profile"`
+	RequirePQ bool            `json:"require_pq"`
+	Clients   []WeakTLSClient `json:"clients"`
+}
+
+func (o *TLSObserver) ClientSnapshot() TLSClientSnapshot {
+	return TLSClientSnapshot{Rejecting: o.rejecting, Profile: o.policy.Profile, RequirePQ: o.policy.RequirePQ, Clients: o.RecentClients()}
 }
