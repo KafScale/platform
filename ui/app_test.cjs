@@ -609,3 +609,8 @@ test('Expired authentication clears a previously displayed client address', asyn
   await page.context.fetchGuardClients();
   assert.deepEqual(texts(page.get('guard-clients')), []);
 });
+
+test('Guard identifies unverified namespaces without claiming a runtime mode', () => {
+  const page = app(() => status(false));
+  assert.equal(page.context.guardProxyModeText({ proxy: 'tenant/proxy', namespace_unverified: true, available: false }), 'tenant/proxy: Namespace isolation not verified');
+});

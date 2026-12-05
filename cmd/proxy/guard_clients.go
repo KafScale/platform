@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -40,17 +41,24 @@ type guardTokenReviewer interface {
 type guardTokenResult struct {
 	code  int
 	until time.Time
+	order uint64
 }
 type guardClientsHandler struct {
-	observer    *authn.TLSObserver
-	reviewer    guardTokenReviewer
-	allowed     string
-	now         func() time.Time
-	mu          sync.Mutex
-	cache       map[[sha256.Size]byte]guardTokenResult
-	slots       chan struct{}
-	reviewAt    time.Time
-	reviewCount int
+	observer      *authn.TLSObserver
+	reviewer      guardTokenReviewer
+	allowed       string
+	now           func() time.Time
+	mu            sync.Mutex
+	cache         map[[sha256.Size]byte]guardTokenResult
+	slots         chan struct{}
+	reviewAt      time.Time
+	reviewCount   int
+	sources       map[string]int
+	accepted      [sha256.Size]byte
+	acceptedUntil time.Time
+	reservedCount int
+	reservedSlots chan struct{}
+	cacheOrder    uint64
 }
 
 func proxyGuardClientsHandler(observer *authn.TLSObserver) http.Handler {
@@ -58,7 +66,7 @@ func proxyGuardClientsHandler(observer *authn.TLSObserver) http.Handler {
 }
 
 func newGuardClientsHandler(observer *authn.TLSObserver, loadConfig func() (*rest.Config, error)) *guardClientsHandler {
-	h := &guardClientsHandler{observer: observer, allowed: os.Getenv(authn.GuardConsoleUserEnv), now: time.Now, cache: map[[sha256.Size]byte]guardTokenResult{}, slots: make(chan struct{}, 4)}
+	h := &guardClientsHandler{observer: observer, allowed: os.Getenv(authn.GuardConsoleUserEnv), now: time.Now, cache: map[[sha256.Size]byte]guardTokenResult{}, slots: make(chan struct{}, 3)}
 	config, err := loadConfig()
 	if err == nil {
 		config.Timeout = 2 * time.Second
@@ -88,16 +96,39 @@ func (h *guardClientsHandler) authorize(r *http.Request) int {
 	}
 	if h.reviewAt.IsZero() || now.Sub(h.reviewAt) >= time.Minute {
 		h.reviewAt, h.reviewCount = now, 0
+		h.sources = map[string]int{}
+		h.reservedCount = 0
 	}
-	if h.reviewCount >= 64 {
-		h.mu.Unlock()
-		return http.StatusServiceUnavailable
+	slots := h.slots
+	if hash == h.accepted && now.Before(h.acceptedUntil) {
+		if h.reservedCount >= 4 {
+			h.mu.Unlock()
+			return http.StatusServiceUnavailable
+		}
+		h.reservedCount++
+		if h.reservedSlots == nil {
+			h.reservedSlots = make(chan struct{}, 1)
+		}
+		slots = h.reservedSlots
+	} else {
+		source, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			source = r.RemoteAddr
+		}
+		if ip := net.ParseIP(source); ip != nil {
+			source = ip.String()
+		}
+		if h.reviewCount >= 64 || h.sources[source] >= 8 {
+			h.mu.Unlock()
+			return http.StatusServiceUnavailable
+		}
+		h.reviewCount++
+		h.sources[source]++
 	}
-	h.reviewCount++
 	h.mu.Unlock()
 	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	default:
 		return http.StatusServiceUnavailable
 	}
@@ -120,7 +151,7 @@ func (h *guardClientsHandler) authorize(r *http.Request) int {
 			}
 		}
 	}
-	until := now.Add(30 * time.Second)
+	expiry := now
 	pieces := strings.Split(token, ".")
 	if len(pieces) == 3 {
 		payload, err := base64.RawURLEncoding.DecodeString(pieces[1])
@@ -128,25 +159,36 @@ func (h *guardClientsHandler) authorize(r *http.Request) int {
 			Exp int64 `json:"exp"`
 		}
 		if err == nil && json.Unmarshal(payload, &claims) == nil && claims.Exp > 0 {
-			if expiry := time.Unix(claims.Exp, 0); expiry.Before(until) {
-				until = expiry
-			}
-		} else {
-			until = now
+			expiry = time.Unix(claims.Exp, 0)
 		}
-	} else {
-		until = now
 	}
+	if code != http.StatusOK || !expiry.After(now) {
+		return code
+	}
+	until := minTime(now.Add(30*time.Second), expiry)
 	h.mu.Lock()
 	if len(h.cache) >= 128 {
-		for key := range h.cache {
-			delete(h.cache, key)
-			break
+		var oldest [sha256.Size]byte
+		var order uint64
+		for key, entry := range h.cache {
+			if order == 0 || entry.order < order {
+				oldest, order = key, entry.order
+			}
 		}
+		delete(h.cache, oldest)
 	}
-	h.cache[hash] = guardTokenResult{code: code, until: until}
+	h.cacheOrder++
+	h.cache[hash] = guardTokenResult{code: code, until: until, order: h.cacheOrder}
+	h.accepted, h.acceptedUntil = hash, expiry
 	h.mu.Unlock()
 	return code
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 func (h *guardClientsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

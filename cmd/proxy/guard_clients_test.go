@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -125,6 +126,7 @@ func TestGuardTokenReviewBudgetIsBounded(t *testing.T) {
 	})}
 	for i := 0; i < 1000; i++ {
 		r := httptest.NewRequest("GET", "/tls/clients", nil)
+		r.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", i%128)
 		r.Header.Set("Authorization", fmt.Sprintf("Bearer token-%d", i))
 		code := h.authorize(r)
 		if code != http.StatusUnauthorized && code != http.StatusServiceUnavailable {
@@ -208,15 +210,16 @@ func TestGuardTokenCacheIsBoundedAndRejectsMalformedExpiry(t *testing.T) {
 	calls := 0
 	h := &guardClientsHandler{allowed: "console", now: func() time.Time { return now }, cache: map[[32]byte]guardTokenResult{}, slots: make(chan struct{}, 1), reviewer: guardReviewFunc(func(context.Context, *authenticationv1.TokenReview, metav1.CreateOptions) (*authenticationv1.TokenReview, error) {
 		calls++
-		return &authenticationv1.TokenReview{}, nil
+		return &authenticationv1.TokenReview{Status: authenticationv1.TokenReviewStatus{Authenticated: true, Audiences: []string{authn.GuardAudience}, User: authenticationv1.UserInfo{Username: "console"}}}, nil
 	})}
 	payload, _ := json.Marshal(map[string]any{"exp": now.Add(time.Hour).Unix()})
 	for window := 0; window < 3; window++ {
 		for i := 0; i < 64; i++ {
 			token := fmt.Sprintf("header.%s.signature-%d-%d", base64.RawURLEncoding.EncodeToString(payload), window, i)
 			r := httptest.NewRequest("GET", "/tls/clients", nil)
+			r.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", i)
 			r.Header.Set("Authorization", "Bearer "+token)
-			if code := h.authorize(r); code != http.StatusUnauthorized {
+			if code := h.authorize(r); code != http.StatusOK {
 				t.Fatal(code)
 			}
 		}
@@ -224,6 +227,14 @@ func TestGuardTokenCacheIsBoundedAndRejectsMalformedExpiry(t *testing.T) {
 	}
 	if len(h.cache) != 128 {
 		t.Fatal("cache is not bounded", len(h.cache))
+	}
+	oldest := fmt.Sprintf("header.%s.signature-0-0", base64.RawURLEncoding.EncodeToString(payload))
+	latest := fmt.Sprintf("header.%s.signature-2-63", base64.RawURLEncoding.EncodeToString(payload))
+	if _, present := h.cache[sha256.Sum256([]byte(oldest))]; present {
+		t.Fatal("oldest token retained")
+	}
+	if _, present := h.cache[sha256.Sum256([]byte(latest))]; !present {
+		t.Fatal("latest token evicted")
 	}
 	for _, token := range []string{"header.%.signature", "header.e30.signature"} {
 		before := calls
@@ -234,6 +245,76 @@ func TestGuardTokenCacheIsBoundedAndRejectsMalformedExpiry(t *testing.T) {
 		}
 		if calls != before+2 {
 			t.Fatal("malformed expiry was cached", token, calls-before)
+		}
+	}
+}
+
+func TestGuardReviewJunkCannotDisplaceAcceptedToken(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	payload, _ := json.Marshal(map[string]any{"exp": now.Add(time.Hour).Unix()})
+	token := "header." + base64.RawURLEncoding.EncodeToString(payload) + ".console"
+	calls := 0
+	h := &guardClientsHandler{allowed: "console", now: func() time.Time { return now }, cache: map[[32]byte]guardTokenResult{}, slots: make(chan struct{}, 3), reviewer: guardReviewFunc(func(_ context.Context, r *authenticationv1.TokenReview, _ metav1.CreateOptions) (*authenticationv1.TokenReview, error) {
+		calls++
+		if r.Spec.Token == token {
+			return &authenticationv1.TokenReview{Status: authenticationv1.TokenReviewStatus{Authenticated: true, Audiences: []string{authn.GuardAudience}, User: authenticationv1.UserInfo{Username: "console"}}}, nil
+		}
+		return &authenticationv1.TokenReview{}, nil
+	})}
+	request := func(token, remote string) int {
+		r := httptest.NewRequest("GET", "/tls/clients", nil)
+		r.RemoteAddr = remote
+		r.Header.Set("Authorization", "Bearer "+token)
+		return h.authorize(r)
+	}
+	if code := request(token, "192.0.2.1:1"); code != 200 {
+		t.Fatal(code)
+	}
+	for i := 0; i < 100; i++ {
+		_ = request(fmt.Sprintf("junk-%d", i), "[2001:db8::1]:1")
+	}
+	if calls != 9 || len(h.cache) != 1 {
+		t.Fatal("source budget or deny caching failed", calls, len(h.cache))
+	}
+	for i := 0; i < 100; i++ {
+		_ = request(fmt.Sprintf("other-junk-%d", i), fmt.Sprintf("192.0.2.%d:1", i+2))
+	}
+	if calls != 64 || len(h.cache) != 1 {
+		t.Fatal(calls, len(h.cache))
+	}
+	for i := 0; i < cap(h.slots); i++ {
+		h.slots <- struct{}{}
+	}
+	now = now.Add(31 * time.Second)
+	if code := request(token, "192.0.2.1:2"); code != 200 || calls != 65 {
+		t.Fatal("junk blocked accepted token refresh", code, calls)
+	}
+	for i := 0; i < 4; i++ {
+		h.mu.Lock()
+		delete(h.cache, sha256.Sum256([]byte(token)))
+		h.mu.Unlock()
+		code := request(token, "192.0.2.1:2")
+		if (code == 200) != (i < 3) {
+			t.Fatal("reserved budget not bounded", i, code)
+		}
+	}
+	now = now.Add(time.Minute)
+	h.reservedSlots <- struct{}{}
+	if code := request(token, "192.0.2.1:2"); code != 503 {
+		t.Fatal("reserved concurrency not bounded", code)
+	}
+}
+
+func TestGuardReviewSourceWithoutPort(t *testing.T) {
+	h := &guardClientsHandler{allowed: "console", now: time.Now, cache: map[[32]byte]guardTokenResult{}, slots: make(chan struct{}, 3), reviewer: guardReviewFunc(func(context.Context, *authenticationv1.TokenReview, metav1.CreateOptions) (*authenticationv1.TokenReview, error) {
+		return &authenticationv1.TokenReview{}, nil
+	})}
+	for i := 0; i < 9; i++ {
+		r := httptest.NewRequest("GET", "/tls/clients", nil)
+		r.RemoteAddr = "local-source"
+		r.Header.Set("Authorization", fmt.Sprintf("Bearer junk-%d", i))
+		if code := h.authorize(r); (code == 401) != (i < 8) {
+			t.Fatal(i, code)
 		}
 	}
 }

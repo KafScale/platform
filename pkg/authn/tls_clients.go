@@ -52,9 +52,17 @@ func clientIP(remote string) string {
 func (o *TLSObserver) pruneClients(now time.Time) {
 	for e := o.clientOrder.Front(); e != nil && now.Sub(o.clients[e.Value.(string)].LastSeen) >= WeakTLSClientTTL; e = o.clientOrder.Front() {
 		key := e.Value.(string)
-		o.clientOrder.Remove(e)
-		delete(o.clientIndex, key)
-		delete(o.clients, key)
+		o.removeClient(key)
+	}
+}
+
+func (o *TLSObserver) removeClient(key string) {
+	o.clientOrder.Remove(o.clientIndex[key])
+	delete(o.clientIndex, key)
+	delete(o.clients, key)
+	if e := o.noiseIndex[key]; e != nil {
+		o.noiseOrder.Remove(e)
+		delete(o.noiseIndex, key)
 	}
 }
 
@@ -69,16 +77,32 @@ func (o *TLSObserver) recordClient(remote, subject, listener, reason, groups str
 	o.pruneClients(now)
 	key := strings.Join([]string{ip, listener, reason}, "\x00")
 	client, found := o.clients[key]
+	priority := rejected || reason == "not_strict_ready"
 	if !found {
-		if len(o.clients) >= MaxWeakTLSClients {
-			oldest := o.clientOrder.Front()
-			key := oldest.Value.(string)
-			o.clientOrder.Remove(oldest)
-			delete(o.clientIndex, key)
-			delete(o.clients, key)
+		if !priority && len(o.noiseIndex) >= MaxWeakTLSClients/4 {
+			o.removeClient(o.noiseOrder.Front().Value.(string))
+		} else if len(o.clients) >= MaxWeakTLSClients {
+			if oldest := o.noiseOrder.Front(); oldest != nil {
+				o.removeClient(oldest.Value.(string))
+			} else if priority {
+				o.removeClient(o.clientOrder.Front().Value.(string))
+			} else {
+				return
+			}
 		}
 		o.clientIndex[key] = o.clientOrder.PushBack(key)
+		if !priority {
+			o.noiseIndex[key] = o.noiseOrder.PushBack(key)
+		}
 		client = WeakTLSClient{IP: ip, Listener: listener, Reason: reason, FirstSeen: now}
+	}
+	if e := o.noiseIndex[key]; e != nil {
+		if priority {
+			o.noiseOrder.Remove(e)
+			delete(o.noiseIndex, key)
+		} else {
+			o.noiseOrder.MoveToBack(e)
+		}
 	}
 	if len(subject) > 512 {
 		subject = strings.Clone(subject[:512])
@@ -87,7 +111,7 @@ func (o *TLSObserver) recordClient(remote, subject, listener, reason, groups str
 		groups = strings.Clone(groups[:2048])
 	}
 	o.clientOrder.MoveToBack(o.clientIndex[key])
-	client.Subject, client.Groups, client.Rejected = subject, groups, rejected
+	client.Subject, client.Groups, client.Rejected = subject, groups, client.Rejected || rejected
 	client.Count++
 	client.LastSeen = now
 	o.clients[key] = client

@@ -33,6 +33,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
@@ -46,12 +47,13 @@ type GuardClient struct {
 	Proxy string `json:"proxy"`
 }
 type GuardProxy struct {
-	Proxy     string `json:"proxy"`
-	Cluster   string `json:"cluster,omitempty"`
-	Available bool   `json:"available"`
-	Rejecting bool   `json:"rejecting"`
-	Profile   string `json:"profile"`
-	RequirePQ bool   `json:"require_pq"`
+	Proxy               string `json:"proxy"`
+	Cluster             string `json:"cluster,omitempty"`
+	Available           bool   `json:"available"`
+	NamespaceUnverified bool   `json:"namespace_unverified,omitempty"`
+	Rejecting           bool   `json:"rejecting"`
+	Profile             string `json:"profile"`
+	RequirePQ           bool   `json:"require_pq"`
 }
 type GuardClients struct {
 	Available          bool          `json:"available"`
@@ -66,6 +68,7 @@ type GuardClientOptions struct {
 	Clusters                                                      GuardClusterLister
 	StandaloneNamespace, StandaloneDeployment, StandaloneInstance string
 	TokenFile                                                     string
+	StandaloneNamespaceVerified                                   bool
 }
 type kubeGuardClientLister struct {
 	client     kubernetes.Interface
@@ -75,11 +78,14 @@ type kubeGuardClientLister struct {
 	mu         sync.Mutex
 	at         time.Time
 	cached     GuardClients
+	cachedErr  error
+	inflight   chan struct{}
 }
 type guardTarget struct {
 	namespace, deployment, cluster string
 	selector                       map[string]string
 	clusterUID                     string
+	unverified                     bool
 }
 type guardReplica struct {
 	pod     corev1.Pod
@@ -121,16 +127,21 @@ func (l *kubeGuardClientLister) targets(ctx context.Context) ([]guardTarget, err
 			if ns == "" {
 				ns = c.Namespace
 			}
-			targets = append(targets, guardTarget{namespace: ns, deployment: c.Name + "-lfs-proxy", cluster: c.Namespace + "/" + c.Name, clusterUID: string(c.UID), selector: map[string]string{"app": "kafscale-lfs-proxy", "cluster": c.Name}})
+			condition := meta.FindStatusCondition(c.Status.Conditions, "ProxyNamespaceIsolated")
+			verified := ns != c.Namespace && !c.Spec.LfsProxy.AllowSharedNamespace && condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == c.Generation
+			targets = append(targets, guardTarget{namespace: ns, deployment: c.Name + "-lfs-proxy", cluster: c.Namespace + "/" + c.Name, clusterUID: string(c.UID), unverified: !verified, selector: map[string]string{"app": "kafscale-lfs-proxy", "cluster": c.Name}})
 		}
 	}
 	if o := l.options; o.StandaloneNamespace != "" && o.StandaloneDeployment != "" && o.StandaloneInstance != "" {
-		targets = append(targets, guardTarget{namespace: o.StandaloneNamespace, deployment: o.StandaloneDeployment, selector: map[string]string{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": o.StandaloneInstance}})
+		targets = append(targets, guardTarget{namespace: o.StandaloneNamespace, deployment: o.StandaloneDeployment, unverified: !o.StandaloneNamespaceVerified, selector: map[string]string{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": o.StandaloneInstance}})
 	}
 	return targets, nil
 }
 
 func (l *kubeGuardClientLister) replicas(ctx context.Context, target guardTarget) ([]guardReplica, error) {
+	if target.unverified {
+		return nil, fmt.Errorf("proxy namespace isolation is not verified")
+	}
 	dep, err := l.client.AppsV1().Deployments(target.namespace).Get(ctx, target.deployment, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
@@ -285,10 +296,35 @@ func (l *kubeGuardClientLister) readReplica(ctx context.Context, replica guardRe
 
 func (l *kubeGuardClientLister) ListClients(ctx context.Context) (GuardClients, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if !l.at.IsZero() && time.Since(l.at) < guardCacheTTL {
-		return l.cached, nil
+		result, err := l.cached, l.cachedErr
+		l.mu.Unlock()
+		return result, err
 	}
+	if l.inflight == nil {
+		l.inflight = make(chan struct{})
+		go func() {
+			result, err := l.collectClients(context.WithoutCancel(ctx))
+			l.mu.Lock()
+			l.cached, l.cachedErr, l.at = result, err, time.Now()
+			close(l.inflight)
+			l.inflight = nil
+			l.mu.Unlock()
+		}()
+	}
+	done := l.inflight
+	l.mu.Unlock()
+	select {
+	case <-done:
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.cached, l.cachedErr
+	case <-ctx.Done():
+		return GuardClients{}, ctx.Err()
+	}
+}
+
+func (l *kubeGuardClientLister) collectClients(ctx context.Context) (GuardClients, error) {
 	result := GuardClients{Available: true, Clients: []GuardClient{}, Proxies: []GuardProxy{}, UnavailableProxies: []string{}}
 	ctx, cancel := context.WithTimeout(ctx, guardListTimeout)
 	defer cancel()
@@ -313,7 +349,7 @@ func (l *kubeGuardClientLister) ListClients(ctx context.Context) (GuardClients, 
 		if err != nil {
 			mu.Lock()
 			result.UnavailableProxies = append(result.UnavailableProxies, target.namespace+"/"+target.deployment)
-			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster})
+			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster, NamespaceUnverified: target.unverified})
 			mu.Unlock()
 			continue
 		}
@@ -361,7 +397,6 @@ func (l *kubeGuardClientLister) ListClients(ctx context.Context) (GuardClients, 
 	})
 	sort.Slice(result.Proxies, func(i, j int) bool { return result.Proxies[i].Proxy < result.Proxies[j].Proxy })
 	sort.Strings(result.UnavailableProxies)
-	l.cached, l.at = result, time.Now()
 	return result, nil
 }
 

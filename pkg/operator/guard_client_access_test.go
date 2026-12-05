@@ -21,9 +21,13 @@ import (
 	"testing"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
@@ -124,4 +128,67 @@ func TestGuardClientAccessFailuresPropagate(t *testing.T) {
 			t.Fatal("cleanup continued after denied deletion", bindings, err)
 		}
 	})
+}
+
+func TestGuardAccessFailureDoesNotBlockProxyRollout(t *testing.T) {
+	t.Setenv(authn.GuardConsoleUserEnv, "system:serviceaccount:release:console")
+	t.Setenv("KAFSCALE_GUARD_READER_ROLE", "console-reader")
+	t.Setenv("KAFSCALE_GUARD_REVIEW_ROLE", "proxy-reviewer")
+	for _, denied := range []bool{true, false} {
+		cluster := dedicated("demo", "tenant", "px")
+		cluster.Spec.Proxy.TLS.PQ.Profile = ""
+		c, _, r := plainReconciler(t, cluster, &interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*corev1.ServiceAccount); ok && denied {
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "serviceaccounts"}, obj.GetName(), errors.New("custom RBAC"))
+			}
+			return c.Create(ctx, obj, opts...)
+		}})
+		if err := r.writeLfsProxy(context.Background(), cluster, nil); err != nil {
+			t.Fatal("optional visibility blocked rollout", err)
+		}
+		var deployment appsv1.Deployment
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: "px", Name: "demo-lfs-proxy"}, &deployment); err != nil {
+			t.Fatal(err)
+		}
+		condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition)
+		if condition == nil || (condition.Status == metav1.ConditionFalse) != denied || (deployment.Spec.Template.Spec.ServiceAccountName == "") != denied {
+			t.Fatal(condition, deployment.Spec.Template.Spec.ServiceAccountName)
+		}
+	}
+}
+
+func TestGuardCleanupFailureIsOptionalAndRecovers(t *testing.T) {
+	t.Setenv(authn.GuardConsoleUserEnv, "system:serviceaccount:release:console")
+	t.Setenv("KAFSCALE_GUARD_READER_ROLE", "console-reader")
+	t.Setenv("KAFSCALE_GUARD_REVIEW_ROLE", "proxy-reviewer")
+	cluster := dedicated("demo", "tenant", "px")
+	denied := true
+	_, _, r := plainReconciler(t, cluster, &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*corev1.ServiceAccountList); ok && denied {
+			return errors.New("forbidden")
+		}
+		return c.List(ctx, list, opts...)
+	}})
+	if err := r.removeProxyOutside(context.Background(), cluster, "px"); err != nil {
+		t.Fatal(err)
+	}
+	r.syncGuardClientAccess(context.Background(), cluster)
+	condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition)
+	if condition == nil || condition.Reason != "CleanupFailed" {
+		t.Fatal(condition)
+	}
+	denied = false
+	r.cleanupGuardClientAccess(context.Background(), cluster, "px")
+	r.syncGuardClientAccess(context.Background(), cluster)
+	if condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition); condition == nil || condition.Status != metav1.ConditionTrue {
+		t.Fatal(condition)
+	}
+	t.Setenv(authn.GuardConsoleUserEnv, "")
+	if err := r.reconcileGuardClientAccess(context.Background(), cluster); err != nil {
+		t.Fatal(err)
+	}
+	r.syncGuardClientAccess(context.Background(), cluster)
+	if condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition); condition != nil {
+		t.Fatal(condition)
+	}
 }

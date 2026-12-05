@@ -164,6 +164,8 @@ type TLSObserver struct {
 	clients      map[string]WeakTLSClient
 	clientOrder  *list.List
 	clientIndex  map[string]*list.Element
+	noiseOrder   *list.List
+	noiseIndex   map[string]*list.Element
 	pendingOrder *list.List
 	pendingIndex map[string]*list.Element
 	now          func() time.Time
@@ -174,7 +176,7 @@ func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration
 		policy:      policy,
 		rejecting:   len(guardEnabled) > 0 && guardEnabled[0] && policy.Profile == TLSProfileStrict,
 		clients:     map[string]WeakTLSClient{},
-		clientOrder: list.New(), clientIndex: map[string]*list.Element{}, pendingOrder: list.New(), pendingIndex: map[string]*list.Element{},
+		clientOrder: list.New(), clientIndex: map[string]*list.Element{}, noiseOrder: list.New(), noiseIndex: map[string]*list.Element{}, pendingOrder: list.New(), pendingIndex: map[string]*list.Element{},
 		logger:      logger,
 		handshakes:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
 		weak:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_weak_total", Help: "Accepted proxy TLS sessions or certificates with weaker cryptography, by reason."}, []string{"reason"}),

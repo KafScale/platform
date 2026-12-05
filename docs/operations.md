@@ -151,7 +151,7 @@ add a persistent manifest. Requests for the restoring partition wait for complet
 
 ## Security & hardening
 
-- **RBAC**: The Helm chart creates a scoped service account and RBAC role so the operator only touches its CRDs, Secrets, and Deployments inside the release namespace.
+- **RBAC**: The Helm chart gives the operator cluster-wide resource permissions to manage clusters across namespaces. With the console enabled it also grants cluster-wide account/binding provisioning and cleanup; see [Guard client access and custom RBAC](kafka-authentication.md#guard-client-access-and-custom-rbac) for the exact scope, risks and administrator setup when `rbac.create=false`.
 - **S3 credentials**: Credentials live in user-managed Kubernetes secrets. The operator never writes them to etcd. Snapshot jobs map `KAFSCALE_S3_ACCESS_KEY`/`KAFSCALE_S3_SECRET_KEY` into the AWS CLI env vars (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) automatically.
 - **Console auth**: The UI requires `KAFSCALE_UI_USERNAME` and `KAFSCALE_UI_PASSWORD`. There are no defaults; if unset, the login screen shows a warning and the API blocks access. In Helm, point `console.auth.existingSecret` at a Secret whose keys are `username` and `password`, or set `console.auth.username` and `console.auth.password` directly. For example:
 

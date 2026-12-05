@@ -259,9 +259,7 @@ func (r *ClusterReconciler) deleteOwnedProxyObjects(ctx context.Context, cluster
 }
 
 func (r *ClusterReconciler) removeProxyOutside(ctx context.Context, cluster *kafscalev1.KafscaleCluster, keep string) error {
-	if err := r.removeGuardAccessOutside(ctx, cluster, keep); err != nil {
-		return err
-	}
+	r.cleanupGuardClientAccess(ctx, cluster, keep)
 	selector := client.MatchingLabels{proxyClusterLabel: cluster.Name, proxyClusterNamespaceLabel: cluster.Namespace}
 	services := &corev1.ServiceList{}
 	if err := r.Client.List(ctx, services, selector); err != nil {

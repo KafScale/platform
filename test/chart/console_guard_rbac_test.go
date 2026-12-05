@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -164,5 +165,58 @@ func TestConsoleHasNoClusterWidePodProxyAccess(t *testing.T) {
 	}
 	if !foundNamespaced {
 		t.Fatal("no proxy namespace reader binding")
+	}
+}
+
+func TestProxyWithCustomRBACDoesNotReferenceMissingAccount(t *testing.T) {
+	for _, create := range []string{"false", "true"} {
+		docs := renderConsole(t, "templates/proxy-deployment.yaml", "--set", "proxy.enabled=true", "--set", "console.enabled=true", "--set", "rbac.create="+create)
+		var deployment appsv1.Deployment
+		if len(docs) != 1 {
+			t.Fatal(docs)
+		}
+		if err := yaml.Unmarshal([]byte(docs[0]), &deployment); err != nil {
+			t.Fatal(err)
+		}
+		if (deployment.Spec.Template.Spec.ServiceAccountName == "guard-kafscale-proxy-guard") != (create == "true") {
+			t.Fatal(create, deployment.Spec.Template.Spec.ServiceAccountName)
+		}
+	}
+}
+
+func TestStandaloneGuardCollectionRequiresIsolatedNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, namespace, profile string
+		guard, shared, want      bool
+	}{
+		{"dedicated guarded namespace", "px", "hybrid-cnsa", true, false, true},
+		{"shared cluster namespace", "kafscale", "pq-strict", true, false, false},
+		{"accepted tenant namespace", "px", "pq-strict", true, true, false},
+		{"guard disabled", "px", "pq-strict", false, false, false},
+		{"no floor", "px", "", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--set", "proxy.enabled=true", "--set", "console.enabled=true", "--set", "serviceAccount.create=true", "--set", "proxy.namespace=" + tc.namespace, "--set", "proxy.security.tlsSecretRef=tls", "--set", "proxy.security.identitySecretRef=identity", "--set", "proxy.tls.pq.profile=" + tc.profile, "--set", "operator.proxyTLSFloorGuard.enabled=" + strconv.FormatBool(tc.guard), "--set", "proxy.guard.allowSharedNamespace=" + strconv.FormatBool(tc.shared), "--kube-version", "1.35.0"}
+			docs := renderConsole(t, "templates/console-deployment.yaml", args...)
+			var deployment appsv1.Deployment
+			if len(docs) != 1 {
+				t.Fatal(docs)
+			}
+			if err := yaml.Unmarshal([]byte(docs[0]), &deployment); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, env := range deployment.Spec.Template.Spec.Containers[0].Env {
+				if env.Name == "KAFSCALE_GUARD_PROXY_NAMESPACE_VERIFIED" {
+					found = true
+					if env.Value != strconv.FormatBool(tc.want) {
+						t.Fatal(env.Value, tc.want)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("namespace verification setting missing")
+			}
+		})
 	}
 }

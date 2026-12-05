@@ -74,6 +74,8 @@ spec:
               value: {{ include "kafscale.componentName" (dict "root" . "component" "proxy") | quote }}
             - name: KAFSCALE_GUARD_PROXY_INSTANCE
               value: {{ .Release.Name | quote }}
+            - name: KAFSCALE_GUARD_PROXY_NAMESPACE_VERIFIED
+              value: {{ and (dig "proxyTLSFloorGuard" "enabled" false .Values.operator) (ne (include "kafscale.proxyNamespace" .) .Release.Namespace) (not (dig "guard" "allowSharedNamespace" false .Values.proxy)) (not (empty (or .Values.proxy.tls.pq.profile .Values.proxy.tls.pq.requirePQ))) | quote }}
 {{- end }}
             - name: KAFSCALE_CONSOLE_HTTP_ADDR
               value: ":8080"

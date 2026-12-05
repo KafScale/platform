@@ -66,7 +66,7 @@ func TestRecentTLSClientsBoundedExpiresAndCounts(t *testing.T) {
 	}
 	for i := 0; i < MaxWeakTLSClients; i++ {
 		now = now.Add(time.Millisecond)
-		o.recordClient(fmt.Sprintf("10.0.%d.%d:5", i/256, i%256), "", ListenerKafka, "classical_kex", "[X25519]", false)
+		o.recordClient(fmt.Sprintf("10.0.%d.%d:5", i/256, i%256), "", ListenerKafka, "not_strict_ready", "[X25519]", false)
 	}
 	got = o.RecentClients()
 	if len(got) != MaxWeakTLSClients {
@@ -262,5 +262,50 @@ func TestLargeClientHelloSummaryDoesNotChangeStrictReadiness(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(o.weak.WithLabelValues("not_strict_ready")); got != 0 {
 		t.Fatal("offered capabilities were truncated with the summary", got)
+	}
+}
+
+func TestReadinessAndRejectionsSurviveObservationNoise(t *testing.T) {
+	o, _ := newTestObserver(t, PQPolicy{})
+	now := time.Unix(100, 0)
+	o.now = func() time.Time { return now }
+	o.recordClient("192.0.2.1", "", ListenerKafka, "not_strict_ready", "", false)
+	o.recordClient("192.0.2.2", "", ListenerKafka, "classical_kex", "", true)
+	for i := 0; i < MaxWeakTLSClients*2; i++ {
+		o.recordClient(fmt.Sprintf("2001:db8::%x", i), "", ListenerKafka, "weak_suite", "", false)
+	}
+	if len(o.clients) != MaxWeakTLSClients/4+2 || len(o.noiseIndex) != MaxWeakTLSClients/4 {
+		t.Fatal(len(o.clients), len(o.noiseIndex))
+	}
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+		found := false
+		for _, row := range o.RecentClients() {
+			found = found || row.IP == ip
+		}
+		if !found {
+			t.Fatal("noise evicted useful row", ip)
+		}
+	}
+	o.recordClient("192.0.2.3", "", ListenerKafka, "weak_suite", "", false)
+	o.recordClient("192.0.2.3", "", ListenerKafka, "weak_suite", "", true)
+	o.recordClient("192.0.2.3", "", ListenerKafka, "weak_suite", "", false)
+	for _, row := range o.RecentClients() {
+		if row.IP == "192.0.2.3" && !row.Rejected {
+			t.Fatal("accepted observation erased an earlier rejection")
+		}
+	}
+	for i := 0; i < MaxWeakTLSClients*2; i++ {
+		o.recordClient(fmt.Sprintf("2001:db8:1::%x", i), "", ListenerKafka, "not_strict_ready", "", false)
+	}
+	if len(o.clients) != MaxWeakTLSClients || len(o.noiseIndex) != 0 {
+		t.Fatal(len(o.clients), len(o.noiseIndex))
+	}
+	o.recordClient("192.0.2.4", "", ListenerKafka, "weak_suite", "", false)
+	if len(o.noiseIndex) != 0 {
+		t.Fatal("noise displaced readiness rows")
+	}
+	now = now.Add(WeakTLSClientTTL)
+	if len(o.RecentClients()) != 0 || len(o.noiseIndex) != 0 || o.noiseOrder.Len() != 0 {
+		t.Fatal("expired row retained")
 	}
 }

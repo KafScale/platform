@@ -116,7 +116,7 @@ spec:
 {{- end }}
 {{- end }}
     spec:
-{{- if .Values.console.enabled }}
+      {{- if and .Values.console.enabled .Values.rbac.create }}
       serviceAccountName: {{ include "kafscale.componentName" (dict "root" . "component" "proxy-guard") }}
 {{- end }}
 {{- if .Values.imagePullSecrets }}

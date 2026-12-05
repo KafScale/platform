@@ -18,6 +18,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -239,5 +240,85 @@ func TestGuardEmptySpecDoesNotHideAnAppliedFloorPolicy(t *testing.T) {
 		if check.Type == guardPolicyCondition && check.Summary == "No proxy TLS policy is set." {
 			t.Fatal(check)
 		}
+	}
+}
+
+func TestSharedNamespaceForgedOwnershipReceivesNoToken(t *testing.T) {
+	calls := atomic.Int32{}
+	server := newIPv4Server(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	defer server.Close()
+	for _, mode := range []string{"cluster namespace", "accepted shared namespace", "stale isolation", "unknown isolation", "standalone"} {
+		t.Run(mode, func(t *testing.T) {
+			lister := guardReplicaFixture(t, server)
+			cluster := lister.options.Clusters.(fakeLister).clusters[0]
+			switch mode {
+			case "cluster namespace":
+				cluster.Namespace = "px"
+				dep, err := lister.client.AppsV1().Deployments("px").Get(context.Background(), "demo-lfs-proxy", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dep.OwnerReferences = []metav1.OwnerReference{{APIVersion: "kafscale.io/v1", Kind: "KafscaleCluster", Name: cluster.Name, UID: cluster.UID, Controller: ptr.To(true)}}
+				if _, err := lister.client.AppsV1().Deployments("px").Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "accepted shared namespace":
+				cluster.Spec.LfsProxy.AllowSharedNamespace = true
+			case "stale isolation":
+				cluster.Generation++
+			case "unknown isolation":
+				cluster.Status.Conditions = nil
+			case "standalone":
+				lister.options = GuardClientOptions{StandaloneNamespace: "px", StandaloneDeployment: "demo-lfs-proxy", StandaloneInstance: "demo"}
+			}
+			if mode != "standalone" {
+				lister.options.Clusters = fakeLister{clusters: []kafscalev1.KafscaleCluster{cluster}}
+			}
+			result, err := lister.ListClients(context.Background())
+			if err != nil || len(result.UnavailableProxies) != 1 || calls.Load() != 0 {
+				t.Fatal(result, err, calls.Load())
+			}
+		})
+	}
+}
+
+type blockingGuardClusters struct {
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingGuardClusters) ListClusters(context.Context) ([]kafscalev1.KafscaleCluster, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.started)
+	}
+	<-b.release
+	return nil, fmt.Errorf("discovery forbidden")
+}
+
+func TestGuardCollectionSharesAndCachesFailure(t *testing.T) {
+	source := &blockingGuardClusters{started: make(chan struct{}), release: make(chan struct{})}
+	lister := guardReplicaFixture(t)
+	lister.options.Clusters = source
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { _, err := lister.ListClients(ctx); first <- err }()
+	<-source.started
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	results := make(chan error, 8)
+	for i := 0; i < cap(results); i++ {
+		go func() { _, err := lister.ListClients(context.Background()); results <- err }()
+	}
+	close(source.release)
+	for i := 0; i < cap(results); i++ {
+		if err := <-results; err == nil || err.Error() != "discovery forbidden" {
+			t.Fatal(err)
+		}
+	}
+	if _, err := lister.ListClients(context.Background()); err == nil || source.calls.Load() != 1 {
+		t.Fatal("failure was not shared and cached", source.calls.Load(), err)
 	}
 }

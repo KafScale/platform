@@ -24,10 +24,42 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
+
+const guardClientAccessCondition = "GuardClientAccessReady"
+
+func guardAccessFailure(ctx context.Context, cluster *kafscalev1.KafscaleCluster, reason string, err error) {
+	ctrl.LoggerFrom(ctx).Error(err, "guard client visibility is unavailable", "cluster", client.ObjectKeyFromObject(cluster))
+	setClusterCondition(&cluster.Status.Conditions, metav1.Condition{Type: guardClientAccessCondition, Status: metav1.ConditionFalse, ObservedGeneration: cluster.Generation, Reason: reason, Message: "Guard client access could not be configured; proxy reconciliation continues"})
+}
+
+func (r *ClusterReconciler) syncGuardClientAccess(ctx context.Context, cluster *kafscalev1.KafscaleCluster) {
+	if _, configured := guardConsoleSubject(); !configured {
+		meta.RemoveStatusCondition(&cluster.Status.Conditions, guardClientAccessCondition)
+		return
+	}
+	if err := r.reconcileGuardClientAccess(ctx, cluster); err != nil {
+		guardAccessFailure(ctx, cluster, "ProvisioningFailed", err)
+		return
+	}
+	if condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition); condition != nil && condition.Reason == "CleanupFailed" {
+		return
+	}
+	setClusterCondition(&cluster.Status.Conditions, metav1.Condition{Type: guardClientAccessCondition, Status: metav1.ConditionTrue, ObservedGeneration: cluster.Generation, Reason: "AccessConfigured", Message: "Guard client access is configured"})
+}
+
+func (r *ClusterReconciler) cleanupGuardClientAccess(ctx context.Context, cluster *kafscalev1.KafscaleCluster, keep string) {
+	if err := r.removeGuardAccessOutside(ctx, cluster, keep); err != nil {
+		guardAccessFailure(ctx, cluster, "CleanupFailed", err)
+	} else if condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition); condition != nil && condition.Reason == "CleanupFailed" {
+		meta.RemoveStatusCondition(&cluster.Status.Conditions, guardClientAccessCondition)
+	}
+}
 
 func proxyGuardAccount(cluster *kafscalev1.KafscaleCluster) string {
 	return shortenWithHash("", lfsProxyName(cluster), "-guard", 63)
