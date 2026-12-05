@@ -282,3 +282,52 @@ func TestResourceOnlyRemovalConsumesDowngradeConsent(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardOffReconcileDoesNotRewriteConsent(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		name := "proxy-enabled"
+		if disabled {
+			name = "proxy-disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			t.Setenv(proxyTLSGuardEnv, "false")
+			cluster, ns := gateCluster("px")
+			cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+			_, _, r := plainReconciler(t, cluster, nil, ns)
+			if err := r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}); err != nil {
+				t.Fatal(err)
+			}
+			reconcile := func() error { return r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}) }
+			if disabled {
+				cluster.Spec.LfsProxy.Enabled = false
+				reconcile = func() error { return r.deleteLfsProxyResources(ctx, cluster) }
+				if err := reconcile(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writes := 0
+			wrapReconciler(t, r, &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if floor, ok := obj.(*unstructured.Unstructured); ok && floor.GetKind() == proxyTLSFloorGVK.Kind {
+					writes++
+				}
+				return c.Update(ctx, obj, opts...)
+			}})
+			for range 2 {
+				if err := reconcile(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if writes != 0 {
+				t.Fatalf("guard-off reconciles rewrote the floor %d times", writes)
+			}
+			floor, err := r.loadProxyTLSFloor(ctx, cluster)
+			if err != nil || floor == nil {
+				t.Fatal("missing floor", err)
+			}
+			if floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] != "" {
+				t.Fatal("guard-off reconcile left pending consent")
+			}
+		})
+	}
+}
