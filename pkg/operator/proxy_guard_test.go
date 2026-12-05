@@ -18,6 +18,7 @@ package operator
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -54,6 +55,9 @@ func guardScheme(t *testing.T) *runtime.Scheme {
 
 func guardReconciler(t *testing.T, cluster *kafscalev1.KafscaleCluster, funcs *interceptor.Funcs, objs ...client.Object) (client.Client, *events.FakeRecorder, *ClusterReconciler) {
 	t.Helper()
+	if strings.TrimSpace(os.Getenv(proxyOperatorReleaseEnv)) == "" {
+		t.Setenv(proxyOperatorReleaseEnv, "test-release")
+	}
 	scheme := guardScheme(t)
 	acl := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: cluster.Namespace}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}
 	all := append([]client.Object{cluster.DeepCopy(), acl}, objs...)

@@ -18,6 +18,7 @@ package operator
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -47,6 +48,9 @@ func newDowngradeFlow(t *testing.T, c client.Client, r *ClusterReconciler) *down
 	t.Helper()
 	t.Setenv(proxyTLSGuardEnv, "true")
 	t.Setenv(proxyOperatorNamespaceEnvKey, historyNamespace)
+	if strings.TrimSpace(os.Getenv(proxyOperatorReleaseEnv)) == "" {
+		t.Setenv(proxyOperatorReleaseEnv, "test-release")
+	}
 	cluster := dedicated("demo", "tenant", "px")
 	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileStrict, RequirePQ: true}
 	objs := []client.Object{
@@ -328,9 +332,9 @@ func TestAnUntrustedDowngradeWithoutARecorder(t *testing.T) {
 	cluster.Status.Conditions = []metav1.Condition{{Type: brokerNamespaceCondition, Status: metav1.ConditionFalse, Reason: brokerNamespaceRiskReason}}
 	r := &ClusterReconciler{}
 	held := authn.PQPolicy{Profile: authn.TLSProfileStrict}
-	r.reportProxyTLSEvents(context.Background(), cluster, nil, "", held, true, controllerutil.OperationResultNone)
+	r.reportProxyTLSEvents(context.Background(), cluster, nil, "", held, lfsProxyImage, true, controllerutil.OperationResultNone)
 	r.setProxyTLSDowngradeCondition(cluster, proxyTLSDecision{policy: held, blocked: true})
-	if condition := conditionOf(cluster, proxyTLSDowngradeBlockedCondition); condition == nil || !strings.Contains(condition.Message, `keeps profile "pq-strict"`) {
+	if condition := conditionOf(cluster, proxyTLSDowngradeBlockedCondition); condition == nil || !strings.Contains(condition.Message, `spec.proxy.tls.pq.profile "" (applied "pq-strict")`) {
 		t.Fatal(condition)
 	}
 }
@@ -402,6 +406,7 @@ func TestAnUntrustedAllowDowngradeKeepsTheImageTheServiceAndTheFloors(t *testing
 	if err := r.removeFloorsOutside(ctx, cluster, "elsewhere"); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
+	wrapReconciler(t, r, failOn(boom, "get", "Unstructured"))
 	if err := r.deleteProxyService(ctx, cluster, lfsProxyName(cluster)); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
@@ -447,8 +452,8 @@ func TestDowngradeTrustNeedsAnArmedFloor(t *testing.T) {
 	}
 	moved := cluster.DeepCopy()
 	moved.Spec.LfsProxy.Namespace = "new"
-	if armed, _ := r.downgradeArmed(ctx, moved); !armed {
-		t.Fatal("after a move the old floor carries the state until the new floor is written")
+	if armed, _ := r.downgradeArmed(ctx, moved); armed {
+		t.Fatal("a missing own floor is not armed, even when another floor of the cluster is")
 	}
 	cluster.Spec.Proxy.TLS.PQ.Profile = "bogus"
 	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
@@ -459,7 +464,7 @@ func TestDowngradeTrustNeedsAnArmedFloor(t *testing.T) {
 	lists := 0
 	wrapReconciler(t, r, &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 		if _, ok := list.(*unstructured.UnstructuredList); ok {
-			if lists++; lists == 3 {
+			if lists++; lists == 2 {
 				return boom
 			}
 		}
@@ -467,5 +472,125 @@ func TestDowngradeTrustNeedsAnArmedFloor(t *testing.T) {
 	}})
 	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); !errors.Is(err, boom) {
 		t.Fatal("a floor read error after the policy is resolved surfaces", err)
+	}
+}
+
+func TestAForeignFloorDoesNotArmADowngrade(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(proxyTLSGuardEnv, "true")
+	t.Setenv(proxyOperatorReleaseEnv, "default.kafscale")
+	cluster, ns := gateCluster("px")
+	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileStrict, AllowDowngrade: true}
+	c, _, r := plainReconciler(t, cluster, nil, ns)
+
+	plant := func(name, image string, release bool) *unstructured.Unstructured {
+		t.Helper()
+		floor := newProxyTLSFloor(cluster)
+		if name != "" {
+			floor.SetName(name)
+		}
+		fillProxyTLSFloor(floor, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}, image)
+		markDowngradeArmed(floor, true)
+		if !release {
+			labels := floor.GetLabels()
+			delete(labels, proxyOperatorReleaseLabel)
+			floor.SetLabels(labels)
+		}
+		if err := c.Create(ctx, floor); err != nil {
+			t.Fatal(err)
+		}
+		return floor
+	}
+
+	foreign := plant("px.tenant.demo.foreign", "registry.example/other:1", false)
+	if armed, err := r.downgradeArmed(ctx, cluster); err != nil || armed {
+		t.Fatal("a foreign armed floor does not arm the cluster when the own floor is missing", armed, err)
+	}
+	if trusted, _ := r.downgradeTrusted(ctx, cluster); trusted {
+		t.Fatal("a planted floor must not make a downgrade trusted")
+	}
+	policy, image, err := r.proxyTLSFloorPolicy(ctx, cluster)
+	if err != nil || policy != (authn.PQPolicy{}) || image != "" {
+		t.Fatal("a floor without the release label is ignored for policy and image", policy, image, err)
+	}
+	if err := c.Delete(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+
+	own := plant("", "registry.example/other:1", false)
+	if armed, err := r.downgradeArmed(ctx, cluster); err != nil || armed {
+		t.Fatal("the own floor without the release label is not armed", armed, err)
+	}
+	policy, image, err = r.proxyTLSFloorPolicy(ctx, cluster)
+	if err != nil || policy != (authn.PQPolicy{}) || image != "" {
+		t.Fatal("the own floor without the release label is ignored for policy and image", policy, image, err)
+	}
+	if err := c.Delete(ctx, own); err != nil {
+		t.Fatal(err)
+	}
+
+	labelled := plant("px.tenant.demo.foreign", "registry.example/other:1", true)
+	if armed, err := r.downgradeArmed(ctx, cluster); err != nil || armed {
+		t.Fatal("another release floor does not arm the cluster when the own floor is missing", armed, err)
+	}
+	policy, image, err = r.proxyTLSFloorPolicy(ctx, cluster)
+	if err != nil || policy.Profile != authn.TLSProfileHybridCNSA || image != "" {
+		t.Fatal("a release floor that is not the own floor may hold the policy, not the image", policy, image, err)
+	}
+	if err := c.Delete(ctx, labelled); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, true); err != nil {
+		t.Fatal(err)
+	}
+	if armed, err := r.downgradeArmed(ctx, cluster); err != nil || !armed {
+		t.Fatal("the own release floor can be armed", armed, err)
+	}
+	t.Setenv(proxyOperatorReleaseEnv, "")
+	unlabelled := newProxyTLSFloorIn("other", cluster)
+	if !operatorReleaseFloor(unlabelled) {
+		t.Fatal("without a release env the operator cannot tell floors apart")
+	}
+}
+
+func TestHeldProxyTLSChangesNamesTheFields(t *testing.T) {
+	t.Setenv(proxyTLSGuardEnv, "true")
+	cluster := dedicated("demo", "tenant", "px")
+	applied := authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}
+	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileHybridCNSA}
+	cluster.Spec.LfsProxy.Image = "registry.example/other:1"
+	got := heldProxyTLSChanges(cluster, applied, lfsProxyImage)
+	for _, want := range []string{
+		`spec.proxy.tls.pq.profile "hybrid-cnsa" (applied "pq-strict")`,
+		`spec.proxy.tls.pq.requirePQ false (applied true)`,
+		`spec.lfsProxy.image "registry.example/other:1" (applied "` + lfsProxyImage + `")`,
+		"differ from what is applied",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatal(got, "missing", want)
+		}
+	}
+	if strings.Contains(strings.ToLower(got), "secret") {
+		t.Fatal("the message must not name secrets", got)
+	}
+	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: applied.Profile, RequirePQ: true}
+	cluster.Spec.LfsProxy.Image = lfsProxyImage
+	if got := heldProxyTLSChanges(cluster, applied, lfsProxyImage); got != "the spec is weaker than the applied proxy TLS policy" {
+		t.Fatal(got)
+	}
+
+	cluster.Spec.LfsProxy.Image = "registry.example/other:1"
+	r := &ClusterReconciler{}
+	r.setProxyTLSDowngradeCondition(cluster, proxyTLSDecision{policy: applied, image: lfsProxyImage, imageBlocked: true})
+	condition := conditionOf(cluster, proxyTLSDowngradeBlockedCondition)
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != proxyTLSDowngradeBlockedReason {
+		t.Fatal(condition)
+	}
+	if !strings.Contains(condition.Message, `spec.lfsProxy.image "registry.example/other:1" (applied "`+lfsProxyImage+`")`) || !strings.Contains(condition.Message, "changes others wrote") {
+		t.Fatal("a held image change must be visible before an admin sets allowDowngrade", condition.Message)
+	}
+	if strings.Contains(condition.Message, "spec.proxy.tls.pq.profile") || strings.Contains(strings.ToLower(condition.Message), "secret") {
+		t.Fatal("the message must list only the fields that differ, and never secrets", condition.Message)
 	}
 }

@@ -280,6 +280,9 @@ func (r *ClusterReconciler) proxyTLSFloorPolicy(ctx context.Context, cluster *ka
 	var best authn.PQPolicy
 	var image string
 	for _, floor := range floors {
+		if !operatorReleaseFloor(floor) {
+			continue
+		}
 		policy, err := proxyTLSFloorSpecPolicy(floor)
 		if err != nil {
 			return authn.PQPolicy{}, "", err
@@ -460,20 +463,20 @@ func lfsProxySecretNames(cluster *kafscalev1.KafscaleCluster) []string {
 	return names
 }
 
+func operatorReleaseFloor(floor *unstructured.Unstructured) bool {
+	release := strings.TrimSpace(os.Getenv(proxyOperatorReleaseEnv))
+	if release == "" {
+		return true
+	}
+	return floor.GetLabels()[proxyOperatorReleaseLabel] == release
+}
+
 func (r *ClusterReconciler) downgradeArmed(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (bool, error) {
-	floors, err := r.clusterFloors(ctx, cluster)
-	if err != nil {
+	floor, err := r.loadProxyTLSFloor(ctx, cluster)
+	if err != nil || floor == nil {
 		return false, err
 	}
-	other := false
-	for _, floor := range floors {
-		armed := floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] == "true"
-		if floor.GetName() == proxyTLSFloorName(cluster) {
-			return armed, nil
-		}
-		other = other || armed
-	}
-	return other, nil
+	return operatorReleaseFloor(floor) && floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] == "true", nil
 }
 
 func downgradeTrustedWith(cluster *kafscalev1.KafscaleCluster, armed bool) bool {
@@ -511,11 +514,11 @@ func (r *ClusterReconciler) resolveProxyTLSPolicy(ctx context.Context, cluster *
 	return spec, false, true, nil
 }
 
-func (r *ClusterReconciler) reportProxyTLSEvents(ctx context.Context, cluster *kafscalev1.KafscaleCluster, beforeEnv []corev1.EnvVar, beforeAnn string, applied authn.PQPolicy, blocked bool, result controllerutil.OperationResult) {
+func (r *ClusterReconciler) reportProxyTLSEvents(ctx context.Context, cluster *kafscalev1.KafscaleCluster, beforeEnv []corev1.EnvVar, beforeAnn string, applied authn.PQPolicy, appliedImage string, blocked bool, result controllerutil.OperationResult) {
 	logger := ctrl.LoggerFrom(ctx).WithValues("cluster", cluster.Name, "profile", applied.Profile, "require_pq", applied.RequirePQ)
 	if blocked {
 		if cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
-			message := heldDowngradeMessage(cluster, applied)
+			message := heldDowngradeMessage(cluster, applied, appliedImage)
 			logger.Info("WARNING: proxy TLS downgrade held back: " + message)
 			if r.Recorder != nil {
 				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, proxyTLSDowngradeBlockedReason, "Blocked", "%s", message)
@@ -555,11 +558,10 @@ func (r *ClusterReconciler) setProxyTLSDowngradeCondition(cluster *kafscalev1.Ka
 	}
 	switch {
 	case blocked && cluster.Spec.Proxy.TLS.PQ.AllowDowngrade:
-		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, proxyTLSDowngradeBlockedReason, heldDowngradeMessage(cluster, applied)
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, proxyTLSDowngradeBlockedReason, heldDowngradeMessage(cluster, applied, decision.image)
 	case blocked:
-		condition.Status = metav1.ConditionTrue
-		condition.Reason = proxyTLSDowngradeBlockedReason
-		condition.Message = fmt.Sprintf("spec.proxy.tls.pq or spec.lfsProxy.image is weaker than the last applied policy (profile %q require_pq=%t, image %q); set allowDowngrade to apply it", applied.Profile, applied.RequirePQ, decision.image)
+		condition.Status, condition.Reason = metav1.ConditionTrue, proxyTLSDowngradeBlockedReason
+		condition.Message = fmt.Sprintf("%s; set allowDowngrade to apply them, which applies every held change in the spec, including changes others wrote", heldProxyTLSChanges(cluster, applied, decision.image))
 	case cluster.Spec.Proxy.TLS.PQ.AllowDowngrade:
 		condition.Status, condition.Reason = metav1.ConditionFalse, proxyTLSAllowLeftOnReason
 		condition.Message = fmt.Sprintf("proxy TLS policy is profile %q require_pq=%t, and spec.proxy.tls.pq.allowDowngrade is still true; set it back to false", applied.Profile, applied.RequirePQ)
@@ -571,13 +573,31 @@ func (r *ClusterReconciler) setProxyTLSDowngradeCondition(cluster *kafscalev1.Ka
 	meta.SetStatusCondition(&cluster.Status.Conditions, condition)
 }
 
-func heldDowngradeMessage(cluster *kafscalev1.KafscaleCluster, applied authn.PQPolicy) string {
-	pq := cluster.Spec.Proxy.TLS.PQ
-	head := fmt.Sprintf("spec.proxy.tls.pq (profile %q require_pq=%t) or spec.lfsProxy.image %q is weaker than the applied policy, so the operator keeps profile %q require_pq=%t", pq.Profile, pq.RequirePQ, lfsProxyImageFor(cluster), applied.Profile, applied.RequirePQ)
+func heldDowngradeMessage(cluster *kafscalev1.KafscaleCluster, applied authn.PQPolicy, appliedImage string) string {
+	head := heldProxyTLSChanges(cluster, applied, appliedImage)
 	if reason, distrusted := downgradeDistrust(cluster); distrusted {
 		return fmt.Sprintf("%s: %s is not True (%s), so a subject that is not a cluster admin may have written it. A cluster admin must remove that access and rotate the forwarding key if asked, then set allowDowngrade to false, wait until this message changes, check the spec and set allowDowngrade to true again", head, brokerNamespaceCondition, reason)
 	}
 	return fmt.Sprintf("%s: the operator has not seen allowDowngrade false since the guard was enabled, since the last change it allowed, or since %s was last not True. A cluster admin must set allowDowngrade to false, wait until this message changes, check the spec and set allowDowngrade to true again", head, brokerNamespaceCondition)
+}
+
+func heldProxyTLSChanges(cluster *kafscalev1.KafscaleCluster, applied authn.PQPolicy, appliedImage string) string {
+	var changes []string
+	pq := cluster.Spec.Proxy.TLS.PQ
+	if pq.Profile != applied.Profile {
+		changes = append(changes, fmt.Sprintf("spec.proxy.tls.pq.profile %q (applied %q)", pq.Profile, applied.Profile))
+	}
+	if pq.RequirePQ != applied.RequirePQ {
+		changes = append(changes, fmt.Sprintf("spec.proxy.tls.pq.requirePQ %t (applied %t)", pq.RequirePQ, applied.RequirePQ))
+	}
+	want := lfsProxyImageFor(cluster)
+	if appliedImage != "" && want != appliedImage {
+		changes = append(changes, fmt.Sprintf("spec.lfsProxy.image %q (applied %q)", want, appliedImage))
+	}
+	if len(changes) == 0 {
+		return "the spec is weaker than the applied proxy TLS policy"
+	}
+	return strings.Join(changes, ", ") + " differ from what is applied"
 }
 
 func holdBackProxyTLSCondition(cluster *kafscalev1.KafscaleCluster) {
@@ -657,7 +677,7 @@ func stampProxyTLS(deploy *appsv1.Deployment, applied authn.PQPolicy, lfsHTTP bo
 func (r *ClusterReconciler) recordProxyTLS(ctx context.Context, cluster *kafscalev1.KafscaleCluster, liveEnv []corev1.EnvVar, liveAnn string, decision proxyTLSDecision, result controllerutil.OperationResult) {
 	previous := meta.FindStatusCondition(cluster.Status.Conditions, proxyTLSDowngradeBlockedCondition)
 	newlyBlocked := (decision.blocked || decision.imageBlocked) && (previous == nil || previous.Status != metav1.ConditionTrue)
-	r.reportProxyTLSEvents(ctx, cluster, liveEnv, liveAnn, decision.policy, decision.blocked && newlyBlocked, result)
+	r.reportProxyTLSEvents(ctx, cluster, liveEnv, liveAnn, decision.policy, decision.image, decision.blocked && newlyBlocked, result)
 	r.reportProxyImageEvents(ctx, cluster, decision, newlyBlocked)
 	r.setProxyTLSDowngradeCondition(cluster, decision)
 }
