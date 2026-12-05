@@ -81,10 +81,10 @@ func (o *TLSObserver) recordClient(remote, subject, listener, reason, groups str
 		client = WeakTLSClient{IP: ip, Listener: listener, Reason: reason, FirstSeen: now}
 	}
 	if len(subject) > 512 {
-		subject = subject[:512]
+		subject = strings.Clone(subject[:512])
 	}
 	if len(groups) > 2048 {
-		groups = groups[:2048]
+		groups = strings.Clone(groups[:2048])
 	}
 	o.clientOrder.MoveToBack(o.clientIndex[key])
 	client.Subject, client.Groups, client.Rejected = subject, groups, rejected

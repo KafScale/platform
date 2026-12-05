@@ -20,6 +20,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"strings"
 	"testing"
 	"time"
@@ -236,5 +237,30 @@ func TestTLSClientMetadataIsBoundedAndDeterministic(t *testing.T) {
 	snapshot := o.ClientSnapshot()
 	if !snapshot.Rejecting || snapshot.Profile != TLSProfileStrict || len(snapshot.Clients) != 2 || snapshot.Clients[0].IP != "192.0.2.1" || len(snapshot.Clients[0].Subject) != 512 || len(snapshot.Clients[0].Groups) != 2048 {
 		t.Fatal(snapshot)
+	}
+}
+
+func TestLargeClientHelloSummaryDoesNotChangeStrictReadiness(t *testing.T) {
+	o, _ := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
+	groups := make([]tls.CurveID, 129)
+	for i := range groups {
+		groups[i] = tls.SecP384r1MLKEM1024
+	}
+	groups[len(groups)-1] = tls.MLKEM1024
+	config := &tls.Config{}
+	o.Configure(config, ListenerKafka)
+	selected, err := config.GetConfigForClient(&tls.ClientHelloInfo{SupportedCurves: groups, SupportedVersions: []uint16{tls.VersionTLS13}})
+	if err != nil || selected == nil {
+		t.Fatal("a strict-capable client was rejected because telemetry was truncated", err)
+	}
+	if err := selected.VerifyConnection(tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.MLKEM1024, CipherSuite: tls.TLS_AES_256_GCM_SHA384}); err != nil {
+		t.Fatal(err)
+	}
+	summary := clientGroupSummary(groups)
+	if len(summary) > 2048 || strings.Contains(summary, " MLKEM1024") {
+		t.Fatal("unbounded ClientHello telemetry")
+	}
+	if got := testutil.ToFloat64(o.weak.WithLabelValues("not_strict_ready")); got != 0 {
+		t.Fatal("offered capabilities were truncated with the summary", got)
 	}
 }

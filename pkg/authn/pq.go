@@ -231,7 +231,7 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 	}
 	configure(config, "", "", true, verify)
 	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-		remote, groups := remoteAddr(hello.Conn), fmt.Sprint(hello.SupportedCurves)
+		remote, groups := remoteAddr(hello.Conn), clientGroupSummary(hello.SupportedCurves)
 		if o.rejecting && (!slices.Contains(hello.SupportedVersions, tls.VersionTLS13) || !slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts)) {
 			_ = o.reject(listener, remote, slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), groups)
 			return nil, nil
@@ -301,6 +301,11 @@ func (o *TLSObserver) ConsumeRejection(remote string) bool {
 	seen, ok := o.pending[remote]
 	o.removePending(remote)
 	return ok && o.now().Sub(seen) < pendingRejectionTTL
+}
+
+func clientGroupSummary(groups []tls.CurveID) string {
+	summary := fmt.Sprint(groups[:min(len(groups), 128)])
+	return strings.Clone(summary[:min(len(summary), 2048)])
 }
 
 func remoteAddr(conn net.Conn) string {
