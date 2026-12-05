@@ -17,6 +17,8 @@ package authn
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -145,5 +147,94 @@ func TestWarningFloodHasGlobalBudgetAndSummary(t *testing.T) {
 	_ = o.reject(ListenerKafka, "192.0.2.1:9092", false, "[X25519]")
 	if !strings.Contains(logs.String(), "suppressed=9936") {
 		t.Fatal("missing aggregate suppression summary")
+	}
+}
+
+func TestTLSConfigSelectionPreservesVerification(t *testing.T) {
+	for _, selected := range []bool{false, true} {
+		t.Run(fmt.Sprint(selected), func(t *testing.T) {
+			o, _ := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
+			primaryCalls, selectedCalls := 0, 0
+			original := &tls.Config{VerifyConnection: func(tls.ConnectionState) error { primaryCalls++; return nil }, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				if !selected {
+					return nil, nil
+				}
+				return &tls.Config{VerifyConnection: func(tls.ConnectionState) error { selectedCalls++; return nil }}, nil
+			}}
+			o.Configure(original, ListenerKafka)
+			config, err := original.GetConfigForClient(&tls.ClientHelloInfo{SupportedCurves: []tls.CurveID{tls.MLKEM1024}, SupportedVersions: []uint16{tls.VersionTLS13}})
+			if err != nil || config == nil || config.GetConfigForClient != nil || len(config.CurvePreferences) != 1 || config.CurvePreferences[0] != tls.MLKEM1024 {
+				t.Fatal(config, err)
+			}
+			if err := config.VerifyConnection(tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.MLKEM1024, CipherSuite: tls.TLS_AES_256_GCM_SHA384}); err != nil {
+				t.Fatal(err)
+			}
+			if selected && (selectedCalls != 1 || primaryCalls != 0) || !selected && (primaryCalls != 1 || selectedCalls != 0) {
+				t.Fatal("wrong authentication verifier", primaryCalls, selectedCalls)
+			}
+		})
+	}
+	o, _ := newTestObserver(t, PQPolicy{})
+	denied := errors.New("certificate selection denied")
+	config := &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, denied }}
+	o.Configure(config, ListenerKafka)
+	if selected, err := config.GetConfigForClient(&tls.ClientHelloInfo{}); !errors.Is(err, denied) || selected != nil {
+		t.Fatal("certificate selection error was lost", selected, err)
+	}
+}
+
+func TestRepeatedRejectionRefreshesTheAddressExpiry(t *testing.T) {
+	o, _ := newTestObserver(t, PQPolicy{})
+	now := time.Now()
+	o.now = func() time.Time { return now }
+	_ = o.reject(ListenerKafka, "192.0.2.1:1", false, "[X25519]")
+	now = now.Add(time.Second)
+	_ = o.reject(ListenerKafka, "192.0.2.2:1", false, "[X25519]")
+	now = now.Add(8 * time.Second)
+	_ = o.reject(ListenerKafka, "192.0.2.1:1", false, "[X25519]")
+	now = now.Add(3 * time.Second)
+	_ = o.reject(ListenerKafka, "192.0.2.3:1", false, "[X25519]")
+	if !o.ConsumeRejection("192.0.2.1:1") || o.ConsumeRejection("192.0.2.2:1") {
+		t.Fatal("refreshed and expired addresses were not distinguished")
+	}
+}
+
+func TestMLDSAPeerStillReportsAClassicalIssuer(t *testing.T) {
+	o, logs := newTestObserver(t, PQPolicy{})
+	cert := mldsaCertificate(t)
+	cert.SignatureAlgorithm = x509.ECDSAWithSHA384
+	o.Observe(tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.MLKEM1024, CipherSuite: tls.TLS_AES_256_GCM_SHA384, PeerCertificates: []*x509.Certificate{cert}}, ListenerKafka)
+	if !strings.Contains(logs.String(), "classical_issuer_signature") {
+		t.Fatal(logs.String())
+	}
+}
+
+func TestLogLimiterDoesNotEvictLiveKeysToAdmitAFlood(t *testing.T) {
+	o, _ := newTestObserver(t, PQPolicy{})
+	now := time.Now()
+	o.limiter.now = func() time.Time { return now }
+	for i := 0; i < 4096; i++ {
+		if ok, _ := o.limiter.allow(fmt.Sprintf("key-%d", i)); !ok {
+			t.Fatal(i)
+		}
+	}
+	if ok, _ := o.limiter.allow("new-key"); ok || len(o.limiter.last) != 4096 {
+		t.Fatal("live keys were evicted under pressure")
+	}
+	if ok, _ := o.limiter.allow("key-0"); ok {
+		t.Fatal("the first live key lost its rate limit")
+	}
+}
+
+func TestTLSClientMetadataIsBoundedAndDeterministic(t *testing.T) {
+	o, _ := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
+	now := time.Now()
+	o.now = func() time.Time { return now }
+	o.recordClient("invalid-address", "private", ListenerKafka, "classical_cert", "", false)
+	o.recordClient("192.0.2.1", strings.Repeat("s", 1024), ListenerKafka, "classical_cert", strings.Repeat("g", 4096), false)
+	o.recordClient("192.0.2.2:1", "", ListenerKafka, "classical_cert", "", false)
+	snapshot := o.ClientSnapshot()
+	if !snapshot.Rejecting || snapshot.Profile != TLSProfileStrict || len(snapshot.Clients) != 2 || snapshot.Clients[0].IP != "192.0.2.1" || len(snapshot.Clients[0].Subject) != 512 || len(snapshot.Clients[0].Groups) != 2048 {
+		t.Fatal(snapshot)
 	}
 }

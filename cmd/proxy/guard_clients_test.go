@@ -31,6 +31,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 )
 
 type guardReviewFunc func(context.Context, *authenticationv1.TokenReview, metav1.CreateOptions) (*authenticationv1.TokenReview, error)
@@ -139,5 +140,100 @@ func TestGuardTokenReviewBudgetIsBounded(t *testing.T) {
 	_ = h.authorize(r)
 	if calls != 65 {
 		t.Fatal("review budget did not recover", calls)
+	}
+}
+
+func TestGuardHandlerConfigurationFailsClosed(t *testing.T) {
+	t.Setenv(authn.GuardConsoleUserEnv, "console")
+	for _, tc := range []struct {
+		name, host  string
+		fail, ready bool
+	}{
+		{name: "outside Kubernetes", fail: true},
+		{name: "invalid API endpoint", host: "://invalid"},
+		{name: "configured reviewer", host: "https://127.0.0.1", ready: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newGuardClientsHandler(nil, func() (*rest.Config, error) {
+				if tc.fail {
+					return nil, errors.New("no cluster config")
+				}
+				return &rest.Config{Host: tc.host}, nil
+			})
+			if (h.reviewer != nil) != tc.ready || h.allowed != "console" {
+				t.Fatal("wrong authentication configuration", h.reviewer, h.allowed)
+			}
+		})
+	}
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	handler := proxyGuardClientsHandler(nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/tls/clients", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatal(w.Code)
+	}
+}
+
+func TestGuardHandlerMethodsAndUnavailableObserver(t *testing.T) {
+	h := &guardClientsHandler{allowed: "console", now: time.Now, cache: map[[32]byte]guardTokenResult{}, slots: make(chan struct{}, 1), reviewer: guardReviewFunc(func(context.Context, *authenticationv1.TokenReview, metav1.CreateOptions) (*authenticationv1.TokenReview, error) {
+		return &authenticationv1.TokenReview{Status: authenticationv1.TokenReviewStatus{Authenticated: true, Audiences: []string{authn.GuardAudience}, User: authenticationv1.UserInfo{Username: "console"}}}, nil
+	})}
+	for _, tc := range []struct {
+		method string
+		code   int
+	}{{"POST", http.StatusMethodNotAllowed}, {"GET", http.StatusServiceUnavailable}} {
+		r := httptest.NewRequest(tc.method, "/tls/clients", nil)
+		r.Header.Set("Authorization", "Bearer token")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.code {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	h.slots <- struct{}{}
+	r := httptest.NewRequest("GET", "/tls/clients", nil)
+	r.Header.Set("Authorization", "Bearer busy-token")
+	if code := h.authorize(r); code != http.StatusServiceUnavailable {
+		t.Fatal(code)
+	}
+	h.reviewer = nil
+	if code := h.authorize(r); code != http.StatusServiceUnavailable {
+		t.Fatal(code)
+	}
+}
+
+func TestGuardTokenCacheIsBoundedAndRejectsMalformedExpiry(t *testing.T) {
+	now := time.Now()
+	calls := 0
+	h := &guardClientsHandler{allowed: "console", now: func() time.Time { return now }, cache: map[[32]byte]guardTokenResult{}, slots: make(chan struct{}, 1), reviewer: guardReviewFunc(func(context.Context, *authenticationv1.TokenReview, metav1.CreateOptions) (*authenticationv1.TokenReview, error) {
+		calls++
+		return &authenticationv1.TokenReview{}, nil
+	})}
+	payload, _ := json.Marshal(map[string]any{"exp": now.Add(time.Hour).Unix()})
+	for window := 0; window < 3; window++ {
+		for i := 0; i < 64; i++ {
+			token := fmt.Sprintf("header.%s.signature-%d-%d", base64.RawURLEncoding.EncodeToString(payload), window, i)
+			r := httptest.NewRequest("GET", "/tls/clients", nil)
+			r.Header.Set("Authorization", "Bearer "+token)
+			if code := h.authorize(r); code != http.StatusUnauthorized {
+				t.Fatal(code)
+			}
+		}
+		now = now.Add(time.Minute)
+	}
+	if len(h.cache) != 128 {
+		t.Fatal("cache is not bounded", len(h.cache))
+	}
+	for _, token := range []string{"header.%.signature", "header.e30.signature"} {
+		before := calls
+		for i := 0; i < 2; i++ {
+			r := httptest.NewRequest("GET", "/tls/clients", nil)
+			r.Header.Set("Authorization", "Bearer "+token)
+			_ = h.authorize(r)
+		}
+		if calls != before+2 {
+			t.Fatal("malformed expiry was cached", token, calls-before)
+		}
 	}
 }

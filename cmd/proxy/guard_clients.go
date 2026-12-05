@@ -54,8 +54,12 @@ type guardClientsHandler struct {
 }
 
 func proxyGuardClientsHandler(observer *authn.TLSObserver) http.Handler {
+	return newGuardClientsHandler(observer, rest.InClusterConfig)
+}
+
+func newGuardClientsHandler(observer *authn.TLSObserver, loadConfig func() (*rest.Config, error)) *guardClientsHandler {
 	h := &guardClientsHandler{observer: observer, allowed: os.Getenv(authn.GuardConsoleUserEnv), now: time.Now, cache: map[[sha256.Size]byte]guardTokenResult{}, slots: make(chan struct{}, 4)}
-	config, err := rest.InClusterConfig()
+	config, err := loadConfig()
 	if err == nil {
 		config.Timeout = 2 * time.Second
 		client, err := authenticationclient.NewForConfig(config)

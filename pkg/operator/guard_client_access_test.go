@@ -17,12 +17,15 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestGuardClientAccessStaysInManagedProxyNamespace(t *testing.T) {
@@ -73,4 +76,52 @@ func TestGuardClientAccessStaysInManagedProxyNamespace(t *testing.T) {
 	if err := c.List(ctx, &reviews); err != nil || len(reviews.Items) != 0 {
 		t.Fatal(reviews, err)
 	}
+}
+
+func TestGuardClientAccessFailuresPropagate(t *testing.T) {
+	t.Setenv(authn.GuardConsoleUserEnv, "system:serviceaccount:release:console")
+	t.Setenv("KAFSCALE_GUARD_READER_ROLE", "console-reader")
+	t.Setenv("KAFSCALE_GUARD_REVIEW_ROLE", "proxy-reviewer")
+	boom := errors.New("authorization denied")
+	cluster := dedicated("demo", "tenant", "px")
+	t.Run("provisioning denied", func(t *testing.T) {
+		_, _, r := plainReconciler(t, cluster, &interceptor.Funcs{Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { return boom }})
+		if err := r.reconcileGuardClientAccess(context.Background(), cluster); !errors.Is(err, boom) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("foreign service account", func(t *testing.T) {
+		foreign := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: proxyGuardAccount(cluster), Namespace: "px"}}
+		_, _, r := plainReconciler(t, cluster, nil, foreign)
+		var foreignErr *foreignProxyObjectError
+		if err := r.reconcileGuardClientAccess(context.Background(), cluster); !errors.As(err, &foreignErr) {
+			t.Fatal("foreign service account was adopted", err)
+		}
+	})
+	t.Run("cleanup list denied", func(t *testing.T) {
+		_, _, r := plainReconciler(t, cluster, &interceptor.Funcs{List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return boom }})
+		if err := r.removeProxyOutside(context.Background(), cluster, "px-new"); !errors.Is(err, boom) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("cleanup delete denied", func(t *testing.T) {
+		fail := false
+		c, _, r := plainReconciler(t, cluster, &interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if fail {
+				return boom
+			}
+			return c.Delete(ctx, obj, opts...)
+		}})
+		if err := r.reconcileGuardClientAccess(context.Background(), cluster); err != nil {
+			t.Fatal(err)
+		}
+		fail = true
+		if err := r.removeGuardAccessOutside(context.Background(), cluster, ""); !errors.Is(err, boom) {
+			t.Fatal(err)
+		}
+		var bindings rbacv1.RoleBindingList
+		if err := c.List(context.Background(), &bindings); err != nil || len(bindings.Items) != 1 {
+			t.Fatal("cleanup continued after denied deletion", bindings, err)
+		}
+	})
 }
