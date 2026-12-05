@@ -65,6 +65,18 @@ spec:
 {{ toYaml . | indent 12 }}
 {{- end }}
           env:
+            - name: KAFSCALE_GUARD_TOKEN_FILE
+              value: /var/run/secrets/kafscale-guard/token
+{{- if .Values.proxy.enabled }}
+            - name: KAFSCALE_GUARD_PROXY_NAMESPACE
+              value: {{ include "kafscale.proxyNamespace" . | quote }}
+            - name: KAFSCALE_GUARD_PROXY_DEPLOYMENT
+              value: {{ include "kafscale.componentName" (dict "root" . "component" "proxy") | quote }}
+            - name: KAFSCALE_GUARD_PROXY_INSTANCE
+              value: {{ .Release.Name | quote }}
+            - name: KAFSCALE_GUARD_PROXY_NAMESPACE_VERIFIED
+              value: {{ and (dig "proxyTLSFloorGuard" "enabled" false .Values.operator) (ne (include "kafscale.proxyNamespace" .) .Release.Namespace) (not (dig "guard" "allowSharedNamespace" false .Values.proxy)) (not (empty (or .Values.proxy.tls.pq.profile .Values.proxy.tls.pq.requirePQ))) | quote }}
+{{- end }}
             - name: KAFSCALE_CONSOLE_HTTP_ADDR
               value: ":8080"
 {{- if dig "proxyTLSFloorGuard" "enabled" false .Values.operator }}
@@ -180,7 +192,12 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ $lfsSecret }}
+{{- end }}
           volumeMounts:
+            - name: guard-token
+              mountPath: /var/run/secrets/kafscale-guard
+              readOnly: true
+{{- if $lfsSecret }}
             - name: lfs-s3-credentials
               mountPath: /etc/kafscale/lfs-s3-credentials
               readOnly: true
@@ -208,8 +225,15 @@ spec:
 {{- else }}
             {}
 {{- end }}
-{{- if $lfsSecret }}
       volumes:
+        - name: guard-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: kafscale-guard
+                  expirationSeconds: 600
+                  path: token
+{{- if $lfsSecret }}
         - name: lfs-s3-credentials
           secret:
             secretName: {{ $lfsSecret }}

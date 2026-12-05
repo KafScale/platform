@@ -651,6 +651,7 @@ func (p *proxy) startHealthServer(ctx context.Context, addr string) {
 	if handler := p.metricsHandler(); handler != nil {
 		mux.Handle("/metrics", handler)
 	}
+	mux.Handle("/tls/clients", proxyGuardClientsHandler(p.tlsObserver))
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if atomic.LoadUint32(&p.started) == 0 {
 			http.Error(w, "starting", http.StatusServiceUnavailable)

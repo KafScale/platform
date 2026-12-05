@@ -100,8 +100,8 @@ func TestKeyHistoryFailedWriteNeverTurnsTrue(t *testing.T) {
 			fault := &writeFault{err: cause, times: 1000}
 			role, binding := secretReader()
 			rc := rotationFixture(t, historyWrites(fault), role, binding)
-			if condition := rc.sync(); condition.Status != metav1.ConditionUnknown {
-				t.Fatal("a failed record during the exposure is not True", condition)
+			if condition := rc.sync(); condition.Status != metav1.ConditionFalse || condition.Reason != brokerNamespaceRiskReason {
+				t.Fatal("a failed history write must preserve the live exposure", condition)
 			}
 			rc.do(rc.c.Delete(context.Background(), binding))
 			for range 3 {
@@ -430,7 +430,7 @@ func TestAReadFailureKeepsTheExposure(t *testing.T) {
 			role, binding := secretReader()
 			rc := rotationFixture(t, funcs, role, binding)
 			failing = true
-			if condition := rc.sync(); condition.Status != metav1.ConditionUnknown {
+			if condition := rc.sync(); condition.Status != metav1.ConditionFalse || condition.Reason != brokerNamespaceRiskReason {
 				t.Fatal("a failed read is not True", condition)
 			}
 			rc.do(rc.c.Delete(context.Background(), binding))

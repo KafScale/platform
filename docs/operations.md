@@ -84,7 +84,7 @@ the override returns that cluster to the operator default.
 | `operator.leaderKey` | Kubernetes leader election lock name. Use a DNS-1123 compatible name. |
 | `console.service.*` | Type/port used to expose the UI. Combine with `.console.ingress` to publish via an ingress controller. |
 | `console.auth.*` | Console login credentials. Set `console.auth.existingSecret` to a Secret with `username` and `password` keys, or set both `console.auth.username` and `console.auth.password`, to enable the UI. |
-| `console.enabled` | The console runs as its own service account with `get` and `list` on `kafscaleclusters.kafscale.io` only (a ClusterRole, unless `rbac.create=false`). It uses them for the read-only Guard overview and never reads Secrets. See [Guard overview in the console](kafka-authentication.md#guard-overview-in-the-console). |
+| `console.enabled` | The console runs as its own service account with cluster-wide `get`/`list` only on `kafscaleclusters.kafscale.io`. Namespaced RoleBindings allow Pod listing and Deployment/ReplicaSet reads in managed proxy namespaces; no Pod proxy access is granted (unless `rbac.create=false`, when an administrator must provision access). It uses them for the read-only Guard overview and never reads Secrets. See [Guard overview in the console](kafka-authentication.md#guard-overview-in-the-console). |
 | `imagePullSecrets` | Provide if your container registry (e.g., GHCR) is private. |
 
 ## Post-install steps
@@ -151,7 +151,7 @@ add a persistent manifest. Requests for the restoring partition wait for complet
 
 ## Security & hardening
 
-- **RBAC**: The Helm chart creates a scoped service account and RBAC role so the operator only touches its CRDs, Secrets, and Deployments inside the release namespace.
+- **RBAC**: The Helm chart gives the operator cluster-wide resource permissions to manage clusters across namespaces. With the console enabled it also grants cluster-wide account/binding provisioning and cleanup; see [Guard client access and custom RBAC](kafka-authentication.md#guard-client-access-and-custom-rbac) for the exact scope, risks and administrator setup when `rbac.create=false`.
 - **S3 credentials**: Credentials live in user-managed Kubernetes secrets. The operator never writes them to etcd. Snapshot jobs map `KAFSCALE_S3_ACCESS_KEY`/`KAFSCALE_S3_SECRET_KEY` into the AWS CLI env vars (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) automatically.
 - **Console auth**: The UI requires `KAFSCALE_UI_USERNAME` and `KAFSCALE_UI_PASSWORD`. There are no defaults; if unset, the login screen shows a warning and the API blocks access. In Helm, point `console.auth.existingSecret` at a Secret whose keys are `username` and `password`, or set `console.auth.username` and `console.auth.password` directly. For example:
 

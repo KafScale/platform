@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -44,14 +45,32 @@ func TestConsoleGuardRBAC(t *testing.T) {
 		t.Fatal("a disabled console has no service account or role", docs)
 	}
 	docs := renderConsole(t, "templates/console-rbac.yaml", "--set", "console.enabled=true")
-	if len(docs) != 3 {
-		t.Fatalf("want a ServiceAccount, a ClusterRole and a ClusterRoleBinding, got %d", len(docs))
+	if len(docs) != 5 {
+		t.Fatalf("want console identity, cluster read binding, and two unbound scoped roles, got %d", len(docs))
 	}
 	var account corev1.ServiceAccount
 	var role rbacv1.ClusterRole
 	var binding rbacv1.ClusterRoleBinding
-	for i, target := range []any{&account, &role, &binding} {
-		if err := yaml.Unmarshal([]byte(docs[i]), target); err != nil {
+	for _, doc := range docs {
+		var kind struct {
+			Kind     string
+			Metadata struct{ Name string }
+		}
+		if err := yaml.Unmarshal([]byte(doc), &kind); err != nil {
+			t.Fatal(err)
+		}
+		var target any
+		switch {
+		case kind.Kind == "ServiceAccount":
+			target = &account
+		case kind.Kind == "ClusterRole" && kind.Metadata.Name == "guard-kafscale-console":
+			target = &role
+		case kind.Kind == "ClusterRoleBinding":
+			target = &binding
+		default:
+			continue
+		}
+		if err := yaml.Unmarshal([]byte(doc), target); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -93,6 +112,110 @@ func TestConsoleGuardRBAC(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("KAFSCALE_PROXY_TLS_GUARD set = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConsoleHasNoClusterWidePodProxyAccess(t *testing.T) {
+	docs := renderConsole(t, "templates/console-rbac.yaml", "--set", "console.enabled=true", "--set", "proxy.enabled=true", "--set", "proxy.namespace=proxy-ns")
+	roles := map[string]rbacv1.ClusterRole{}
+	for _, doc := range docs {
+		var kind struct{ Kind string }
+		if err := yaml.Unmarshal([]byte(doc), &kind); err != nil {
+			t.Fatal(err)
+		}
+		if kind.Kind == "ClusterRole" {
+			var role rbacv1.ClusterRole
+			_ = yaml.Unmarshal([]byte(doc), &role)
+			roles[role.Name] = role
+			for _, rule := range role.Rules {
+				for _, resource := range rule.Resources {
+					if resource == "pods/proxy" {
+						t.Fatal("pod proxy access must not be granted", role)
+					}
+				}
+			}
+		}
+	}
+	foundNamespaced := false
+	for _, doc := range docs {
+		var kind struct{ Kind string }
+		_ = yaml.Unmarshal([]byte(doc), &kind)
+		if kind.Kind == "ClusterRoleBinding" {
+			var binding rbacv1.ClusterRoleBinding
+			_ = yaml.Unmarshal([]byte(doc), &binding)
+			for _, subject := range binding.Subjects {
+				if subject.Name == "guard-kafscale-console" {
+					for _, rule := range roles[binding.RoleRef.Name].Rules {
+						for _, resource := range rule.Resources {
+							if resource == "pods" {
+								t.Fatal("cluster-wide Pod discovery", binding)
+							}
+						}
+					}
+				}
+			}
+		}
+		if kind.Kind == "RoleBinding" {
+			var binding rbacv1.RoleBinding
+			_ = yaml.Unmarshal([]byte(doc), &binding)
+			foundNamespaced = binding.Namespace == "proxy-ns"
+		}
+	}
+	if !foundNamespaced {
+		t.Fatal("no proxy namespace reader binding")
+	}
+}
+
+func TestProxyWithCustomRBACDoesNotReferenceMissingAccount(t *testing.T) {
+	for _, create := range []string{"false", "true"} {
+		docs := renderConsole(t, "templates/proxy-deployment.yaml", "--set", "proxy.enabled=true", "--set", "console.enabled=true", "--set", "rbac.create="+create)
+		var deployment appsv1.Deployment
+		if len(docs) != 1 {
+			t.Fatal(docs)
+		}
+		if err := yaml.Unmarshal([]byte(docs[0]), &deployment); err != nil {
+			t.Fatal(err)
+		}
+		if (deployment.Spec.Template.Spec.ServiceAccountName == "guard-kafscale-proxy-guard") != (create == "true") {
+			t.Fatal(create, deployment.Spec.Template.Spec.ServiceAccountName)
+		}
+	}
+}
+
+func TestStandaloneGuardCollectionRequiresIsolatedNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name, namespace, profile string
+		guard, shared, want      bool
+	}{
+		{"dedicated guarded namespace", "px", "hybrid-cnsa", true, false, true},
+		{"shared cluster namespace", "kafscale", "pq-strict", true, false, false},
+		{"accepted tenant namespace", "px", "pq-strict", true, true, false},
+		{"guard disabled", "px", "pq-strict", false, false, false},
+		{"no floor", "px", "", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"--set", "proxy.enabled=true", "--set", "console.enabled=true", "--set", "serviceAccount.create=true", "--set", "proxy.namespace=" + tc.namespace, "--set", "proxy.security.tlsSecretRef=tls", "--set", "proxy.security.identitySecretRef=identity", "--set", "proxy.tls.pq.profile=" + tc.profile, "--set", "operator.proxyTLSFloorGuard.enabled=" + strconv.FormatBool(tc.guard), "--set", "proxy.guard.allowSharedNamespace=" + strconv.FormatBool(tc.shared), "--kube-version", "1.35.0"}
+			docs := renderConsole(t, "templates/console-deployment.yaml", args...)
+			var deployment appsv1.Deployment
+			if len(docs) != 1 {
+				t.Fatal(docs)
+			}
+			if err := yaml.Unmarshal([]byte(docs[0]), &deployment); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, env := range deployment.Spec.Template.Spec.Containers[0].Env {
+				if env.Name == "KAFSCALE_GUARD_PROXY_NAMESPACE_VERIFIED" {
+					found = true
+					if env.Value != strconv.FormatBool(tc.want) {
+						t.Fatal(env.Value, tc.want)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("namespace verification setting missing")
 			}
 		})
 	}

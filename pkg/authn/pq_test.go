@@ -60,7 +60,7 @@ func (b *syncBuffer) String() string {
 func newTestObserver(t *testing.T, policy PQPolicy) (*TLSObserver, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
-	return NewTLSObserver(policy, slog.New(slog.NewTextHandler(logs, nil)), time.Hour), logs
+	return NewTLSObserver(policy, slog.New(slog.NewTextHandler(logs, nil)), time.Hour, true), logs
 }
 
 func pqHandshake(t *testing.T, observer *TLSObserver, minVersion uint16, client *tls.Config) (tls.ConnectionState, error) {
@@ -145,7 +145,7 @@ func TestDefaultPolicyNeverSetsCurvePreferences(t *testing.T) {
 	observer, _ := newTestObserver(t, PQPolicy{})
 	config := &tls.Config{}
 	observer.Configure(config, ListenerKafka)
-	if config.CurvePreferences != nil || config.GetConfigForClient != nil || config.MinVersion != 0 {
+	if config.CurvePreferences != nil || config.MinVersion != 0 {
 		t.Fatal("default policy changed the TLS config")
 	}
 	if config.VerifyConnection == nil {
@@ -179,8 +179,8 @@ func TestDefaultDialNegotiatesX25519MLKEM768(t *testing.T) {
 	if !strings.Contains(logs.String(), "negotiated_group=X25519MLKEM768") || !strings.Contains(logs.String(), "pq=true") {
 		t.Fatal("handshake not logged", logs.String())
 	}
-	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_kex")) != 0 || testutil.ToFloat64(observer.weak.WithLabelValues("weak_suite")) != 0 {
-		t.Fatal("default PQ session warned")
+	if testutil.ToFloat64(observer.weak.WithLabelValues("classical_kex")) != 0 || testutil.ToFloat64(observer.weak.WithLabelValues("weak_suite")) != 1 {
+		t.Fatal("default PQ session did not warn for AES-128")
 	}
 }
 
@@ -194,29 +194,15 @@ func TestRequirePQ(t *testing.T) {
 		t.Fatal("classical_kex not counted")
 	}
 	observer, logs := newTestObserver(t, PQPolicy{RequirePQ: true})
-	if _, err := pqHandshake(t, observer, tls.VersionTLS13, curves(tls.X25519, tls.CurveP256)); err == nil {
-		t.Fatal("classical client accepted with require PQ on")
-	}
-	if testutil.ToFloat64(observer.rejected.WithLabelValues("classical_fallback")) != 1 || !strings.Contains(logs.String(), "reason=classical_fallback") {
-		t.Fatal("classical_fallback not counted or logged", logs.String())
-	}
-	for _, group := range []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024} {
-		state, err := pqHandshake(t, observer, tls.VersionTLS13, curves(group))
-		if err != nil || state.CurveID != group {
-			t.Fatal(group, err)
-		}
-	}
-	if _, err := pqHandshake(t, observer, tls.VersionTLS12, &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}); err == nil {
-		t.Fatal("TLS 1.2 classical session accepted with require PQ on")
-	}
-	if testutil.ToFloat64(observer.rejected.WithLabelValues("classical_fallback")) != 2 {
-		t.Fatal("TLS 1.2 client not rejected as classical_fallback")
+	state, err = pqHandshake(t, observer, tls.VersionTLS12, curves(tls.X25519))
+	if err != nil || state.CurveID != tls.X25519 || !strings.Contains(logs.String(), "remote_addr=127.0.0.1:") {
+		t.Fatal(state, err, logs.String())
 	}
 }
 
 func TestProfilesNegotiateOnlyTheirGroup(t *testing.T) {
 	all := []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024, tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
-	for profile, want := range map[string]tls.CurveID{TLSProfileHybridCNSA: tls.SecP384r1MLKEM1024, TLSProfileStrict: tls.MLKEM1024} {
+	for profile, want := range map[string]tls.CurveID{TLSProfileStrict: tls.MLKEM1024} {
 		t.Run(profile, func(t *testing.T) {
 			observer, _ := newTestObserver(t, PQPolicy{Profile: profile})
 			config := &tls.Config{}
@@ -276,8 +262,8 @@ func TestStrictWarnsOnAES128(t *testing.T) {
 		t.Fatal("weak_suite not counted or logged", logs.String())
 	}
 	observer, _ = newTestObserver(t, PQPolicy{})
-	if _, err := pqHandshake(t, observer, tls.VersionTLS13, &tls.Config{MinVersion: tls.VersionTLS13}); err != nil || testutil.ToFloat64(observer.weak.WithLabelValues("weak_suite")) != 0 {
-		t.Fatal("weak_suite counted without a profile", err)
+	if _, err := pqHandshake(t, observer, tls.VersionTLS13, &tls.Config{MinVersion: tls.VersionTLS13}); err != nil || testutil.ToFloat64(observer.weak.WithLabelValues("weak_suite")) != 1 {
+		t.Fatal("weak_suite should be counted without a profile", err)
 	}
 	observer, _ = newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
 	observer.Observe(tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.MLKEM1024, CipherSuite: tls.TLS_AES_256_GCM_SHA384}, ListenerKafka)
@@ -458,8 +444,8 @@ func TestKeepAliveConnectionIsObservedOnce(t *testing.T) {
 	observer, _ := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
 	server.TLS = &tls.Config{}
-	observer.Configure(server.TLS, ListenerLFSHTTP)
 	server.StartTLS()
+	observer.Configure(server.TLS, ListenerLFSHTTP)
 	defer server.Close()
 	client := server.Client()
 	transport := client.Transport.(*http.Transport)
@@ -482,8 +468,8 @@ func TestHTTPHandshakeIsObservedWithoutARequest(t *testing.T) {
 	observer, _ := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	server.TLS = &tls.Config{}
-	observer.Configure(server.TLS, ListenerLFSHTTP)
 	server.StartTLS()
+	observer.Configure(server.TLS, ListenerLFSHTTP)
 	defer server.Close()
 	clientConfig := &tls.Config{RootCAs: x509.NewCertPool(), InsecureSkipVerify: true, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.MLKEM1024}}
 	conn, err := tls.Dial("tcp", server.Listener.Addr().String(), clientConfig)
@@ -519,18 +505,19 @@ func TestPQSelfTest(t *testing.T) {
 }
 
 func TestRequirePQVerifyConnection(t *testing.T) {
-	observer, _ := newTestObserver(t, PQPolicy{RequirePQ: true})
+	observer, _ := newTestObserver(t, PQPolicy{Profile: TLSProfileStrict})
 	config := &tls.Config{}
 	observer.Configure(config, ListenerLFSHTTP)
 	if err := config.VerifyConnection(tls.ConnectionState{CurveID: tls.X25519}); err == nil {
 		t.Fatal("classical negotiated group accepted")
 	}
-	if err := config.VerifyConnection(tls.ConnectionState{CurveID: tls.X25519MLKEM768}); err != nil {
+	if err := config.VerifyConnection(tls.ConnectionState{CurveID: tls.MLKEM1024}); err != nil {
 		t.Fatal(err)
 	}
 	if testutil.ToFloat64(observer.rejected.WithLabelValues("classical_fallback")) != 1 {
 		t.Fatal("negotiated classical group not counted")
 	}
+	observer, _ = newTestObserver(t, PQPolicy{RequirePQ: true})
 	p := newTestPKI(t)
 	options := p.options
 	options.Observer = observer

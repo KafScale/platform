@@ -55,6 +55,20 @@ rules:
     resources: ["customresourcedefinitions"]
     resourceNames: ["kafscaleclusters.kafscale.io"]
     verbs: ["get"]
+{{- if and .Values.console.enabled .Values.rbac.create }}
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings", "clusterrolebindings"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames:
+      - {{ printf "%s-token-review" (include "kafscale.componentName" (dict "root" . "component" "console")) }}
+      - {{ printf "%s-proxy-reader" (include "kafscale.componentName" (dict "root" . "component" "console")) }}
+    verbs: ["bind"]
+{{- end }}
 {{- if dig "proxyTLSFloorGuard" "enabled" false .Values.operator }}
   - apiGroups: [""]
     resources: ["namespaces"]
