@@ -331,3 +331,66 @@ func TestGuardOffReconcileDoesNotRewriteConsent(t *testing.T) {
 		})
 	}
 }
+
+func TestGuardOffConsentDoesNotSurviveEnablement(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		name := "proxy-enabled"
+		if disabled {
+			name = "proxy-disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			t.Setenv(proxyTLSGuardEnv, "false")
+			cluster, ns := gateCluster("px")
+			c, _, r := plainReconciler(t, cluster, nil, ns)
+			if err := r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}); err != nil {
+				t.Fatal(err)
+			}
+			reconcile := func() error { return r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}) }
+			if disabled {
+				cluster.Spec.LfsProxy.Enabled = false
+				reconcile = func() error { return r.deleteLfsProxyResources(ctx, cluster) }
+			}
+			for _, allow := range []bool{false, true} {
+				cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = allow
+				if err := reconcile(); err != nil {
+					t.Fatal(err)
+				}
+				armed, pending, err := r.downgradeState(ctx, cluster)
+				if err != nil || armed || pending {
+					t.Fatal("guard-off reconcile retained consent", armed, pending, err)
+				}
+			}
+			t.Setenv(proxyTLSGuardEnv, "true")
+			setBrokerCondition(cluster, metav1.ConditionTrue)
+			cluster.Spec.LfsProxy.Enabled = true
+			cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileHybridCNSA
+			cluster.Spec.LfsProxy.Image = "registry.example/other:2"
+			if err := r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}); err != nil {
+				t.Fatal(err)
+			}
+			deployment := &appsv1.Deployment{}
+			key := client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyName(cluster)}
+			if err := c.Get(ctx, key, deployment); err != nil {
+				t.Fatal(err)
+			}
+			if proxyTLSEnvPolicy(deployment.Spec.Template.Spec.Containers[0].Env).Profile != authn.TLSProfileStrict || deployment.Spec.Template.Spec.Containers[0].Image != lfsProxyImage {
+				t.Fatal("guard enablement trusted approval recorded while the guard was off")
+			}
+			cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = false
+			if err := r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}); err != nil {
+				t.Fatal(err)
+			}
+			cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+			if err := r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(ctx, key, deployment); err != nil {
+				t.Fatal(err)
+			}
+			if proxyTLSEnvPolicy(deployment.Spec.Template.Spec.Containers[0].Env).Profile != authn.TLSProfileHybridCNSA || deployment.Spec.Template.Spec.Containers[0].Image != cluster.Spec.LfsProxy.Image {
+				t.Fatal("fresh guard-on consent did not apply the change")
+			}
+		})
+	}
+}

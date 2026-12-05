@@ -514,7 +514,7 @@ func (r *ClusterReconciler) prepareProxyTLSConsent(ctx context.Context, cluster 
 	for _, floor := range floors {
 		armed := floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] == "true"
 		_, distrusted := downgradeDistrust(cluster)
-		armNext := !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || armed && !distrusted
+		armNext := proxyTLSGuardEnabled() && (!cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || armed && !distrusted)
 		pending := downgradeTrustedWith(cluster, armed) && proxyTLSGuardEnabled()
 		desired := floor.DeepCopy()
 		markDowngradeState(desired, armNext, pending)
@@ -756,7 +756,7 @@ func (r *ClusterReconciler) settleProxyTLS(ctx context.Context, cluster *kafscal
 		}
 	}
 	_, distrusted := downgradeDistrust(cluster)
-	armNext := !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || armed && !distrusted
+	armNext := proxyTLSGuardEnabled() && (!cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || armed && !distrusted)
 	pending := trusted && proxyTLSGuardEnabled()
 	if err := r.applyProxyTLSFloorState(ctx, cluster, applied, decision.image, armNext, pending); err != nil {
 		return proxyTLSDecision{}, err
