@@ -384,11 +384,6 @@ func (o *TLSObserver) checkCertificate(leaf *x509.Certificate, role, listener st
 	}
 }
 
-func (o *TLSObserver) warn(listener, reason, detail string, attrs ...any) {
-	o.weak.WithLabelValues(reason).Inc()
-	o.log(slog.LevelWarn, "weak:"+listener+":"+reason, "weak proxy TLS cryptography", append([]any{"listener", listener, "reason", reason, "detail", detail}, attrs...)...)
-}
-
 func (o *TLSObserver) log(level slog.Level, key, msg string, attrs ...any) {
 	allowed, suppressed := o.limiter.allow(key)
 	if !allowed {
