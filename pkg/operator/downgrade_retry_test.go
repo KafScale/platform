@@ -140,17 +140,10 @@ func TestDowngradeConsentSurvivesPartialReconcile(t *testing.T) {
 }
 
 func TestResourceOnlyRemovalConsumesDowngradeConsent(t *testing.T) {
-	for _, disableLFS := range []bool{false, true} {
-		for _, failure := range []string{"none", "pending", "service", "deployment"} {
-			if !disableLFS && failure == "deployment" {
-				continue
-			}
+	for _, scenario := range []string{"metrics", "lfs", "namespace", "unchanged"} {
+		for _, failure := range []string{"none", "pending", "resources", "finish"} {
 			for _, later := range []string{"policy", "image"} {
-				name := "metrics/" + failure + "/" + later
-				if disableLFS {
-					name = "lfs/" + failure + "/" + later
-				}
-				t.Run(name, func(t *testing.T) {
+				t.Run(scenario+"/"+failure+"/"+later, func(t *testing.T) {
 					ctx := context.Background()
 					t.Setenv(proxyTLSGuardEnv, "true")
 					cluster, ns := gateCluster("px")
@@ -161,67 +154,111 @@ func TestResourceOnlyRemovalConsumesDowngradeConsent(t *testing.T) {
 					setBrokerCondition(cluster, metav1.ConditionTrue)
 					cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
 					disabled := false
-					cluster.Spec.LfsProxy.Metrics.Enabled = &disabled
-					if disableLFS {
+					switch scenario {
+					case "metrics":
+						cluster.Spec.LfsProxy.Metrics.Enabled = &disabled
+					case "lfs":
 						cluster.Spec.LfsProxy.Enabled = false
+					case "namespace":
+						cluster.Spec.LfsProxy.Namespace = "px-next"
+						if err := c.Create(ctx, namespaceObject("px-next", map[string]string{proxyForAnnotation: "tenant/demo"})); err != nil {
+							t.Fatal(err)
+						}
+						if err := c.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: "px-next"}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}); err != nil {
+							t.Fatal(err)
+						}
 					}
 					reconcile := func() error {
-						if disableLFS {
+						if scenario == "lfs" {
 							return r.deleteLfsProxyResources(ctx, cluster)
+						}
+						if scenario == "namespace" {
+							if err := r.removeProxyOutside(ctx, cluster, proxyNamespace(cluster)); err != nil {
+								return err
+							}
 						}
 						return r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"})
 					}
 					if failure != "none" {
-						boom := errors.New("injected removal failure")
-						funcs := failOn(boom, "delete", "Service")
-						if failure == "deployment" {
-							funcs = failOn(boom, "delete", "Deployment")
-						}
-						if failure == "pending" {
-							funcs = &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-								if floor, ok := obj.(*unstructured.Unstructured); ok && floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] == "true" {
+						boom := errors.New("injected reconcile failure")
+						funcs := &interceptor.Funcs{}
+						if failure == "resources" {
+							switch scenario {
+							case "metrics":
+								funcs = failOn(boom, "delete", "Service")
+							case "lfs":
+								funcs = failOn(boom, "delete", "Deployment")
+							case "namespace":
+								funcs.Create = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+									if _, ok := obj.(*appsv1.Deployment); ok {
+										return boom
+									}
+									return c.Create(ctx, obj, opts...)
+								}
+							case "unchanged":
+								replicas := int32(3)
+								cluster.Spec.LfsProxy.Replicas = &replicas
+								funcs = failOn(boom, "update", "Deployment")
+							}
+						} else {
+							shouldFail := func(obj client.Object) bool {
+								floor, ok := obj.(*unstructured.Unstructured)
+								if !ok {
+									return false
+								}
+								pending := floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] == "true"
+								return failure == "pending" && pending || failure == "finish" && !pending && floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] != "true"
+							}
+							funcs.Update = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+								if shouldFail(obj) {
 									return boom
 								}
 								return c.Update(ctx, obj, opts...)
-							}}
+							}
+							funcs.Create = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+								if shouldFail(obj) {
+									return boom
+								}
+								return c.Create(ctx, obj, opts...)
+							}
 						}
 						wrapReconciler(t, r, funcs)
 						if err := reconcile(); !errors.Is(err, boom) {
-							t.Fatalf("expected removal failure: %v", err)
+							t.Fatalf("expected failure: %v", err)
 						}
-						floor, err := r.loadProxyTLSFloor(ctx, cluster)
-						if err != nil || floor == nil {
-							t.Fatal("missing floor", err)
+						armed, pending, err := r.downgradeState(ctx, cluster)
+						if err != nil || !armed {
+							t.Fatal("failure consumed consent", armed, err)
 						}
-						if floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] != "true" {
-							t.Fatal("failure consumed consent")
-						}
-						pending := floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] == "true"
 						if pending != (failure != "pending") {
-							t.Fatal("pending state does not match completed writes", floor.GetAnnotations())
+							t.Fatal("pending state does not match completed writes", pending)
 						}
-						// Recovery uses only persisted objects, as after an operator restart.
 						r = &ClusterReconciler{Client: c, Scheme: r.Scheme}
 					}
 					if err := reconcile(); err != nil {
 						t.Fatal(err)
 					}
-					floor, err := r.loadProxyTLSFloor(ctx, cluster)
-					if err != nil || floor == nil {
-						t.Fatal("missing floor", err)
+					armed, pending, err := r.downgradeState(ctx, cluster)
+					if err != nil || armed || pending {
+						t.Fatal("successful reconcile left consent armed", armed, pending, err)
 					}
-					if floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] != "" || floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] != "" {
-						t.Fatal("resource-only removal left consent armed", floor.GetAnnotations())
+					if scenario == "metrics" || scenario == "lfs" {
+						if err := c.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyMetricsName(cluster)}, &corev1.Service{}); !apierrors.IsNotFound(err) {
+							t.Fatal("metrics Service remains", err)
+						}
 					}
-					if err := c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyMetricsName(cluster)}, &corev1.Service{}); !apierrors.IsNotFound(err) {
-						t.Fatal("metrics Service remains", err)
-					}
-					if disableLFS {
+					if scenario == "lfs" {
 						if err := c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
 							t.Fatal("proxy Deployment remains", err)
 						}
 						if err := c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, &corev1.Service{}); !apierrors.IsNotFound(err) {
 							t.Fatal("proxy Service remains", err)
+						}
+					}
+					if scenario == "namespace" {
+						floors, err := r.clusterFloors(ctx, cluster)
+						if err != nil || len(floors) != 1 {
+							t.Fatal("old floor remains", len(floors), err)
 						}
 					}
 					cluster.Spec.LfsProxy.Enabled = true
@@ -234,7 +271,7 @@ func TestResourceOnlyRemovalConsumesDowngradeConsent(t *testing.T) {
 						t.Fatal(err)
 					}
 					deploy := &appsv1.Deployment{}
-					if err := c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, deploy); err != nil {
+					if err := c.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyName(cluster)}, deploy); err != nil {
 						t.Fatal(err)
 					}
 					if proxyTLSEnvPolicy(deploy.Spec.Template.Spec.Containers[0].Env).Profile != authn.TLSProfileStrict || deploy.Spec.Template.Spec.Containers[0].Image != lfsProxyImage {

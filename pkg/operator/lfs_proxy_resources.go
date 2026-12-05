@@ -217,13 +217,14 @@ func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster
 	if err != nil || !allowed {
 		return err
 	}
+	if err := r.prepareProxyTLSConsent(ctx, cluster); err != nil {
+		return err
+	}
+
 	deploy := &appsv1.Deployment{}
 	switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyName(cluster)}, deploy); {
 	case err == nil:
 		if r.adoptable(cluster, deploy) == nil {
-			if err := r.beginProxyTLSRemoval(ctx, cluster, deploy.Namespace); err != nil {
-				return err
-			}
 			if err := r.Client.Delete(ctx, deploy); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}

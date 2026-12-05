@@ -183,9 +183,6 @@ func (r *ClusterReconciler) deleteProxyService(ctx context.Context, cluster *kaf
 func (r *ClusterReconciler) deleteServiceObject(ctx context.Context, cluster *kafscalev1.KafscaleCluster, svc *corev1.Service, relax bool) error {
 	relaxed := false
 	if relax {
-		if err := r.beginProxyTLSRemoval(ctx, cluster, svc.Namespace); err != nil {
-			return err
-		}
 		var err error
 		relaxed, err = r.setFloorAllowIn(ctx, svc.Namespace, cluster, true)
 		if err != nil {
@@ -299,8 +296,6 @@ func (r *ClusterReconciler) removeProxyOutside(ctx context.Context, cluster *kaf
 	if err != nil || !trusted {
 		return err
 	}
-	// Keep the old trust root until settleProxyTLS copies its consent to the
-	// destination floor. writeLfsProxy removes it after the Deployment succeeds.
 	if keep != "" {
 		floor, err := r.loadProxyTLSFloorIn(ctx, keep, cluster)
 		if err != nil || floor == nil {

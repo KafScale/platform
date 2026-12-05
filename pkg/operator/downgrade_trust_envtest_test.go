@@ -62,15 +62,13 @@ func TestADowngradeWrittenWhileATenantHadAccessWaitsForTheRotationAPI(t *testing
 	runDowngradeAfterAccessRemoval(t, c, &ClusterReconciler{Client: c, Scheme: scheme, Recorder: events.NewFakeRecorder(500)})
 }
 
-// Run combined resource changes against a real API, then retry with a fresh
-// reconciler to prove authorization lives in the floor rather than in memory.
 func TestDowngradeRetryAPI(t *testing.T) {
 	if os.Getenv("KAFSCALE_E2E_AUTH") != "1" || os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("set KAFSCALE_E2E_AUTH=1 with Kubernetes 1.35 envtest assets")
 	}
-	for _, name := range []string{"metrics", "namespace", "metrics-only", "lfs-only"} {
-		move := name == "namespace"
-		onlyRemoval := name == "metrics-only" || name == "lfs-only"
+	for _, name := range []string{"metrics", "namespace", "metrics-only", "lfs-only", "namespace-only"} {
+		move := name == "namespace" || name == "namespace-only"
+		onlyRemoval := name == "metrics-only" || name == "lfs-only" || name == "namespace-only"
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "deploy", "helm", "kafscale", "crds")}, ErrorIfCRDPathMissing: true}
@@ -104,7 +102,9 @@ func TestDowngradeRetryAPI(t *testing.T) {
 			}
 			cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
 			disabled := false
-			cluster.Spec.LfsProxy.Metrics.Enabled = &disabled
+			if name != "namespace-only" {
+				cluster.Spec.LfsProxy.Metrics.Enabled = &disabled
+			}
 			if move {
 				cluster.Spec.LfsProxy.Namespace = "px-next"
 				if err := c.Create(ctx, optedInNamespace("px-next", cluster)); err != nil {
@@ -172,13 +172,12 @@ func TestDowngradeRetryAPI(t *testing.T) {
 			if err != nil || len(floors) != 1 {
 				t.Fatal("old floor remains", len(floors), err)
 			}
-			// The successful retry must also finish the metrics Service removal.
 			services := &corev1.ServiceList{}
 			if err := c.List(ctx, services, client.InNamespace(proxyNamespace(cluster)), client.MatchingLabels(lfsProxyLabels(cluster))); err != nil {
 				t.Fatal(err)
 			}
 			for _, svc := range services.Items {
-				if svc.Name == lfsProxyMetricsName(cluster) {
+				if name != "namespace-only" && svc.Name == lfsProxyMetricsName(cluster) {
 					t.Fatal("metrics Service remains")
 				}
 			}
