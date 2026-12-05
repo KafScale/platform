@@ -6,6 +6,8 @@ let consoleStarted = false;
 let metricsSource = null;
 let statusInterval = null;
 let brokersExpanded = false;
+let guardCache = null;
+let guardCardElement = null;
 
 // LFS state
 let lfsEventsSource = null;
@@ -35,6 +37,7 @@ async function fetchStatus() {
     summary.textContent = `${data.cluster} · version ${data.version} · brokers ${data.brokers.ready}/${data.brokers.desired}`;
 
     renderHealth(data);
+    fetchGuard();
 
     topicsCache = data.topics || [];
     brokersCache = data.brokers?.nodes || [];
@@ -60,6 +63,11 @@ function renderHealth(data) {
     div.innerHTML = `<h3>${card.title}</h3><strong>${card.value}</strong>`;
     container.appendChild(div);
   });
+  const guardSlot = document.createElement('div');
+  guardSlot.id = 'guard-card';
+  guardCardElement = guardSlot;
+  fillGuardCard(guardSlot, guardCache);
+  container.appendChild(guardSlot);
 
   renderBrokers(data.brokers.nodes || []);
 
@@ -76,6 +84,175 @@ function renderHealth(data) {
       div.textContent = alert.message;
       alerts.appendChild(div);
     });
+  }
+}
+
+const guardDurationUnits = [['day', 86400], ['hour', 3600], ['minute', 60]];
+const guardFixLabels = { off: 'Upgrade guide', on_no_policy: 'Upgrade guide', degraded: 'How to fix', at_risk: 'How to fix' };
+
+function formatGuardDuration(since, nowMs = Date.now()) {
+  const start = Date.parse(since);
+  if (!since || Number.isNaN(start)) return '';
+  const seconds = Math.max(0, Math.floor((nowMs - start) / 1000));
+  for (const [unit, size] of guardDurationUnits) {
+    if (seconds >= size) {
+      const count = Math.floor(seconds / size);
+      return `${count} ${unit}${count === 1 ? '' : 's'}`;
+    }
+  }
+  return 'less than a minute';
+}
+
+function guardElement(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function guardDocsLink(text, url) {
+  if (typeof url !== 'string' || !url.startsWith('https://')) return null;
+  const link = guardElement('a', 'guard-link', text);
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  return link;
+}
+
+function guardLifetime(since) {
+  const lasted = formatGuardDuration(since);
+  return lasted ? `This state has lasted ${lasted}.` : '';
+}
+
+function fillGuardCard(card, guard) {
+  card.innerHTML = '';
+  card.className = 'card guard-card';
+  card.appendChild(guardElement('h3', '', 'Quantum guard'));
+  if (!guard) {
+    card.classList.add('guard-unknown');
+    card.appendChild(guardElement('strong', 'guard-headline', 'Loading'));
+    return;
+  }
+  if (!guard.available) {
+    card.classList.add('guard-unknown');
+    card.appendChild(guardElement('strong', 'guard-headline', 'Status unavailable'));
+    card.appendChild(guardElement('p', 'guard-detail', guard.failed ? 'The guard status could not be loaded.' : 'The console has no access to the cluster status.'));
+    return;
+  }
+  card.classList.add(`guard-${guard.state}`);
+  card.appendChild(guardElement('strong', 'guard-headline', guard.headline));
+  if (guard.clusters.length > 1 && guard.cluster) {
+    card.appendChild(guardElement('p', 'guard-detail', `Cluster ${guard.cluster}`));
+  }
+  card.appendChild(guardElement('p', 'guard-detail', guard.summary));
+  const lifetime = guardLifetime(guard.since);
+  if (lifetime) card.appendChild(guardElement('p', 'guard-detail', lifetime));
+  const links = guardElement('p', 'guard-links');
+  const label = guardFixLabels[guard.state];
+  const fix = label && guardDocsLink(label, guard.docs_url);
+  if (fix) links.appendChild(fix);
+  const open = guardElement('a', 'guard-link', 'Open Guard overview');
+  open.href = '#guard';
+  open.addEventListener('click', event => {
+    event.preventDefault();
+    showTab('guard');
+  });
+  links.appendChild(open);
+  card.appendChild(links);
+}
+
+function guardPolicyText(policy) {
+  if (!policy || (!policy.profile && !policy.require_pq)) return 'No quantum safe proxy policy is set.';
+  const parts = [];
+  if (policy.profile) parts.push(`profile ${policy.profile}`);
+  if (policy.require_pq) parts.push('requirePQ on');
+  return `Proxy policy: ${parts.join(', ')}.`;
+}
+
+function guardCheckRow(check) {
+  const row = guardElement('tr', `guard-check guard-check-${check.severity}`);
+  row.appendChild(guardElement('td', '', check.type));
+  row.appendChild(guardElement('td', '', `${check.status} (${check.reason})`));
+  const result = guardElement('td', '');
+  result.appendChild(guardElement('span', '', check.summary));
+  if (check.message) result.appendChild(guardElement('p', 'guard-message', check.message));
+  const lifetime = guardLifetime(check.since);
+  if (lifetime) result.appendChild(guardElement('p', 'guard-detail', lifetime));
+  const fix = guardDocsLink('How to fix', check.docs_url);
+  if (fix) result.appendChild(fix);
+  row.appendChild(result);
+  return row;
+}
+
+function guardClusterSection(cluster) {
+  const section = guardElement('div', `guard-cluster guard-${cluster.state}`);
+  section.appendChild(guardElement('h3', '', `${cluster.namespace}/${cluster.name}`));
+  section.appendChild(guardElement('strong', 'guard-headline', cluster.headline));
+  section.appendChild(guardElement('p', 'guard-detail', cluster.summary));
+  const lifetime = guardLifetime(cluster.since);
+  if (lifetime) section.appendChild(guardElement('p', 'guard-detail', lifetime));
+  const label = guardFixLabels[cluster.state];
+  const fix = label && guardDocsLink(label, cluster.docs_url);
+  if (fix) section.appendChild(fix);
+  if (cluster.state === 'off') return section;
+  section.appendChild(guardElement('p', 'guard-detail', guardPolicyText(cluster.policy)));
+  const table = guardElement('table', 'guard-checks');
+  const head = guardElement('tr', '');
+  ['Check', 'Status', 'Result'].forEach(title => head.appendChild(guardElement('th', '', title)));
+  table.appendChild(head);
+  cluster.checks.forEach(check => table.appendChild(guardCheckRow(check)));
+  section.appendChild(table);
+  return section;
+}
+
+function renderGuardOverview(guard) {
+  const container = document.getElementById('guard-overview');
+  if (!container) return;
+  container.innerHTML = '';
+  if (!guard) {
+    container.appendChild(guardElement('p', '', 'Loading the guard status.'));
+    return;
+  }
+  if (!guard.available) {
+    container.appendChild(guardElement('p', '', guard.failed ? 'The guard status could not be loaded.' : 'The console has no access to the cluster status. Run it in Kubernetes with the chart service account.'));
+    return;
+  }
+  if (!guard.guard_enabled) {
+    container.appendChild(guardElement('p', 'guard-detail', 'Guard is not enabled.'));
+    const link = guardDocsLink('Upgrade guide', guard.docs_url);
+    if (link) container.appendChild(link);
+  }
+  if (guard.clusters.length === 0) {
+    container.appendChild(guardElement('p', '', 'No KafscaleCluster was found.'));
+    return;
+  }
+  guard.clusters.forEach(cluster => container.appendChild(guardClusterSection(cluster)));
+}
+
+async function fetchGuard() {
+  try {
+    const resp = await fetch('/ui/api/guard');
+    if (resp.status === 401) return;
+    if (!resp.ok) throw new Error('status ' + resp.status);
+    guardCache = await resp.json();
+  } catch (err) {
+    guardCache = { available: false, failed: true, clusters: [] };
+  }
+  if (guardCardElement) fillGuardCard(guardCardElement, guardCache);
+  renderGuardOverview(guardCache);
+}
+
+function showTab(target) {
+  document.querySelectorAll('.tab-button').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-tab') === target);
+  });
+  document.querySelectorAll('.tab-panel').forEach(panel => {
+    panel.classList.toggle('active', panel.id === `tab-${target}`);
+  });
+  if (target === 'lfs') {
+    startLfsConsole();
+  } else {
+    stopLfsConsole();
   }
 }
 
@@ -1071,20 +1248,5 @@ initAuth();
 initLfsTab();
 
 document.querySelectorAll('.tab-button').forEach(button => {
-  button.addEventListener('click', () => {
-    const target = button.getAttribute('data-tab');
-    document.querySelectorAll('.tab-button').forEach(btn => {
-      btn.classList.toggle('active', btn === button);
-    });
-    document.querySelectorAll('.tab-panel').forEach(panel => {
-      panel.classList.toggle('active', panel.id === `tab-${target}`);
-    });
-
-    // Start/stop LFS streams based on tab visibility
-    if (target === 'lfs') {
-      startLfsConsole();
-    } else {
-      stopLfsConsole();
-    }
-  });
+  button.addEventListener('click', () => showTab(button.getAttribute('data-tab')));
 });

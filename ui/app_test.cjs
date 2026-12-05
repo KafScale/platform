@@ -12,7 +12,9 @@ const script = new vm.Script(readFileSync(appPath, 'utf8'), { filename: appPath 
 function element() {
   const classes = new Set();
   return {
-    hidden: true, children: [], listeners: {}, textContent: '', innerHTML: '', value: '',
+    hidden: true, children: [], listeners: {}, textContent: '', value: '', style: {},
+    set innerHTML(value) { this.children.length = 0; },
+    get innerHTML() { return ''; },
     classList: {
       add: (...names) => names.forEach(name => classes.add(name)),
       remove: (...names) => names.forEach(name => classes.delete(name)),
@@ -26,7 +28,7 @@ function element() {
   };
 }
 
-function app(statusResponse, clusterResponse = () => ({ ok: true, json: async () => ({}) })) {
+function app(statusResponse, clusterResponse = () => ({ ok: true, json: async () => ({}) }), extras = {}) {
   const elements = new Map();
   const get = id => {
     if (!elements.has(id)) elements.set(id, Object.assign(element(), { id }));
@@ -40,7 +42,7 @@ function app(statusResponse, clusterResponse = () => ({ ok: true, json: async ()
     document: {
       getElementById: get,
       querySelector: get,
-      querySelectorAll: selector => selector === '.lfs-enabled-content' ? content : [],
+      querySelectorAll: selector => selector === '.lfs-enabled-content' ? content : (extras.tabs || {})[selector] || [],
       createElement: element,
     },
     fetch: async url => {
@@ -50,6 +52,7 @@ function app(statusResponse, clusterResponse = () => ({ ok: true, json: async ()
       requests.push(url);
       if (url === '/ui/api/lfs/status') return statusResponse();
       if (url === '/ui/api/status') return clusterResponse();
+      if (url === '/ui/api/guard' && extras.guard) return extras.guard();
       return { ok: true, json: async () => ({}) };
     },
     EventSource: class {
@@ -314,4 +317,234 @@ test('missing metrics render n/a and a snapshot that never succeeded renders nev
   page.context.setMetricValue(page.get('produce-rps'), Number.NaN);
   assert.equal(page.get('produce-rps').textContent, 'n/a');
   page.context.setMetricValue(null, 1);
+});
+
+
+const hoursAgo = hours => new Date(Date.now() - hours * 3600 * 1000).toISOString();
+
+function walk(node, visit) {
+  visit(node);
+  (node.children || []).forEach(child => walk(child, visit));
+}
+
+function collect(node, predicate) {
+  const found = [];
+  walk(node, item => { if (predicate(item)) found.push(item); });
+  return found;
+}
+
+function texts(node) {
+  return collect(node, item => item.textContent).map(item => item.textContent);
+}
+
+function links(node) {
+  return collect(node, item => item.href);
+}
+
+function guardState(state, overrides = {}) {
+  const headlines = { off: 'Not quantum protected', protected: 'Protected', on_no_policy: 'On, no policy', degraded: 'Degraded', at_risk: 'At risk', no_cluster: 'No cluster found' };
+  return {
+    available: true, guard_enabled: state !== 'off', state, headline: headlines[state], summary: `summary of ${state}`,
+    since: hoursAgo(3), docs_url: 'https://github.com/KafScale/platform/blob/main/docs/x.md#fix', clusters: [], ...overrides,
+  };
+}
+
+test('the guard duration reads in plain words', () => {
+  const { context } = app(() => status(false));
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const at = seconds => new Date(now - seconds * 1000).toISOString();
+  const cases = [[10, 'less than a minute'], [60, '1 minute'], [300, '5 minutes'], [3600, '1 hour'], [3 * 3600 + 5, '3 hours'], [86400, '1 day'], [2 * 86400 + 99, '2 days'], [-50, 'less than a minute']];
+  for (const [seconds, want] of cases) assert.equal(context.formatGuardDuration(at(seconds), now), want);
+  assert.equal(context.formatGuardDuration('', now), '');
+  assert.equal(context.formatGuardDuration('not a date', now), '');
+  assert.equal(context.formatGuardDuration(undefined), '');
+  assert.match(context.formatGuardDuration(new Date(Date.now() - 7200 * 1000).toISOString()), /^2 hours$/);
+});
+
+for (const [state, fix] of [['off', 'Upgrade guide'], ['on_no_policy', 'Upgrade guide'], ['degraded', 'How to fix'], ['at_risk', 'How to fix'], ['protected', null], ['no_cluster', null]]) {
+  test(`the ${state} card shows its headline, how long it lasted and the right links`, () => {
+    const page = app(() => status(false));
+    const card = page.get('card');
+    const guard = guardState(state, state === 'protected' || state === 'no_cluster' ? { docs_url: '' } : {});
+    page.context.fillGuardCard(card, guard);
+    assert.ok(card.classList.contains(`guard-${state}`));
+    const shown = texts(card);
+    assert.ok(shown.includes('Quantum guard'));
+    assert.ok(shown.includes(guard.headline));
+    assert.ok(shown.includes(guard.summary));
+    assert.ok(shown.includes('This state has lasted 3 hours.'));
+    const external = links(card).filter(link => link.target === '_blank');
+    if (fix) {
+      assert.deepEqual(external.map(link => link.textContent), [fix]);
+      assert.equal(external[0].rel, 'noopener noreferrer');
+      assert.equal(external[0].href, guard.docs_url);
+    } else {
+      assert.equal(external.length, 0);
+    }
+    const open = links(card).find(link => link.textContent === 'Open Guard overview');
+    assert.equal(open.href, '#guard');
+    assert.equal(open.target, undefined);
+  });
+}
+
+test('the card has loading, unavailable and failed states and no lifetime without a time', () => {
+  const page = app(() => status(false));
+  const card = page.get('card');
+  page.context.fillGuardCard(card, null);
+  assert.ok(card.classList.contains('guard-unknown'));
+  assert.ok(texts(card).includes('Loading'));
+  page.context.fillGuardCard(card, { available: false, clusters: [] });
+  assert.ok(texts(card).includes('Status unavailable'));
+  assert.ok(texts(card).includes('The console has no access to the cluster status.'));
+  assert.equal(card.children.length, 3);
+  page.context.fillGuardCard(card, { available: false, failed: true, clusters: [] });
+  assert.ok(texts(card).includes('The guard status could not be loaded.'));
+  page.context.fillGuardCard(card, guardState('protected', { since: '', docs_url: '' }));
+  assert.ok(!texts(card).some(text => text.startsWith('This state has lasted')));
+});
+
+test('the card names the worst cluster only when there are several', () => {
+  const page = app(() => status(false));
+  const card = page.get('card');
+  page.context.fillGuardCard(card, guardState('at_risk', { cluster: 'tenant/demo', clusters: [{}, {}] }));
+  assert.ok(texts(card).includes('Cluster tenant/demo'));
+  page.context.fillGuardCard(card, guardState('at_risk', { cluster: 'tenant/demo', clusters: [{}] }));
+  assert.ok(!texts(card).includes('Cluster tenant/demo'));
+});
+
+test('a documentation link must be https', () => {
+  const page = app(() => status(false));
+  for (const url of ['javascript:alert(1)', 'http://example.test/', '', undefined, 5]) {
+    assert.equal(page.context.guardDocsLink('x', url), null);
+  }
+  const card = page.get('card');
+  page.context.fillGuardCard(card, guardState('at_risk', { docs_url: 'javascript:alert(1)' }));
+  assert.deepEqual(links(card).map(link => link.textContent), ['Open Guard overview']);
+});
+
+test('the card link opens the Guard tab', () => {
+  const names = ['ops', 'guard', 'lfs'];
+  const tabs = {
+    '.tab-button': names.map(name => Object.assign(element(), { getAttribute: () => name })),
+    '.tab-panel': names.map(name => Object.assign(element(), { id: `tab-${name}` })),
+  };
+  const page = app(() => status(false), undefined, { tabs });
+  const card = page.get('card');
+  page.context.fillGuardCard(card, guardState('degraded'));
+  let prevented = false;
+  links(card).find(link => link.textContent === 'Open Guard overview').listeners.click({ preventDefault: () => { prevented = true; } });
+  assert.ok(prevented);
+  assert.deepEqual(tabs['.tab-button'].map(button => button.classList.contains('active')), [false, true, false]);
+  assert.deepEqual(tabs['.tab-panel'].map(panel => panel.classList.contains('active')), [false, true, false]);
+  tabs['.tab-button'][2].listeners.click();
+  assert.deepEqual(tabs['.tab-panel'].map(panel => panel.classList.contains('active')), [false, false, true]);
+  assert.ok(page.requests.includes('/ui/api/lfs/status'));
+});
+
+const guardCheck = (severity, overrides = {}) => ({
+  type: 'BrokerNamespaceIsolated', status: 'False', reason: 'ForwardingKeyHistoryFull', severity, summary: 'check summary',
+  message: 'operator message', since: hoursAgo(5), docs_url: 'https://github.com/KafScale/platform/blob/main/docs/x.md#fix', ...overrides,
+});
+
+test('the Guard tab lists every cluster with its checks', () => {
+  const page = app(() => status(false));
+  const overview = page.get('guard-overview');
+  const clusters = [
+    { namespace: 'tenant', name: 'demo', state: 'at_risk', headline: 'At risk', summary: 'cluster summary', since: hoursAgo(5), docs_url: 'https://github.com/KafScale/platform/blob/main/docs/x.md', policy: { profile: 'hybrid-cnsa', require_pq: true }, checks: [guardCheck('at_risk'), guardCheck('ok', { status: 'True', reason: 'ok', message: '', since: '', docs_url: '' })] },
+    { namespace: 'tenant', name: 'plain', state: 'on_no_policy', headline: 'On, no policy', summary: 'no policy', policy: { profile: '', require_pq: false }, checks: [] },
+    { namespace: 'tenant', name: 'req', state: 'protected', headline: 'Protected', summary: 'fine', policy: { profile: '', require_pq: true }, checks: [] },
+    { namespace: 'tenant', name: 'old', state: 'protected', headline: 'Protected', summary: 'fine', policy: { profile: 'pq-strict', require_pq: false }, checks: [] },
+  ];
+  page.context.renderGuardOverview(guardState('at_risk', { clusters }));
+  const shown = texts(overview);
+  for (const wanted of ['tenant/demo', 'cluster summary', 'Proxy policy: profile hybrid-cnsa, requirePQ on.', 'No quantum safe proxy policy is set.', 'Proxy policy: requirePQ on.', 'Proxy policy: profile pq-strict.', 'BrokerNamespaceIsolated', 'False (ForwardingKeyHistoryFull)', 'check summary', 'operator message', 'Check', 'Status', 'Result']) {
+    assert.ok(shown.includes(wanted), wanted);
+  }
+  assert.ok(shown.includes('This state has lasted 5 hours.'));
+  const fixes = links(overview);
+  assert.equal(fixes.length, 2);
+  assert.ok(fixes.every(link => link.target === '_blank' && link.rel === 'noopener noreferrer'));
+  assert.equal(collect(overview, node => String(node.className).includes('guard-check-at_risk')).length, 1);
+  assert.equal(collect(overview, node => String(node.className).includes('guard-check-ok')).length, 1);
+});
+
+test('the Guard tab says when the guard is off, empty, loading or unavailable', () => {
+  const page = app(() => status(false));
+  const overview = page.get('guard-overview');
+  const off = { namespace: 'tenant', name: 'demo', state: 'off', headline: 'Not quantum protected', summary: 'not enabled', docs_url: 'https://github.com/KafScale/platform/blob/main/docs/upgrade.md', policy: {}, checks: [] };
+  page.context.renderGuardOverview(guardState('off', { clusters: [off] }));
+  assert.ok(texts(overview).includes('Guard is not enabled.'));
+  assert.ok(texts(overview).includes('tenant/demo'));
+  assert.deepEqual(links(overview).map(link => link.textContent), ['Upgrade guide', 'Upgrade guide']);
+  assert.ok(!texts(overview).includes('Check'));
+  page.context.renderGuardOverview(guardState('off', { clusters: [], docs_url: '' }));
+  assert.ok(texts(overview).includes('Guard is not enabled.'));
+  assert.ok(texts(overview).includes('No KafscaleCluster was found.'));
+  assert.equal(links(overview).length, 0);
+  page.context.renderGuardOverview(guardState('no_cluster', { clusters: [], docs_url: '', summary: 'No KafscaleCluster was found.' }));
+  assert.ok(!texts(overview).includes('Guard is not enabled.'));
+  assert.ok(texts(overview).includes('No KafscaleCluster was found.'));
+  assert.equal(links(overview).length, 0);
+  page.context.renderGuardOverview(null);
+  assert.deepEqual(texts(overview), ['Loading the guard status.']);
+  page.context.renderGuardOverview({ available: false, clusters: [] });
+  assert.match(texts(overview)[0], /^The console has no access to the cluster status/);
+  page.context.renderGuardOverview({ available: false, failed: true, clusters: [] });
+  assert.deepEqual(texts(overview), ['The guard status could not be loaded.']);
+});
+
+test('the Guard tab renders nothing when its container is absent', () => {
+  const page = app(() => status(false));
+  page.context.document.getElementById = () => null;
+  page.context.renderGuardOverview(guardState('off'));
+});
+
+const clusterData = () => ({ ok: true, json: async () => ({ cluster: 'c', version: 'v', brokers: { ready: 1, desired: 1, nodes: [] }, s3: {}, etcd: {}, alerts: [], topics: [] }) });
+
+test('a status refresh draws the Quantum guard card and then fills it from the guard API', async () => {
+  const guard = guardState('degraded');
+  const page = app(() => status(false), clusterData, { guard: () => ({ ok: true, status: 200, json: async () => guard }) });
+  await page.context.fetchStatus();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(page.requests.includes('/ui/api/guard'));
+  const cards = page.get('health-cards');
+  const slot = cards.children[cards.children.length - 1];
+  assert.equal(slot.id, 'guard-card');
+  assert.ok(texts(slot).includes('Degraded'));
+  assert.ok(texts(page.get('guard-overview')).includes('No KafscaleCluster was found.'));
+  await page.context.fetchStatus();
+  await new Promise(resolve => setImmediate(resolve));
+  const again = cards.children[cards.children.length - 1];
+  assert.ok(texts(again).includes('Degraded'));
+});
+
+async function refresh(page) {
+  await page.context.fetchStatus();
+  await new Promise(resolve => setImmediate(resolve));
+  const cards = page.get('health-cards');
+  return cards.children[cards.children.length - 1];
+}
+
+test('guard API failures show as unavailable and a 401 changes nothing', async () => {
+  for (const [name, response] of [
+    ['503', () => ({ ok: false, status: 503 })],
+    ['network', () => { throw new Error('offline'); }],
+    ['json', () => ({ ok: true, status: 200, json: async () => { throw new Error('bad json'); } })],
+  ]) {
+    const slot = await refresh(app(() => status(false), clusterData, { guard: response }));
+    assert.ok(texts(slot).includes('Status unavailable'), name);
+    assert.ok(texts(slot).includes('The guard status could not be loaded.'), name);
+  }
+  const page = app(() => status(false), clusterData, { guard: () => ({ ok: false, status: 401 }) });
+  assert.ok(texts(await refresh(page)).includes('Loading'));
+  assert.deepEqual(page.get('guard-overview').children, []);
+});
+
+test('a guard answer that arrives before any card exists is kept for the next refresh', async () => {
+  const page = app(() => status(false), clusterData, { guard: () => ({ ok: true, status: 200, json: async () => guardState('protected', { docs_url: '' }) }) });
+  await page.context.fetchGuard();
+  assert.ok(texts(page.get('guard-overview')).includes('No KafscaleCluster was found.'));
+  const cards = page.get('health-cards');
+  await page.context.fetchStatus();
+  assert.ok(texts(cards.children[cards.children.length - 1]).includes('Protected'));
 });

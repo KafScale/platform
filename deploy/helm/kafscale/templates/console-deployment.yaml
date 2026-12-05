@@ -45,6 +45,7 @@ spec:
 {{- end }}
 {{- end }}
     spec:
+      serviceAccountName: {{ include "kafscale.componentName" (dict "root" . "component" "console") }}
 {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
 {{- range .Values.imagePullSecrets }}
@@ -66,6 +67,10 @@ spec:
           env:
             - name: KAFSCALE_CONSOLE_HTTP_ADDR
               value: ":8080"
+{{- if dig "proxyTLSFloorGuard" "enabled" false .Values.operator }}
+            - name: KAFSCALE_PROXY_TLS_GUARD
+              value: "true"
+{{- end }}
 {{- if .Values.console.auth.existingSecret }}
             - name: KAFSCALE_UI_USERNAME
               valueFrom:
