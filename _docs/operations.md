@@ -94,6 +94,7 @@ the override returns that cluster to the operator default.
 | `operator.leaderKey` | Kubernetes leader election lock name. Use a DNS-1123 compatible name. |
 | `console.service.*` | Type/port used to expose the UI. Combine with `.console.ingress` to publish via an ingress controller. |
 | `console.auth.*` | Console login credentials. Set `console.auth.existingSecret` to a Secret with `username` and `password` keys, or set both `console.auth.username` and `console.auth.password`, to enable the UI. |
+| `console.enabled` | The console runs as its own service account with `get` and `list` on `kafscaleclusters.kafscale.io` only (a ClusterRole, unless `rbac.create=false`). It uses them for the read-only Guard overview and never reads Secrets. See [Guard overview in the console](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md#guard-overview-in-the-console). |
 | `imagePullSecrets` | Provide if your container registry (e.g., GHCR) is private. |
 
 ## Post-install steps
