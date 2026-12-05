@@ -296,6 +296,14 @@ func (r *ClusterReconciler) removeProxyOutside(ctx context.Context, cluster *kaf
 	if err != nil || !trusted {
 		return err
 	}
+	// Keep the old trust root until settleProxyTLS copies its consent to the
+	// destination floor. writeLfsProxy removes it after the Deployment succeeds.
+	if keep != "" {
+		floor, err := r.loadProxyTLSFloorIn(ctx, keep, cluster)
+		if err != nil || floor == nil {
+			return err
+		}
+	}
 	return r.removeFloorsOutside(ctx, cluster, keep)
 }
 

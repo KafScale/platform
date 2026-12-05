@@ -456,7 +456,7 @@ func TestDowngradeTrustNeedsAnArmedFloor(t *testing.T) {
 	moved := cluster.DeepCopy()
 	moved.Spec.LfsProxy.Namespace = "new"
 	if armed, _ := r.downgradeArmed(ctx, moved); armed {
-		t.Fatal("a missing own floor is not armed, even when another floor of the cluster is")
+		t.Fatal("a floor whose name does not match its namespace does not carry consent")
 	}
 	cluster.Spec.Proxy.TLS.PQ.Profile = "bogus"
 	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {

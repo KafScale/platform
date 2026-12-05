@@ -88,7 +88,10 @@ func (r *ClusterReconciler) writeLfsProxy(ctx context.Context, cluster *kafscale
 	} else if err := r.deleteLfsProxyMetricsService(ctx, cluster); err != nil {
 		return err
 	}
-	return r.syncProxyProtectedIPs(ctx, cluster)
+	if err := r.syncProxyProtectedIPs(ctx, cluster); err != nil {
+		return err
+	}
+	return r.finishProxyTLSDowngrade(ctx, cluster)
 }
 
 func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, cluster *kafscalev1.KafscaleCluster, endpoints []string) error {
