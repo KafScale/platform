@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/events"
@@ -107,7 +108,7 @@ func (f *downgradeFlow) expect(why, profile, broker string, blocked bool) {
 	if held == nil || (held.Status == metav1.ConditionTrue) != blocked {
 		f.t.Fatalf("%s: %s is %v", why, proxyTLSDowngradeBlockedCondition, held)
 	}
-	if blocked && !strings.Contains(held.Message, "a subject that is not a cluster admin may have written it") {
+	if blocked && f.cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && !strings.Contains(held.Message, "set allowDowngrade to false, wait until this message changes") {
 		f.t.Fatalf("%s: %s", why, held.Message)
 	}
 }
@@ -144,6 +145,32 @@ func (f *downgradeFlow) setKey(key string) {
 	}
 }
 
+func (f *downgradeFlow) armed() bool {
+	f.t.Helper()
+	armed, err := f.r.downgradeArmed(context.Background(), f.cluster)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return armed
+}
+
+func (f *downgradeFlow) setAllow(allow bool) {
+	f.t.Helper()
+	live := &kafscalev1.KafscaleCluster{}
+	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.cluster), live); err != nil {
+		f.t.Fatal(err)
+	}
+	live.Spec.Proxy.TLS.PQ.AllowDowngrade = allow
+	if err := f.c.Update(context.Background(), live); err != nil {
+		f.t.Fatal(err)
+	}
+	f.reconcile()
+}
+
+func setBrokerCondition(cluster *kafscalev1.KafscaleCluster, status metav1.ConditionStatus) {
+	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{Type: brokerNamespaceCondition, Status: status, Reason: brokerNamespaceRiskReason})
+}
+
 func (f *downgradeFlow) lowerSpec() {
 	f.t.Helper()
 	live := &kafscalev1.KafscaleCluster{}
@@ -174,11 +201,28 @@ func runDowngradeAfterAccessRemoval(t *testing.T, c client.Client, r *ClusterRec
 	if proxy := conditionOf(f.cluster, proxyNamespaceCondition); proxy == nil || proxy.Status != metav1.ConditionTrue {
 		t.Fatal("the proxy namespace stays checked while the policy is held", proxy)
 	}
+	if f.armed() {
+		t.Fatal("a downgrade held for distrust disarms the floor")
+	}
 	f.setKey("second")
 	f.reconcile()
 	f.reconcile()
-	if got := f.profile(); got != "/" {
-		t.Fatalf("after the rotation the admin checked downgrade is applied, the proxy runs %q", got)
+	f.expect("after the rotation the downgrade stays held until an admin sets allowDowngrade again", "pq-strict/true", brokerNamespaceCondition, true)
+	if held := conditionOf(f.cluster, proxyTLSDowngradeBlockedCondition); !strings.Contains(held.Message, "has not seen allowDowngrade false") || f.armed() {
+		t.Fatal("the floor stays disarmed", held.Message)
+	}
+	f.setAllow(false)
+	f.expect("allowDowngrade false refuses the weaker spec", "pq-strict/true", brokerNamespaceCondition, true)
+	if !f.armed() {
+		t.Fatal("allowDowngrade seen false arms the floor")
+	}
+	f.setAllow(true)
+	f.reconcile()
+	if got := f.profile(); got != "/" || f.armed() {
+		t.Fatalf("after an admin sets allowDowngrade again the downgrade is applied once, the proxy runs %q", got)
+	}
+	if held := conditionOf(f.cluster, proxyTLSDowngradeBlockedCondition); held == nil || held.Reason != proxyTLSAllowLeftOnReason || !strings.Contains(held.Message, "still true") {
+		t.Fatal("allowDowngrade left on is reported", held)
 	}
 	if conditionOf(f.cluster, proxyNamespaceCondition) != nil {
 		t.Fatal("with no policy in force the proxy namespace is not checked")
@@ -287,5 +331,126 @@ func TestAnUntrustedDowngradeWithoutARecorder(t *testing.T) {
 	r.setProxyTLSDowngradeCondition(cluster, proxyTLSDecision{policy: held, blocked: true})
 	if condition := conditionOf(cluster, proxyTLSDowngradeBlockedCondition); condition == nil || !strings.Contains(condition.Message, `keeps profile "pq-strict"`) {
 		t.Fatal(condition)
+	}
+}
+
+func TestAnUntrustedAllowDowngradeKeepsTheImageTheServiceAndTheFloors(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(proxyTLSGuardEnv, "true")
+	cluster, ns := gateCluster("px")
+	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileStrict}
+	c, _, r := plainReconciler(t, cluster, nil, ns)
+	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
+		t.Fatal(err)
+	}
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	cluster.Spec.LfsProxy.Image = "registry.example/other:1"
+	setBrokerCondition(cluster, metav1.ConditionFalse)
+	decision, err := r.settleProxyTLS(ctx, cluster, nil, "")
+	if err != nil || !decision.imageBlocked || decision.imageChanged || decision.image != lfsProxyImage {
+		t.Fatal("an untrusted allowDowngrade keeps the image", decision, err)
+	}
+	if armed, err := r.downgradeArmed(ctx, cluster); err != nil || armed {
+		t.Fatal("a held image change disarms the floor", armed, err)
+	}
+	setBrokerCondition(cluster, metav1.ConditionTrue)
+	decision, err = r.settleProxyTLS(ctx, cluster, nil, "")
+	if err != nil || !decision.imageBlocked {
+		t.Fatal("a disarmed floor keeps the image after the condition turns True", decision, err)
+	}
+	r.setProxyTLSDowngradeCondition(cluster, decision)
+	if condition := conditionOf(cluster, proxyTLSDowngradeBlockedCondition); condition == nil || condition.Status != metav1.ConditionTrue || !strings.Contains(condition.Message, "registry.example/other:1") {
+		t.Fatal(condition)
+	}
+	if err := r.deleteProxyService(ctx, cluster, lfsProxyName(cluster)); err != nil {
+		t.Fatal(err)
+	}
+	if svc := (&corev1.Service{}); c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, svc) == nil && svc.Annotations[proxyTLSAllowDowngradeAnnotation] == "true" {
+		t.Fatal("a held downgrade does not relax the Service")
+	}
+	if err := r.removeProxyOutside(ctx, cluster, ""); err != nil {
+		t.Fatal(err)
+	}
+	if floor, err := r.loadProxyTLSFloor(ctx, cluster); err != nil || floor == nil {
+		t.Fatal("a held downgrade keeps the floor", err)
+	}
+	if err := r.removeFloorsOutside(ctx, cluster, "elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	if floor, err := r.loadProxyTLSFloor(ctx, cluster); err != nil || floor == nil {
+		t.Fatal("a held downgrade keeps a stronger floor on a move", err)
+	}
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = false
+	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	decision, err = r.settleProxyTLS(ctx, cluster, nil, "")
+	if err != nil || !decision.imageChanged || decision.imageBlocked {
+		t.Fatal("after allowDowngrade was seen false and set again the image is applied", decision, err)
+	}
+	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
+		t.Fatal(err)
+	}
+	setBrokerCondition(cluster, metav1.ConditionTrue)
+	boom := errors.New("boom")
+	wrapReconciler(t, r, failOn(boom, "list", "UnstructuredList"))
+	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if err := r.removeFloorsOutside(ctx, cluster, "elsewhere"); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if err := r.deleteProxyService(ctx, cluster, lfsProxyName(cluster)); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+	if err := r.removeProxyOutside(ctx, cluster, ""); !errors.Is(err, boom) {
+		t.Fatal(err)
+	}
+}
+
+func TestDowngradeTrustNeedsAnArmedFloor(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(proxyTLSGuardEnv, "true")
+	cluster, ns := gateCluster("px")
+	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileStrict}
+	c, _, r := plainReconciler(t, cluster, nil, ns)
+	if trusted, err := r.downgradeTrusted(ctx, cluster); err != nil || trusted {
+		t.Fatal("without allowDowngrade nothing is trusted", trusted, err)
+	}
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, false); err != nil {
+		t.Fatal(err)
+	}
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	if trusted, _ := r.downgradeTrusted(ctx, cluster); trusted {
+		t.Fatal("a floor that never saw allowDowngrade false is not armed")
+	}
+	deleting := cluster.DeepCopy()
+	deleting.DeletionTimestamp = &metav1.Time{}
+	if trusted, _ := r.downgradeTrusted(ctx, deleting); !trusted {
+		t.Fatal("an admitted delete of the cluster removes its floors")
+	}
+	t.Setenv(proxyTLSGuardEnv, "false")
+	if !downgradeTrustedWith(cluster, false) {
+		t.Fatal("with the guard off allowDowngrade alone decides")
+	}
+	t.Setenv(proxyTLSGuardEnv, "true")
+	other := newProxyTLSFloorIn("old", cluster)
+	fillProxyTLSFloor(other, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage)
+	markDowngradeArmed(other, true)
+	if err := c.Create(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if armed, _ := r.downgradeArmed(ctx, cluster); armed {
+		t.Fatal("the floor of the current namespace decides")
+	}
+	moved := cluster.DeepCopy()
+	moved.Spec.LfsProxy.Namespace = "new"
+	if armed, _ := r.downgradeArmed(ctx, moved); !armed {
+		t.Fatal("after a move the old floor carries the state until the new floor is written")
+	}
+	cluster.Spec.Proxy.TLS.PQ.Profile = "bogus"
+	if _, err := r.settleProxyTLS(ctx, cluster, nil, ""); err == nil {
+		t.Fatal("an invalid profile fails")
 	}
 }

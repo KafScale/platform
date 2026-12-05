@@ -136,7 +136,7 @@ func TestDeleteProxyServiceReleaseFailureSurfaces(t *testing.T) {
 		},
 	}
 	c, _, r := guardReconciler(t, cluster, funcs, proxyServiceFor(cluster, lfsProxyMetricsName(cluster), nil))
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.deleteLfsProxyMetricsService(ctx, cluster); !errors.Is(err, boom) {
@@ -150,7 +150,7 @@ func TestSetFloorAllowIsIdempotent(t *testing.T) {
 	t.Setenv(proxyTLSGuardEnv, "true")
 	cluster := pqCluster(authn.TLSProfileStrict, false)
 	c, _, r := guardReconciler(t, cluster, nil)
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, false); err != nil {
 		t.Fatal(err)
 	}
 	bare := liveFloor(t, c, cluster)

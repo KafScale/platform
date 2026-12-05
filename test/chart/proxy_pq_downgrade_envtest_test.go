@@ -102,9 +102,24 @@ func TestOperatorPQDowngradeAdmission(t *testing.T) {
 	}
 	assertDeniedWith(t, "a tenant replacing spec.proxy with a JSON patch", tenant.Patch(ctx, downgradeCluster("tenant", strict), client.RawPatch(types.JSONPatchType, []byte(`[{"op":"replace","path":"/spec/proxy","value":{"tls":{"pq":{"allowDowngrade":true}}}}]`))), lowerDenial)
 	assertDeniedWith(t, "a tenant deleting a cluster with allowDowngrade", tenant.Delete(ctx, downgradeCluster("tenant", strict)), deleteDenial)
-	assertAdmitted(t, "a tenant change that keeps the policy", merge(tenant, "tenant", `{"spec":{"brokers":{"replicas":2}}}`))
 	assertAdmitted(t, "a cluster admin lowering the policy", edit(p.c, "tenant", func(pq *kafscalev1.ProxyTLSPQSpec) { pq.Profile = "hybrid-cnsa" }))
-	assertAdmitted(t, "a tenant raising the policy", edit(tenant, "tenant", func(pq *kafscalev1.ProxyTLSPQSpec) { pq.Profile, pq.AllowDowngrade = "pq-strict", false }))
+	specDenial := "while spec.proxy.tls.pq.allowDowngrade is true, only a cluster admin may change the spec of a KafscaleCluster"
+	for name, body := range map[string]string{
+		"changing the proxy image":      `{"spec":{"lfsProxy":{"image":"registry.example/other:1"}}}`,
+		"disabling LFS":                 `{"spec":{"lfsProxy":{"enabled":false}}}`,
+		"disabling metrics":             `{"spec":{"lfsProxy":{"metrics":{"enabled":false}}}}`,
+		"moving the proxy namespace":    `{"spec":{"lfsProxy":{"namespace":"elsewhere"}}}`,
+		"changing the brokers":          `{"spec":{"brokers":{"replicas":2}}}`,
+		"raising and clearing together": `{"spec":{"proxy":{"tls":{"pq":{"profile":"pq-strict","requirePQ":true,"allowDowngrade":false}}}}}`,
+		"raising the policy":            `{"spec":{"proxy":{"tls":{"pq":{"profile":"pq-strict","requirePQ":true}}}}}`,
+	} {
+		assertDeniedWith(t, "a tenant "+name+" while allowDowngrade is true", merge(tenant, "tenant", body), specDenial)
+	}
+	assertAdmitted(t, "a cluster admin changing the image while allowDowngrade is true", merge(p.c, "tenant", `{"spec":{"lfsProxy":{"image":"registry.example/other:1"}}}`))
+	assertAdmitted(t, "a tenant writing the spec unchanged", edit(tenant, "tenant", func(*kafscalev1.ProxyTLSPQSpec) {}))
+	assertAdmitted(t, "a tenant clearing allowDowngrade alone", merge(tenant, "tenant", `{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}`))
+	assertAdmitted(t, "a tenant change that keeps the policy", merge(tenant, "tenant", `{"spec":{"brokers":{"replicas":2}}}`))
+	assertAdmitted(t, "a tenant raising the policy", edit(tenant, "tenant", func(pq *kafscalev1.ProxyTLSPQSpec) { pq.Profile = "pq-strict" }))
 	assertAdmitted(t, "a tenant deleting a cluster without allowDowngrade", tenant.Delete(ctx, downgradeCluster("tenant", strict)))
 
 	assertAdmitted(t, "a cluster admin allowing a downgrade again", edit(p.c, "admin", func(pq *kafscalev1.ProxyTLSPQSpec) { pq.AllowDowngrade = true }))

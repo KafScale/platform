@@ -199,11 +199,12 @@ func TestRemoveProxyOutsideSurfacesEveryFailure(t *testing.T) {
 		"delete the floor":  {failOn(boom, "delete", "Unstructured"), true},
 	} {
 		cluster, ns := gateCluster("px")
-		cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = tc.allow
 		_, _, r := plainReconciler(t, cluster, nil, ns)
 		if err := r.reconcileLfsProxyResources(context.Background(), cluster, []string{"etcd:2379"}); err != nil {
 			t.Fatal(name, err)
 		}
+		cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = tc.allow
+		setBrokerCondition(cluster, metav1.ConditionTrue)
 		wrapReconciler(t, r, tc.funcs)
 		if err := r.removeProxyOutside(ctx, cluster, ""); !errors.Is(err, boom) {
 			t.Fatal(name, err)

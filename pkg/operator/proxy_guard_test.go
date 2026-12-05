@@ -147,10 +147,10 @@ func TestProxyTLSFloorCRDMissing(t *testing.T) {
 	cluster := testCluster("pq", nil)
 	cluster.Spec.LfsProxy.Enabled = true
 	_, _, r := guardReconciler(t, cluster, funcs)
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}, "image"); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{}, "image", false); err != nil {
 		t.Fatal("a missing CRD must not fail a cluster without a policy", err)
 	}
-	err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, "image")
+	err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, "image", false)
 	if err == nil || !strings.Contains(err.Error(), "CRD is not installed") {
 		t.Fatal("an enforced policy needs the CRD", err)
 	}
@@ -158,7 +158,7 @@ func TestProxyTLSFloorCRDMissing(t *testing.T) {
 		t.Fatal("a missing CRD means no floor", floor, err)
 	}
 	t.Setenv(proxyTLSGuardEnv, "")
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, "image"); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, "image", false); err != nil {
 		t.Fatal("with the guard off a missing CRD must not fail a policy", err)
 	}
 }
@@ -288,7 +288,7 @@ func TestDeleteProxyServiceSetsTheAnnotationsItself(t *testing.T) {
 		return c.Delete(ctx, obj, opts...)
 	}}
 	c, recorder, r := guardReconciler(t, cluster, funcs, proxyServiceFor(cluster, lfsProxyMetricsName(cluster), nil))
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.deleteLfsProxyMetricsService(ctx, cluster); err != nil {
@@ -324,7 +324,7 @@ func TestDeleteProxyServiceSetsTheAnnotationsItself(t *testing.T) {
 	allowed := pqCluster(authn.TLSProfileStrict, false)
 	allowed.Spec.Proxy.TLS.PQ.AllowDowngrade = true
 	c, _, r = guardReconciler(t, allowed, denied, proxyServiceFor(allowed, "svc", nil))
-	if err := r.applyProxyTLSFloor(ctx, allowed, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, allowed, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.deleteProxyService(ctx, allowed, "svc"); !apierrors.IsForbidden(err) {
@@ -341,7 +341,10 @@ func TestDeleteProxyServiceSetsTheAnnotationsItself(t *testing.T) {
 		}
 		return c.Get(ctx, key, obj, opts...)
 	}}
-	_, _, r = guardReconciler(t, allowed, failing, proxyServiceFor(allowed, "svc", nil))
+	armedFloor := newProxyTLSFloor(allowed)
+	fillProxyTLSFloor(armedFloor, allowed, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage)
+	markDowngradeArmed(armedFloor, true)
+	_, _, r = guardReconciler(t, allowed, failing, proxyServiceFor(allowed, "svc", nil), armedFloor.DeepCopy())
 	if err := r.deleteProxyService(ctx, allowed, "svc"); !errors.Is(err, boom) {
 		t.Fatal("a floor read error must surface", err)
 	}
@@ -351,7 +354,7 @@ func TestDeleteProxyServiceSetsTheAnnotationsItself(t *testing.T) {
 		}
 		return c.Update(ctx, obj, opts...)
 	}}
-	_, _, r = guardReconciler(t, allowed, updateFails, proxyServiceFor(allowed, "svc", nil))
+	_, _, r = guardReconciler(t, allowed, updateFails, proxyServiceFor(allowed, "svc", nil), armedFloor.DeepCopy())
 	if err := r.deleteProxyService(ctx, allowed, "svc"); !errors.Is(err, boom) {
 		t.Fatal("an annotate error must surface", err)
 	}
@@ -366,7 +369,7 @@ func TestDeleteProxyServiceSetsTheAnnotationsItself(t *testing.T) {
 		t.Fatal("a Service read error must surface", err)
 	}
 	annotated := proxyServiceFor(allowed, "svc", map[string]string{proxyTLSAllowDowngradeAnnotation: "true"})
-	c, _, r = guardReconciler(t, allowed, nil, annotated)
+	c, _, r = guardReconciler(t, allowed, nil, annotated, armedFloor.DeepCopy())
 	if err := r.deleteProxyService(ctx, allowed, "svc"); err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +399,7 @@ func TestSetFloorAllowEdges(t *testing.T) {
 	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, true); err != nil || changed {
 		t.Fatal("no floor means nothing to annotate", changed, err)
 	}
-	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage); err != nil {
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, false); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := r.setFloorAllowIn(ctx, proxyNamespace(cluster), cluster, false); err != nil || changed {

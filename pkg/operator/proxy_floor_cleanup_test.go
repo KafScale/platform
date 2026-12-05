@@ -108,6 +108,14 @@ func TestRemoveFloorsOutsideKeepsAStrongerFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	setBrokerCondition(cluster, metav1.ConditionFalse)
+	if err := r.removeFloorsOutside(ctx, cluster, "px3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(old), old); err != nil {
+		t.Fatal("allowDowngrade does not release an active floor while the broker namespace is not isolated", err)
+	}
+	setBrokerCondition(cluster, metav1.ConditionTrue)
 	if err := r.removeFloorsOutside(ctx, cluster, "px3"); err != nil {
 		t.Fatal(err)
 	}

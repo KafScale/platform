@@ -173,7 +173,11 @@ func (r *ClusterReconciler) deleteProxyService(ctx context.Context, cluster *kaf
 	if r.adoptable(cluster, svc) != nil {
 		return nil
 	}
-	return r.deleteServiceObject(ctx, cluster, svc, cluster.Spec.Proxy.TLS.PQ.AllowDowngrade)
+	trusted, err := r.downgradeTrusted(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	return r.deleteServiceObject(ctx, cluster, svc, trusted)
 }
 
 func (r *ClusterReconciler) deleteServiceObject(ctx context.Context, cluster *kafscalev1.KafscaleCluster, svc *corev1.Service, relax bool) error {
@@ -288,13 +292,18 @@ func (r *ClusterReconciler) removeProxyOutside(ctx context.Context, cluster *kaf
 			return err
 		}
 	}
-	if !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
-		return nil
+	trusted, err := r.downgradeTrusted(ctx, cluster)
+	if err != nil || !trusted {
+		return err
 	}
 	return r.removeFloorsOutside(ctx, cluster, keep)
 }
 
 func (r *ClusterReconciler) removeFloorsOutside(ctx context.Context, cluster *kafscalev1.KafscaleCluster, keep string) error {
+	trusted, err := r.downgradeTrusted(ctx, cluster)
+	if err != nil {
+		return err
+	}
 	floors, err := r.clusterFloors(ctx, cluster)
 	if err != nil {
 		return err
@@ -315,7 +324,7 @@ func (r *ClusterReconciler) removeFloorsOutside(ctx context.Context, cluster *ka
 		policies = append(policies, policy)
 	}
 	for i, floor := range stale {
-		if !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && kept.WeakerThan(policies[i]) {
+		if !trusted && kept.WeakerThan(policies[i]) {
 			continue
 		}
 		if err := r.lowerAndDeleteFloor(ctx, floor); err != nil {

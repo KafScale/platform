@@ -52,7 +52,7 @@ func (r *ClusterReconciler) reconcileLfsProxyResources(ctx context.Context, clus
 	}
 	if !cluster.Spec.LfsProxy.Enabled {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, proxyNamespaceCondition)
-		meta.RemoveStatusCondition(&cluster.Status.Conditions, brokerNamespaceCondition)
+		r.syncBrokerNamespaceCondition(ctx, cluster)
 		return r.deleteLfsProxyResources(ctx, cluster)
 	}
 	if !r.proxyNamespaceGate(ctx, cluster) {
