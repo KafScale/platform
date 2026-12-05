@@ -55,7 +55,7 @@ func TestConsoleGuardRBAC(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	wantRules := []rbacv1.PolicyRule{{APIGroups: []string{"kafscale.io"}, Resources: []string{"kafscaleclusters"}, Verbs: []string{"get", "list"}}}
+	wantRules := []rbacv1.PolicyRule{{APIGroups: []string{"kafscale.io"}, Resources: []string{"kafscaleclusters"}, Verbs: []string{"get", "list"}}, {APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"list"}}, {APIGroups: []string{""}, Resources: []string{"pods/proxy"}, Verbs: []string{"get"}}}
 	if !reflect.DeepEqual(role.Rules, wantRules) {
 		t.Fatalf("the console reads KafscaleClusters and nothing else: %+v", role.Rules)
 	}

@@ -137,6 +137,7 @@ func NewMux(opts ServerOptions) (http.Handler, error) {
 	mux.HandleFunc("/ui/api/status/topics", auth.requireAuth(handlers.handleCreateTopic))
 	mux.HandleFunc("/ui/api/status/topics/", auth.requireAuth(handlers.handleDeleteTopic))
 	mux.HandleFunc("/ui/api/metrics", auth.requireAuth(handlers.handleMetrics))
+	mux.HandleFunc("/ui/api/guard/clients", auth.requireAuth(handlers.handleGuardClients))
 	mux.HandleFunc("/ui/api/guard", auth.requireAuth(handlers.handleGuard))
 
 	// LFS Admin API routes

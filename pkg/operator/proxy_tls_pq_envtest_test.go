@@ -76,6 +76,18 @@ func TestProxyTLSPolicyAPI(t *testing.T) {
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatal(err)
 	}
+	// Verify the API server preserves the generation used by the Guard view.
+	cluster.Status.Conditions = []metav1.Condition{{Type: "KafscaleClusterCRDCurrent", Status: metav1.ConditionTrue, Reason: "Current", Message: "current", ObservedGeneration: cluster.Generation, LastTransitionTime: metav1.Now()}}
+	if err := c.Status().Update(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip kafscalev1.KafscaleCluster
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if len(roundTrip.Status.Conditions) != 1 || roundTrip.Status.Conditions[0].ObservedGeneration != cluster.Generation || cluster.Generation < 1 {
+		t.Fatal("observedGeneration was pruned", roundTrip.Status.Conditions)
+	}
 	update := func(change func(*kafscalev1.ProxyTLSPQSpec)) error {
 		return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			var stored kafscalev1.KafscaleCluster

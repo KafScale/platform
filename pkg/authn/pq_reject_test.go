@@ -58,7 +58,7 @@ func rejectHandshake(t *testing.T, options TLSOptions, client *tls.Config) (erro
 }
 
 func TestRejectedKeyExchangeSendsHandshakeFailure(t *testing.T) {
-	for _, policy := range []PQPolicy{{RequirePQ: true}, {Profile: TLSProfileHybridCNSA}, {Profile: TLSProfileStrict, RequirePQ: true}} {
+	for _, policy := range []PQPolicy{{Profile: TLSProfileStrict}, {Profile: TLSProfileStrict, RequirePQ: true}} {
 		t.Run(fmt.Sprint(policy), func(t *testing.T) {
 			p := newTestPKI(t)
 			observer, logs := newTestObserver(t, policy)

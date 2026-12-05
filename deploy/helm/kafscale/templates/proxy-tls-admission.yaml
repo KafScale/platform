@@ -85,7 +85,7 @@ spec:
       expression: 'variables.deployAllow && variables.floorAllow'
 {{ include "kafscale.pq.variables" (dict "spec" "object.spec.template.spec" "old" "oldObject.spec.template.spec" "container" "proxy") | indent 4 }}
   validations:
-{{ include "kafscale.pq.validations" (dict "spec" "object.spec.template.spec" "kind" "Deployment" "allowText" $deployAllowText "mounts" $deployMounts "relax" false) | indent 4 }}
+{{ include "kafscale.pq.validations" (dict "spec" "object.spec.template.spec" "kind" "Deployment" "allowText" $deployAllowText "mounts" $deployMounts "relax" false "guard" .Values.operator.proxyTLSFloorGuard.enabled) | indent 4 }}
     - expression: 'variables.allow || ({{ $labelMatch | replace "OBJ" "object.spec.template" }})'
       message: 'the proxy pod template must keep the labels app.kubernetes.io/instance={{ .Release.Name }} and app.kubernetes.io/component=proxy unless {{ $deployAllowText }}'
 ---

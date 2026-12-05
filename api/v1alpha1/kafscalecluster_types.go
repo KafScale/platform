@@ -54,7 +54,9 @@ type ProxyTLSSpec struct {
 }
 
 type ProxyTLSPQSpec struct {
-	RequirePQ      bool   `json:"requirePQ,omitempty"`
+	// RequirePQ alone observes and logs weak clients; rejection requires guard-on pq-strict.
+	RequirePQ bool `json:"requirePQ,omitempty"`
+	// Profile hybrid-cnsa observes; pq-strict rejects only with the guard enabled.
 	Profile        string `json:"profile,omitempty"`
 	AllowDowngrade bool   `json:"allowDowngrade,omitempty"`
 }

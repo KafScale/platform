@@ -153,6 +153,9 @@
           <h2>Guard overview</h2>
           <p class="guard-detail">Read only. This tab shows the quantum guard checks of each cluster and changes nothing.</p>
           <div id="guard-overview"></div>
+          <h3>Recent weak and rejected TLS clients</h3>
+          <p class="guard-detail">Read only. Up to 1,024 entries per proxy; entries expire after two hours without a sighting. Addresses are as seen by the proxy and may be NAT addresses. Lists reset on proxy restart.</p>
+          <div id="guard-clients" class="guard-clients-wrap"></div>
         </section>
       </div>
 

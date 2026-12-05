@@ -220,15 +220,15 @@ What this does not cover:
 
 | Environment variable | Helm value | CRD field | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `KAFSCALE_PROXY_TLS_REQUIRE_PQ` | `proxy.tls.pq.requirePQ` | `spec.proxy.tls.pq.requirePQ` | false | Reject handshakes that do not negotiate an ML-KEM group |
+| `KAFSCALE_PROXY_TLS_REQUIRE_PQ` | `proxy.tls.pq.requirePQ` | `spec.proxy.tls.pq.requirePQ` | false | Record the requested PQ policy; alone this does not reject clients |
 | `KAFSCALE_PROXY_TLS_PROFILE` | `proxy.tls.pq.profile` | `spec.proxy.tls.pq.profile` | empty | Key exchange profile, see the table below |
 | none | `proxy.tls.pq.allowDowngrade` | `spec.proxy.tls.pq.allowDowngrade` | false | Allow one change to a weaker setting. With the operator guard on, only a cluster admin may set it on a KafscaleCluster, see [Who may lower the policy](#who-may-lower-the-policy) |
 
 | Profile | Key exchange | TLS version | Notes |
 | --- | --- | --- | --- |
-| empty (default) | Go default list, X25519MLKEM768 first | Listener default | Without `requirePQ` the proxy never sets `CurvePreferences` and classical clients connect. With `requirePQ` true the proxy offers only X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024 and MLKEM1024, and needs TLS 1.3. |
-| `hybrid-cnsa` | SecP384r1MLKEM1024 only | 1.3 only | CNSA 2.0 style: a hybrid of P-384 and ML-KEM-1024. Go 1.26 and later clients offer it by default. |
-| `pq-strict` | ML-KEM-1024 only, no classical part | 1.3 only | Follows the key exchange of draft-becker-cnsa2-tls-profile-06. Clients must offer `MLKEM1024` explicitly, for example Go 1.27 with `CurvePreferences: []tls.CurveID{tls.MLKEM1024}`. |
+| empty (default) | Go defaults; with `requirePQ`, prefer ML-KEM groups and retain classical fallback | Listener default | Logging only, including with `requirePQ: true`. |
+| `hybrid-cnsa` | Prefer SecP384r1MLKEM1024, retain fallback | Listener default | Observation stage: accept weak clients and WARN with their address. |
+| `pq-strict` with guard on | ML-KEM-1024 only, no classical part | 1.3 only | Follows the key exchange of draft-becker-cnsa2-tls-profile-06. Clients must offer `MLKEM1024` explicitly, for example Go 1.27 with `CurvePreferences: []tls.CurveID{tls.MLKEM1024}`. |
 
 Limits of `pq-strict`:
 
@@ -238,8 +238,9 @@ Limits of `pq-strict`:
 
 How the settings combine:
 
-- With `requirePQ` true or any profile set, a client that offers no accepted group is rejected during the handshake. The client gets the TLS alert `handshake_failure`, which most clients report as `handshake failure` or `no shared group`, not an internal error.
-- A profile or `requirePQ` also sets TLS 1.3 as the minimum on both listeners. A TLS 1.2 only client gets the alert `protocol_version`.
+- Only `KAFSCALE_PROXY_TLS_GUARD=true` together with `pq-strict` rejects a client for key exchange policy. With the guard off, all profiles retain fallback and log weak clients. Ordinary certificate authentication and the listener's TLS minimum still apply.
+- With guard on and `pq-strict`, the proxy requires TLS 1.3 and ML-KEM-1024. Classical certificates and non AES-256 suites still WARN; they are not rejected by this policy.
+- Enable the guard, set `hybrid-cnsa` to observe, fix weak clients, then switch to `pq-strict` to reject. Moving away from `pq-strict` is an admin-only downgrade while guard admission policies are installed.
 - Building the proxy needs Go 1.27, which added ML-KEM-1024 to `crypto/tls`. Release images use Go 1.27.4.
 
 ### Logs and metrics
@@ -250,14 +251,14 @@ The proxy health port serves these counters on `/metrics` when the Kafka listene
 | --- | --- | --- |
 | `kafscale_proxy_tls_handshakes_total` | `group` | Handshakes by negotiated key exchange group, counted when the group is negotiated and before the client Finished message is read |
 | `kafscale_proxy_tls_weak_total` | `reason` | Accepted sessions or certificates with weaker cryptography |
-| `kafscale_proxy_tls_rejected_total` | `reason` | Handshakes rejected by `requirePQ` or a profile |
+| `kafscale_proxy_tls_rejected_total` | `reason` | Handshakes rejected with guard on and `pq-strict` |
 
 `kafscale_proxy_tls_weak_total` reasons. Each one also logs a WARN:
 
-- `classical_kex`: the group is not an ML-KEM hybrid or ML-KEM. With `requirePQ` or a profile this is rejected instead.
+- `classical_kex`: the group is not an ML-KEM hybrid or ML-KEM. With guard on and `pq-strict` this is rejected instead.
 - `classical_cert`: the leaf certificate key is not ML-DSA. Server certificates are logged and counted once per certificate. Client certificates are counted on every handshake and the log is rate limited.
-- `old_tls`: the session uses TLS 1.2. Only the LFS HTTPS listener allows TLS 1.2, and only when neither `requirePQ` nor a profile is set.
-- `weak_suite`: a profile is set (`hybrid-cnsa` or `pq-strict`) and the cipher suite is not AES-256. Go clients often negotiate TLS_AES_128_GCM_SHA256, so `hybrid-cnsa` also counts this reason.
+- `old_tls`: the session uses TLS 1.2. The LFS HTTPS listener allows TLS 1.2 while logging only; Kafka mTLS already requires TLS 1.3.
+- `weak_suite`: the cipher suite is not AES-256, with or without a profile. Go clients often negotiate TLS_AES_128_GCM_SHA256, so `hybrid-cnsa` also counts this reason.
 
 `kafscale_proxy_tls_rejected_total` reasons are `classical_fallback` (no ML-KEM group was offered or negotiated) and `profile_mismatch` (the client offered ML-KEM groups, but not the one the profile requires).
 
@@ -394,11 +395,11 @@ With the guard on, the proxy namespace is the security boundary, because Kuberne
 - Operator namespace: keep the operator in its own namespace and do not give workloads rights there, because the operator service account writes the floors. With the guard on, the hook Job runs the same check on the release namespace and fails unless `operator.proxyTLSFloorGuard.allowSharedOperatorNamespace=true`, and the operator logs a WARNING at start.
 ##### Guard overview in the console
 
-- The operations console shows the guard in a "Quantum guard" card in Cluster Health and in a read-only "Guard overview" tab. Neither changes anything. The console only lists the KafscaleClusters and reads their status conditions. It never reads a Secret, so it cannot show a key or a fingerprint. The chart gives the console its own service account with `get` and `list` on `kafscaleclusters.kafscale.io` and nothing else.
+- The operations console shows the guard in a "Quantum guard" card in Cluster Health and in a read-only "Guard overview" tab. Neither changes anything. The console reads KafscaleCluster conditions and merges recent weak-client lists from proxy health endpoints through the Kubernetes API. Its service account has `get`/`list` on `kafscaleclusters.kafscale.io`, `list` on Pods, and `get` on `pods/proxy`. It never reads Secrets or key material. The Kubernetes pod proxy permission is read-only but can reach other pod HTTP endpoints; restrict access to the console service account accordingly.
 - The card has one of five states. The worst cluster decides it when there are several.
   - Not quantum protected (grey): the guard is not enabled. This is not an error. See [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md#stage-b-enable-the-guard-optional-one-way).
-  - On, no policy (blue): the guard is on and no profile or `requirePQ` is set yet. This is the normal middle step of Stage B. A cluster whose proxy is not enabled also shows this, because no policy is in force. A cluster with a `ProxyNamespaceIsolated` condition counts as having a policy, since the floor may keep one that the spec no longer names.
-  - Protected (green): the guard is on, a policy is applied and every guard condition is `True` for the current generation of the cluster.
+  - On, no policy (blue): the guard is on and the proxy is observing clients rather than rejecting them. This includes `hybrid-cnsa`, `requirePQ` alone, and no policy. This is the normal middle step of Stage B. A cluster whose proxy is not enabled also shows this, because no policy is in force. The Guard view reports the configured policy; investigate held-back or downgrade-blocked conditions before relying on it.
+  - Protected (green): the guard is on, `pq-strict` is applied and all guard checks pass for the current generation of the cluster.
   - Degraded (amber): nothing is exposed, but the policy is not fully in force. For example `ProxyTLSPolicyHeldBack`, `ProxyTLSAllowDowngradeLeftOn`, `KafscaleClusterCRDOutdated`, a condition that is `Unknown` (this includes a key fingerprint the operator has not saved yet), `BrokerNetworkPolicyNotOwned` (that policy may open direct access to the broker pods), or "checks pending" when a condition is `True` but its `observedGeneration` is older than the cluster's `metadata.generation`.
   - At risk (red): `BrokerNamespaceNotIsolated`, `ProxyNamespaceNotIsolated`, `ForwardingKeyRotationRequired`, `ForwardingKeyMismatch`, `ForwardingKeyHistoryFull` or `ForwardingKeyHistoryDamaged`.
 - Red beats amber, and amber beats blue. Under the headline the card shows the first failing reason in plain words, how long the state has lasted (from the `lastTransitionTime` of that condition), and a "How to fix" link. The tab lists every check of every cluster, with the operator message (cut to 512 characters) for each check that is not `True`. With the guard on and no KafscaleCluster, the card reads "No cluster found" in grey.
@@ -697,3 +698,9 @@ How to read these numbers:
 - The identity key is read once per new backend connection. Pooled metadata requests reuse that connection and its principal.
 - The reconnect result is aggregate throughput, not individual request latency.
 - These in-memory microbenchmarks do not measure Kafka or Kubernetes throughput, network RTT, p99 latency, broker CPU or a production capacity limit.
+
+### Recent weak and rejected clients
+
+The Guard tab's read-only list shows client IP, certificate subject when available, listener, reason, offered groups, accepted/rejected action, count, first/last seen and the proxy that saw the client. Source ports are not retained. Each proxy keeps at most 1,024 entries keyed by IP/listener/reason, evicts the least recently seen entry when full and expires entries after two hours without a sighting. Restarting a proxy clears its list. IPs are personal data; the list is not persisted or used in Prometheus labels. NAT and load balancers may hide the original client IP.
+
+`GET /ui/api/guard/clients` uses the same console session protection as `/ui/api/guard`: 401 without login, 503 when console authentication is disabled, and 405 for methods other than GET after login. It returns each proxy's entries separately and reports unavailable replicas, rather than treating them as having no weak clients. The proxy's `/tls/clients` health endpoint is internal; do not publish the health port outside your trusted cluster network.

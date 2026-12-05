@@ -121,7 +121,7 @@ function guardDocsLink(text, url) {
 
 function guardLifetime(since) {
   const lasted = formatGuardDuration(since);
-  return lasted ? `This state has lasted ${lasted}.` : '';
+  return lasted ? `This condition status has lasted ${lasted}.` : '';
 }
 
 function fillGuardCard(card, guard) {
@@ -145,6 +145,7 @@ function fillGuardCard(card, guard) {
     card.appendChild(guardElement('p', 'guard-detail', `Cluster ${guard.cluster}`));
   }
   card.appendChild(guardElement('p', 'guard-detail', guard.summary));
+  if (guard.clusters.length === 1) card.appendChild(guardElement('p', 'guard-detail', guardPolicyText(guard.clusters[0].policy)));
   const lifetime = guardLifetime(guard.since);
   if (lifetime) card.appendChild(guardElement('p', 'guard-detail', lifetime));
   const links = guardElement('p', 'guard-links');
@@ -166,7 +167,7 @@ function guardPolicyText(policy) {
   const parts = [];
   if (policy.profile) parts.push(`profile ${policy.profile}`);
   if (policy.require_pq) parts.push('requirePQ on');
-  return `Proxy policy: ${parts.join(', ')}.`;
+  return `Proxy policy: ${parts.join(', ')}. ${policy.rejecting ? "Rejecting clients without ML-KEM-1024." : "Logging only; weak clients are accepted."}`;
 }
 
 function guardCheckRow(check) {
@@ -194,8 +195,8 @@ function guardClusterSection(cluster) {
   const label = guardFixLabels[cluster.state];
   const fix = label && guardDocsLink(label, cluster.docs_url);
   if (fix) section.appendChild(fix);
-  if (cluster.state === 'off') return section;
   section.appendChild(guardElement('p', 'guard-detail', guardPolicyText(cluster.policy)));
+  if (cluster.state === 'off') return section;
   const table = guardElement('table', 'guard-checks');
   const head = guardElement('tr', '');
   ['Check', 'Status', 'Result'].forEach(title => head.appendChild(guardElement('th', '', title)));
@@ -240,6 +241,7 @@ async function fetchGuard() {
   }
   if (guardCardElement) fillGuardCard(guardCardElement, guardCache);
   renderGuardOverview(guardCache);
+  fetchGuardClients();
 }
 
 function showTab(target) {
@@ -1250,3 +1252,30 @@ initLfsTab();
 document.querySelectorAll('.tab-button').forEach(button => {
   button.addEventListener('click', () => showTab(button.getAttribute('data-tab')));
 });
+
+async function fetchGuardClients() {
+  const container = document.getElementById('guard-clients');
+  if (!container) return;
+  container.innerHTML = '';
+  try {
+    const resp = await fetch('/ui/api/guard/clients');
+    if (resp.status === 401) return;
+    if (!resp.ok) throw new Error('unavailable');
+    const data = await resp.json();
+    if (!data.available) throw new Error('unavailable');
+    if (!data.clients.length) container.appendChild(guardElement('p', '', 'No recent weak or rejected TLS clients.'));
+    const table = guardElement('table', 'guard-clients');
+    const head = guardElement('tr', '');
+    ['Proxy', 'Client IP', 'Certificate subject', 'Listener', 'Reason', 'Groups offered', 'Action', 'Count', 'First seen', 'Last seen'].forEach(text => head.appendChild(guardElement('th', '', text)));
+    table.appendChild(head);
+    data.clients.forEach(client => {
+      const row = guardElement('tr', '');
+      [client.proxy, client.ip, client.subject || '', client.listener, client.reason, client.groups, client.rejected ? 'Rejected' : 'Accepted', client.count, client.first_seen, client.last_seen].forEach(text => row.appendChild(guardElement('td', '', String(text))));
+      table.appendChild(row);
+    });
+    if (data.clients.length) container.appendChild(table);
+    if (data.unavailable_proxies.length) container.appendChild(guardElement('p', '', 'Some proxies could not be read: ' + data.unavailable_proxies.join(', ')));
+  } catch (err) {
+    container.appendChild(guardElement('p', '', 'Weak client list unavailable.'));
+  }
+}

@@ -81,6 +81,10 @@ func buildGuardOptions() consolepkg.GuardOptions {
 		return options
 	}
 	options.Clusters = lister
+	options.Clients, err = consolepkg.NewKubeGuardClientLister(config)
+	if err != nil {
+		log.Printf("guard clients unavailable: %v", err)
+	}
 	return options
 }
 

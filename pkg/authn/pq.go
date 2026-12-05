@@ -34,6 +34,7 @@ import (
 )
 
 const (
+	TLSGuardEnv          = "KAFSCALE_PROXY_TLS_GUARD"
 	TLSProfileEnv        = "KAFSCALE_PROXY_TLS_PROFILE"
 	TLSRequirePQEnv      = "KAFSCALE_PROXY_TLS_REQUIRE_PQ"
 	TLSProfileHybridCNSA = "hybrid-cnsa"
@@ -149,6 +150,7 @@ func isMLDSASignature(cert *x509.Certificate) bool {
 }
 
 type TLSObserver struct {
+	rejecting   bool
 	policy      PQPolicy
 	logger      *slog.Logger
 	handshakes  *prometheus.CounterVec
@@ -158,12 +160,15 @@ type TLSObserver struct {
 	mu          sync.Mutex
 	serverCerts map[[sha256.Size]byte]struct{}
 	pending     map[string]time.Time
+	clients     map[string]WeakTLSClient
 	now         func() time.Time
 }
 
-func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration) *TLSObserver {
+func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration, guardEnabled ...bool) *TLSObserver {
 	return &TLSObserver{
 		policy:      policy,
+		rejecting:   len(guardEnabled) > 0 && guardEnabled[0] && policy.Profile == TLSProfileStrict,
+		clients:     map[string]WeakTLSClient{},
 		logger:      logger,
 		handshakes:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
 		weak:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_weak_total", Help: "Accepted proxy TLS sessions or certificates with weaker cryptography, by reason."}, []string{"reason"}),
@@ -184,34 +189,66 @@ func (o *TLSObserver) Collectors() []prometheus.Collector {
 }
 
 func (o *TLSObserver) LogStartup() {
-	o.logger.Info("proxy TLS key exchange policy", "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ, "groups", fmt.Sprint(o.policy.Groups()))
+	o.logger.Info("proxy TLS key exchange policy", "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ, "rejecting", o.rejecting, "groups", fmt.Sprint(o.policy.Groups()))
 	if o.policy.Profile == TLSProfileStrict {
 		o.logger.Warn("TLS profile "+TLSProfileStrict+": "+StrictSuiteNotice, "profile", o.policy.Profile)
 	}
 }
 
 func (o *TLSObserver) Configure(config *tls.Config, listener string) {
-	o.policy.Apply(config)
-	if o.policy.Enforced() {
-		config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if !slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts) {
-				_ = o.reject(listener, remoteAddr(hello.Conn), slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), fmt.Sprint(hello.SupportedCurves))
+	if o.rejecting {
+		o.policy.Apply(config)
+	} else if o.policy.Enforced() {
+		// Prefer the configured profile, retaining fallback groups while observing.
+		groups := o.policy.Groups()
+		for _, group := range append(slices.Clone(pqGroups), tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521) {
+			if !slices.Contains(groups, group) {
+				groups = append(groups, group)
 			}
-			return nil, nil
+		}
+		config.CurvePreferences = groups
+	}
+	// Each handshake gets its own closure, preserving the address and offered
+	// groups without retaining connections in a process-wide map.
+	getConfig, verify := config.GetConfigForClient, config.VerifyConnection
+	configure := func(c *tls.Config, remote, groups string, verify func(tls.ConnectionState) error) {
+		c.GetConfigForClient = nil
+		c.VerifyConnection = func(state tls.ConnectionState) error {
+			if o.rejecting && !o.policy.Accepts(state.CurveID) {
+				return o.reject(listener, remote, IsPQGroup(state.CurveID), groups)
+			}
+			if verify != nil {
+				if err := verify(state); err != nil {
+					return err
+				}
+			}
+			o.observeClient(state, listener, remote, groups)
+			return nil
 		}
 	}
-	verify := config.VerifyConnection
-	config.VerifyConnection = func(state tls.ConnectionState) error {
-		if o.policy.Enforced() && !o.policy.Accepts(state.CurveID) {
-			return o.reject(listener, "", IsPQGroup(state.CurveID), GroupName(state.CurveID))
+	configure(config, "", "", verify)
+	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		remote, groups := remoteAddr(hello.Conn), fmt.Sprint(hello.SupportedCurves)
+		if o.rejecting && (!slices.Contains(hello.SupportedVersions, tls.VersionTLS13) || !slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts)) {
+			_ = o.reject(listener, remote, slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), groups)
+			return nil, nil
 		}
-		if verify != nil {
-			if err := verify(state); err != nil {
-				return err
+		base, connectionVerify := config, verify
+		if getConfig != nil {
+			selected, err := getConfig(hello)
+			if err != nil {
+				return nil, err
+			}
+			if selected != nil {
+				base, connectionVerify = selected, selected.VerifyConnection
 			}
 		}
-		o.Observe(state, listener)
-		return nil
+		c := base.Clone()
+		if o.rejecting {
+			o.policy.Apply(c)
+		}
+		configure(c, remote, groups, connectionVerify)
+		return c, nil
 	}
 }
 
@@ -221,12 +258,13 @@ func (o *TLSObserver) reject(listener, remote string, pq bool, groups string) er
 		reason = "profile_mismatch"
 	}
 	o.rejected.WithLabelValues(reason).Inc()
+	o.recordClient(remote, "", listener, reason, groups, true)
 	if remote != "" {
 		o.mu.Lock()
 		o.recordRejection(remote)
 		o.mu.Unlock()
 	}
-	o.log(slog.LevelWarn, "reject:"+listener+":"+reason, "proxy TLS handshake rejected by the post-quantum policy", "listener", listener, "reason", reason, "remote_addr", remote, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)
+	o.log(slog.LevelWarn, "reject:"+listener+":"+clientIP(remote)+":"+reason, "proxy TLS handshake rejected by the post-quantum policy", "listener", listener, "reason", reason, "remote_addr", remote, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)
 	return fmt.Errorf("%w (%s)", ErrKeyExchangeRejected, reason)
 }
 
@@ -274,21 +312,38 @@ func remoteAddr(conn net.Conn) string {
 }
 
 func (o *TLSObserver) Observe(state tls.ConnectionState, listener string) {
+	o.observeClient(state, listener, "", "")
+}
+
+func (o *TLSObserver) observeClient(state tls.ConnectionState, listener, remote, groups string) {
+	subject := ""
+	if len(state.PeerCertificates) > 0 {
+		subject = state.PeerCertificates[0].Subject.String()
+	}
+	warn := func(reason, detail string, attrs ...any) {
+		o.weak.WithLabelValues(reason).Inc()
+		o.recordClient(remote, subject, listener, reason, groups, false)
+		o.log(slog.LevelWarn, "weak:"+listener+":"+clientIP(remote)+":"+reason, "weak proxy TLS cryptography", append([]any{"listener", listener, "reason", reason, "remote_addr", remote, "subject", subject, "client_groups", groups, "detail", detail}, attrs...)...)
+	}
 	group := GroupName(state.CurveID)
 	pq := IsPQGroup(state.CurveID)
 	o.handshakes.WithLabelValues(group).Inc()
 	o.log(slog.LevelInfo, "handshake:"+listener+":"+group, "proxy TLS handshake", "listener", listener, "negotiated_group", group, "pq", pq, "tls_version", tls.VersionName(state.Version), "cipher_suite", tls.CipherSuiteName(state.CipherSuite))
 	if !pq {
-		o.warn(listener, "classical_kex", "the key exchange group is not an ML-KEM hybrid or ML-KEM", "negotiated_group", group)
+		warn("classical_kex", "the key exchange group is not an ML-KEM hybrid or ML-KEM", "negotiated_group", group)
 	}
 	if state.Version < tls.VersionTLS13 {
-		o.warn(listener, "old_tls", "the connection uses a TLS version below 1.3", "tls_version", tls.VersionName(state.Version))
+		warn("old_tls", "the connection uses a TLS version below 1.3", "tls_version", tls.VersionName(state.Version))
 	}
-	if o.policy.Profile != "" && !strings.Contains(tls.CipherSuiteName(state.CipherSuite), "AES_256") {
-		o.warn(listener, "weak_suite", "the cipher suite is not AES-256", "cipher_suite", tls.CipherSuiteName(state.CipherSuite), "profile", o.policy.Profile)
+	if !strings.Contains(tls.CipherSuiteName(state.CipherSuite), "AES_256") {
+		warn("weak_suite", "the cipher suite is not AES-256", "cipher_suite", tls.CipherSuiteName(state.CipherSuite), "profile", o.policy.Profile)
 	}
 	if len(state.PeerCertificates) > 0 {
-		o.checkCertificate(state.PeerCertificates[0], "peer", listener)
+		if !IsMLDSA(state.PeerCertificates[0]) {
+			warn("classical_cert", "the leaf certificate key is not ML-DSA")
+		} else {
+			o.checkCertificate(state.PeerCertificates[0], "peer", listener)
+		}
 	}
 }
 
@@ -362,6 +417,17 @@ func (l *logLimiter) allow(key string) (bool, int) {
 		return false, 0
 	}
 	suppressed := l.suppressed[key]
+	if len(l.last) >= 4096 {
+		oldest := ""
+		var at time.Time
+		for k, seen := range l.last {
+			if oldest == "" || seen.Before(at) {
+				oldest, at = k, seen
+			}
+		}
+		delete(l.last, oldest)
+		delete(l.suppressed, oldest)
+	}
 	l.last[key] = now
 	delete(l.suppressed, key)
 	return true, suppressed

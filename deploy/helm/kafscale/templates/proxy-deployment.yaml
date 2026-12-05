@@ -167,6 +167,10 @@ spec:
               value: {{ $pqRequire | quote }}
 {{- end }}
 {{- end }}
+{{- if .Values.operator.proxyTLSFloorGuard.enabled }}
+            - name: KAFSCALE_PROXY_TLS_GUARD
+              value: "true"
+{{- end }}
             - name: KAFSCALE_PROXY_ADDR
               value: ":{{ .Values.proxy.service.port }}"
             - name: KAFSCALE_PROXY_ADVERTISED_PORT

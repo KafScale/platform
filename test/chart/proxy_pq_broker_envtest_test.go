@@ -206,7 +206,7 @@ func TestOperatorProxyPQBrokerNamespace(t *testing.T) {
 	assertDeniedWith(t, "a tenant forging a broker Pod", dev.Create(ctx, ownedBy(barePod(clusterNS, "demo-broker-1", brokerLabels, keyVolume("identity")), "StatefulSet", "demo-broker")), brokerDenial)
 	assertDeniedWith(t, "the ReplicaSet controller creating a key Pod for a tenant workload", replicaSets.Create(ctx, ownedBy(barePod(clusterNS, "rogue-abc12", map[string]string{"app": "rogue"}, keyVolume("identity")), "ReplicaSet", "rogue-abc")), brokerDenial)
 	assertDeniedWith(t, "the ReplicaSet controller creating a key Pod that only looks like the proxy", replicaSets.Create(ctx, ownedBy(barePod(clusterNS, "demo-lfs-proxy-x", map[string]string{"app": "kafscale-lfs-proxy", "cluster": "demo"}, keyVolume("identity")), "ReplicaSet", "demo-lfs-proxy-7d9f")), brokerDenial)
-	strictEnv := []any{map[string]any{"name": authn.TLSProfileEnv, "value": authn.TLSProfileStrict}, map[string]any{"name": "KAFSCALE_PROXY_TLS_REQUIRE_PQ", "value": "false"}}
+	strictEnv := []any{map[string]any{"name": authn.TLSGuardEnv, "value": "true"}, map[string]any{"name": authn.TLSProfileEnv, "value": authn.TLSProfileStrict}, map[string]any{"name": "KAFSCALE_PROXY_TLS_REQUIRE_PQ", "value": "false"}}
 	sharedProxy := operatorPod("shared-lfs-proxy-5c6d-x2k4p", "shared", operatorImage, strictEnv, func(spec map[string]any) {
 		spec["volumes"] = append(spec["volumes"].([]any), map[string]any{"name": "identity", "secret": map[string]any{"secretName": "shared-identity"}})
 		container := spec["containers"].([]any)[0].(map[string]any)

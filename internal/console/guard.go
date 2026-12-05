@@ -121,6 +121,7 @@ type GuardClusterLister interface {
 
 type GuardOptions struct {
 	Enabled  bool
+	Clients  GuardClientLister
 	Clusters GuardClusterLister
 }
 
@@ -139,6 +140,7 @@ type guardCheck struct {
 type guardPolicy struct {
 	Profile   string `json:"profile"`
 	RequirePQ bool   `json:"require_pq"`
+	Rejecting bool   `json:"rejecting"`
 }
 
 type guardCluster struct {
@@ -223,7 +225,11 @@ func guardChecks(cluster *kafscalev1.KafscaleCluster) []guardCheck {
 	for _, name := range guardConditionOrder {
 		for _, condition := range cluster.Status.Conditions {
 			if condition.Type == name && (name != guardPolicyCondition || cluster.Spec.LfsProxy.Enabled) {
-				checks = append(checks, guardCheckFor(condition, cluster.Generation))
+				check := guardCheckFor(condition, cluster.Generation)
+				if name == guardPolicyCondition && check.Severity == guardSeverityOK && cluster.Spec.Proxy.TLS.PQ.Profile == "" && !cluster.Spec.Proxy.TLS.PQ.RequirePQ {
+					check.Summary = "No proxy TLS policy is set."
+				}
+				checks = append(checks, check)
 			}
 		}
 	}
@@ -253,7 +259,7 @@ func guardNewest(checks []guardCheck) string {
 func guardClusterFor(enabled bool, cluster *kafscalev1.KafscaleCluster) guardCluster {
 	pq := cluster.Spec.Proxy.TLS.PQ
 	profile := strings.TrimSpace(pq.Profile)
-	result := guardCluster{Namespace: cluster.Namespace, Name: cluster.Name, Policy: guardPolicy{Profile: profile, RequirePQ: pq.RequirePQ}, Checks: []guardCheck{}}
+	result := guardCluster{Namespace: cluster.Namespace, Name: cluster.Name, Policy: guardPolicy{Profile: profile, RequirePQ: pq.RequirePQ, Rejecting: enabled && cluster.Spec.LfsProxy.Enabled && profile == "pq-strict"}, Checks: []guardCheck{}}
 	if !enabled {
 		result.State, result.Summary, result.DocsURL = guardStateOff, "The quantum guard is not enabled, so the proxy is not protected against a forwarding key leak or a classical key exchange.", guardDocsStageB
 		result.Headline = guardHeadlines[result.State]
@@ -278,10 +284,15 @@ func guardClusterFor(enabled bool, cluster *kafscalev1.KafscaleCluster) guardClu
 		result.State, result.Summary, result.Since, result.DocsURL = guardStateNoPolicy, "The guard is on and no quantum safe proxy policy is set yet. This is a normal step before you set a profile or requirePQ.", guardNewest(result.Checks), guardDocsStageB
 	case guardPendingChecks(cluster, result.Checks):
 		result.State, result.Reason, result.Summary, result.DocsURL = guardStateDegraded, guardPendingReason, "A proxy policy is set, but the operator has not reported every guard check yet.", guardDocsStageB
+	case !result.Policy.Rejecting:
+		result.State, result.Summary, result.Since, result.DocsURL = guardStateNoPolicy, "The guard is on. The proxy accepts weak TLS clients and logs warnings; only pq-strict rejects them.", guardNewest(result.Checks), guardDocsStageB
 	default:
-		result.State, result.Summary, result.Since = guardStateProtected, "The guard is on, a quantum safe proxy policy is applied and every guard check is True.", guardNewest(result.Checks)
+		result.State, result.Summary, result.Since = guardStateProtected, "The guard is on and pq-strict rejects clients without ML-KEM-1024. All guard checks passed; classical certificates and non AES-256 suites still produce warnings.", guardNewest(result.Checks)
 	}
 	result.Headline = guardHeadlines[result.State]
+	if result.State == guardStateNoPolicy && cluster.Spec.LfsProxy.Enabled && (profile != "" || pq.RequirePQ) {
+		result.Headline = "On, logging"
+	}
 	return result
 }
 
@@ -295,9 +306,6 @@ func guardHasCondition(cluster *kafscalev1.KafscaleCluster, kind string) bool {
 }
 
 func guardOverview(enabled bool, clusters []kafscalev1.KafscaleCluster) guardResponse {
-	for i := range clusters {
-		enabled = enabled || guardHasCondition(&clusters[i], guardBrokerCondition) || guardHasCondition(&clusters[i], guardProxyCondition)
-	}
 	response := guardResponse{Available: true, GuardEnabled: enabled, Clusters: []guardCluster{}}
 	for i := range clusters {
 		response.Clusters = append(response.Clusters, guardClusterFor(enabled, &clusters[i]))

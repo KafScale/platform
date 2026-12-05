@@ -25,6 +25,8 @@ Licensed under the Apache License, Version 2.0 (the "License").
   expression: 'request.operation == "UPDATE" ? {{ $old }}.containers.filter(c, c.name == {{ $container }}) : []'
 - name: env
   expression: 'size(variables.proxies) == 1 && has(variables.proxies[0].env) ? variables.proxies[0].env : []'
+- name: guards
+  expression: 'variables.env.filter(e, e.name == "KAFSCALE_PROXY_TLS_GUARD")'
 - name: profiles
   expression: 'variables.env.filter(e, e.name == "KAFSCALE_PROXY_TLS_PROFILE")'
 - name: requires
@@ -63,6 +65,10 @@ Licensed under the Apache License, Version 2.0 (the "License").
 {{- $allowText := .allowText -}}
 {{- $mounts := .mounts -}}
 {{- $relax := .relax -}}
+{{- if .guard }}
+- expression: '!variables.mine || variables.allow || (variables.floorRank < 2 && variables.oldProfile < 2) || (size(variables.guards) == 1 && has(variables.guards[0].value) && variables.guards[0].value == "true" && !has(variables.guards[0].valueFrom))'
+  message: 'pq-strict requires KAFSCALE_PROXY_TLS_GUARD=true unless {{ $allowText }}'
+{{- end }}
 - expression: '!variables.mine || variables.allow || (size(variables.profiles) <= 1 && size(variables.requires) <= 1)'
   message: 'the proxy container must define KAFSCALE_PROXY_TLS_PROFILE and KAFSCALE_PROXY_TLS_REQUIRE_PQ at most once unless {{ $allowText }}'
 - expression: '!variables.mine || variables.allow || (variables.rank >= variables.floorRank && (variables.requirePQ || !params.spec.requirePQ)){{ if $relax }} || (variables.oldMine && variables.unchanged){{ end }}'
@@ -176,7 +182,7 @@ spec:
       expression: 'false'
 {{ include "kafscale.pq.variables" (dict "spec" "object.spec" "old" "oldObject.spec" "container" .container) | indent 4 }}
   validations:
-{{ include "kafscale.pq.validations" (dict "spec" "object.spec" "kind" "Pod" "allowText" "the ClusterProxyTLSFloor is lowered first, which takes two steps" "mounts" .podMounts "relax" true) | indent 4 }}
+{{ include "kafscale.pq.validations" (dict "spec" "object.spec" "kind" "Pod" "allowText" "the ClusterProxyTLSFloor is lowered first, which takes two steps" "mounts" .podMounts "relax" true "guard" $root.Values.operator.proxyTLSFloorGuard.enabled) | indent 4 }}
     - expression: '!variables.oldMine || variables.mine || !variables.floorActive'
       message: 'the proxy labels cannot be removed from a proxy pod while a ClusterProxyTLSFloor is active'
 ---

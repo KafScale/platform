@@ -41,6 +41,7 @@ func TestKeyExchangeRejectionLogsOneWarn(t *testing.T) {
 	clearProxyTLSEnv(t)
 	p := newTestPKI(t)
 	proxySecurityEnv(t, p)
+	t.Setenv(authn.TLSGuardEnv, "true")
 	t.Setenv(authn.TLSProfileEnv, authn.TLSProfileStrict)
 	security, err := loadProxySecurity()
 	if err != nil {
@@ -97,7 +98,7 @@ func TestKeyExchangeRejectionLogsOneWarn(t *testing.T) {
 func TestLFSHTTPErrorLogDropsPolicyRejections(t *testing.T) {
 	logs := &lockedBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
-	observer := authn.NewTLSObserver(authn.PQPolicy{RequirePQ: true}, logger, tlsLogInterval)
+	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, logger, tlsLogInterval, true)
 	config := &tls.Config{}
 	observer.Configure(config, authn.ListenerLFSHTTP)
 	if _, err := config.GetConfigForClient(&tls.ClientHelloInfo{SupportedCurves: []tls.CurveID{tls.X25519}, Conn: addrConn{addr: "192.0.2.7:5"}}); err != nil {

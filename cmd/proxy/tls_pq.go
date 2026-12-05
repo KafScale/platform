@@ -59,7 +59,7 @@ func loadProxyTLSObserver(ctx context.Context, logger *slog.Logger, security *pr
 	if err := policy.SelfTest(ctx); err != nil {
 		return nil, err
 	}
-	observer := authn.NewTLSObserver(policy, logger, tlsLogInterval)
+	observer := authn.NewTLSObserver(policy, logger, tlsLogInterval, os.Getenv(authn.TLSGuardEnv) == "true")
 	if !kafkaTLS && !lfsHTTPTLSEnabled() {
 		return observer, nil
 	}
