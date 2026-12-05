@@ -183,6 +183,9 @@ func (r *ClusterReconciler) deleteProxyService(ctx context.Context, cluster *kaf
 func (r *ClusterReconciler) deleteServiceObject(ctx context.Context, cluster *kafscalev1.KafscaleCluster, svc *corev1.Service, relax bool) error {
 	relaxed := false
 	if relax {
+		if err := r.beginProxyTLSRemoval(ctx, cluster, svc.Namespace); err != nil {
+			return err
+		}
 		var err error
 		relaxed, err = r.setFloorAllowIn(ctx, svc.Namespace, cluster, true)
 		if err != nil {

@@ -25,7 +25,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestDowngradeConsentSurvivesPartialReconcile(t *testing.T) {
@@ -133,6 +135,113 @@ func TestDowngradeConsentSurvivesPartialReconcile(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestResourceOnlyRemovalConsumesDowngradeConsent(t *testing.T) {
+	for _, disableLFS := range []bool{false, true} {
+		for _, failure := range []string{"none", "pending", "service", "deployment"} {
+			if !disableLFS && failure == "deployment" {
+				continue
+			}
+			for _, later := range []string{"policy", "image"} {
+				name := "metrics/" + failure + "/" + later
+				if disableLFS {
+					name = "lfs/" + failure + "/" + later
+				}
+				t.Run(name, func(t *testing.T) {
+					ctx := context.Background()
+					t.Setenv(proxyTLSGuardEnv, "true")
+					cluster, ns := gateCluster("px")
+					c, _, r := plainReconciler(t, cluster, nil, ns)
+					if err := r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}); err != nil {
+						t.Fatal(err)
+					}
+					setBrokerCondition(cluster, metav1.ConditionTrue)
+					cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+					disabled := false
+					cluster.Spec.LfsProxy.Metrics.Enabled = &disabled
+					if disableLFS {
+						cluster.Spec.LfsProxy.Enabled = false
+					}
+					reconcile := func() error {
+						if disableLFS {
+							return r.deleteLfsProxyResources(ctx, cluster)
+						}
+						return r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"})
+					}
+					if failure != "none" {
+						boom := errors.New("injected removal failure")
+						funcs := failOn(boom, "delete", "Service")
+						if failure == "deployment" {
+							funcs = failOn(boom, "delete", "Deployment")
+						}
+						if failure == "pending" {
+							funcs = &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+								if floor, ok := obj.(*unstructured.Unstructured); ok && floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] == "true" {
+									return boom
+								}
+								return c.Update(ctx, obj, opts...)
+							}}
+						}
+						wrapReconciler(t, r, funcs)
+						if err := reconcile(); !errors.Is(err, boom) {
+							t.Fatalf("expected removal failure: %v", err)
+						}
+						floor, err := r.loadProxyTLSFloor(ctx, cluster)
+						if err != nil || floor == nil {
+							t.Fatal("missing floor", err)
+						}
+						if floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] != "true" {
+							t.Fatal("failure consumed consent")
+						}
+						pending := floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] == "true"
+						if pending != (failure != "pending") {
+							t.Fatal("pending state does not match completed writes", floor.GetAnnotations())
+						}
+						// Recovery uses only persisted objects, as after an operator restart.
+						r = &ClusterReconciler{Client: c, Scheme: r.Scheme}
+					}
+					if err := reconcile(); err != nil {
+						t.Fatal(err)
+					}
+					floor, err := r.loadProxyTLSFloor(ctx, cluster)
+					if err != nil || floor == nil {
+						t.Fatal("missing floor", err)
+					}
+					if floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] != "" || floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] != "" {
+						t.Fatal("resource-only removal left consent armed", floor.GetAnnotations())
+					}
+					if err := c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyMetricsName(cluster)}, &corev1.Service{}); !apierrors.IsNotFound(err) {
+						t.Fatal("metrics Service remains", err)
+					}
+					if disableLFS {
+						if err := c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+							t.Fatal("proxy Deployment remains", err)
+						}
+						if err := c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, &corev1.Service{}); !apierrors.IsNotFound(err) {
+							t.Fatal("proxy Service remains", err)
+						}
+					}
+					cluster.Spec.LfsProxy.Enabled = true
+					if later == "policy" {
+						cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileHybridCNSA
+					} else {
+						cluster.Spec.LfsProxy.Image = "registry.example/other:2"
+					}
+					if err := r.writeLfsProxy(ctx, cluster, []string{"etcd:2379"}); err != nil {
+						t.Fatal(err)
+					}
+					deploy := &appsv1.Deployment{}
+					if err := c.Get(ctx, client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, deploy); err != nil {
+						t.Fatal(err)
+					}
+					if proxyTLSEnvPolicy(deploy.Spec.Template.Spec.Containers[0].Env).Profile != authn.TLSProfileStrict || deploy.Spec.Template.Spec.Containers[0].Image != lfsProxyImage {
+						t.Fatal("later downgrade was applied without a fresh toggle")
+					}
+				})
+			}
 		}
 	}
 }

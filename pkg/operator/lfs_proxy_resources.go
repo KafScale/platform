@@ -221,6 +221,9 @@ func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster
 	switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyName(cluster)}, deploy); {
 	case err == nil:
 		if r.adoptable(cluster, deploy) == nil {
+			if err := r.beginProxyTLSRemoval(ctx, cluster, deploy.Namespace); err != nil {
+				return err
+			}
 			if err := r.Client.Delete(ctx, deploy); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
@@ -231,7 +234,10 @@ func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster
 	if err := r.deleteProxyService(ctx, cluster, lfsProxyMetricsName(cluster)); err != nil {
 		return err
 	}
-	return r.deleteProxyService(ctx, cluster, lfsProxyName(cluster))
+	if err := r.deleteProxyService(ctx, cluster, lfsProxyName(cluster)); err != nil {
+		return err
+	}
+	return r.finishProxyTLSDowngrade(ctx, cluster)
 }
 
 func (r *ClusterReconciler) deleteLfsProxyMetricsService(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {

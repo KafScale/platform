@@ -26,6 +26,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -67,11 +68,9 @@ func TestDowngradeRetryAPI(t *testing.T) {
 	if os.Getenv("KAFSCALE_E2E_AUTH") != "1" || os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("set KAFSCALE_E2E_AUTH=1 with Kubernetes 1.35 envtest assets")
 	}
-	for _, move := range []bool{false, true} {
-		name := "metrics"
-		if move {
-			name = "namespace"
-		}
+	for _, name := range []string{"metrics", "namespace", "metrics-only", "lfs-only"} {
+		move := name == "namespace"
+		onlyRemoval := name == "metrics-only" || name == "lfs-only"
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "deploy", "helm", "kafscale", "crds")}, ErrorIfCRDPathMissing: true}
@@ -97,7 +96,12 @@ func TestDowngradeRetryAPI(t *testing.T) {
 			f.reconcile()
 			f.reconcile()
 			cluster := f.cluster
-			cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileHybridCNSA
+			if !onlyRemoval {
+				cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileHybridCNSA
+			}
+			if name == "lfs-only" {
+				cluster.Spec.LfsProxy.Enabled = false
+			}
 			cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
 			disabled := false
 			cluster.Spec.LfsProxy.Metrics.Enabled = &disabled
@@ -143,11 +147,22 @@ func TestDowngradeRetryAPI(t *testing.T) {
 			f.r = &ClusterReconciler{Client: c, Scheme: scheme}
 			f.reconcile()
 			deployment := &appsv1.Deployment{}
-			if err := c.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyName(cluster)}, deployment); err != nil {
-				t.Fatal(err)
-			}
-			if proxyTLSEnvPolicy(deployment.Spec.Template.Spec.Containers[0].Env).Profile != authn.TLSProfileHybridCNSA {
-				t.Fatal("downgrade did not finish after restart")
+			key := client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyName(cluster)}
+			if name == "lfs-only" {
+				if err := c.Get(ctx, key, deployment); !apierrors.IsNotFound(err) {
+					t.Fatal("Deployment remains", err)
+				}
+			} else {
+				if err := c.Get(ctx, key, deployment); err != nil {
+					t.Fatal(err)
+				}
+				want := authn.TLSProfileHybridCNSA
+				if onlyRemoval {
+					want = authn.TLSProfileStrict
+				}
+				if proxyTLSEnvPolicy(deployment.Spec.Template.Spec.Containers[0].Env).Profile != want {
+					t.Fatal("wrong policy after restart")
+				}
 			}
 			floor, err = f.r.loadProxyTLSFloor(ctx, cluster)
 			if err != nil || floor == nil || floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] != "" || floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] != "" {
@@ -165,6 +180,21 @@ func TestDowngradeRetryAPI(t *testing.T) {
 			for _, svc := range services.Items {
 				if svc.Name == lfsProxyMetricsName(cluster) {
 					t.Fatal("metrics Service remains")
+				}
+			}
+			if onlyRemoval {
+				cluster = f.cluster
+				cluster.Spec.LfsProxy.Enabled = true
+				cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileHybridCNSA
+				if err := c.Update(ctx, cluster); err != nil {
+					t.Fatal(err)
+				}
+				f.reconcile()
+				if err := c.Get(ctx, key, deployment); err != nil {
+					t.Fatal(err)
+				}
+				if proxyTLSEnvPolicy(deployment.Spec.Template.Spec.Containers[0].Env).Profile != authn.TLSProfileStrict {
+					t.Fatal("subsequent downgrade reused consumed consent")
 				}
 			}
 		})

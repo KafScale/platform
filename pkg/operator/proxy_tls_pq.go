@@ -525,6 +525,27 @@ func (r *ClusterReconciler) downgradeArmed(ctx context.Context, cluster *kafscal
 	return armed, err
 }
 
+// Record destructive resource operations before their first write, including
+// operations that do not change the floor's policy or image.
+func (r *ClusterReconciler) beginProxyTLSRemoval(ctx context.Context, cluster *kafscalev1.KafscaleCluster, namespace string) error {
+	if !proxyTLSGuardEnabled() {
+		return nil
+	}
+	trusted, err := r.downgradeTrusted(ctx, cluster)
+	if err != nil || !trusted {
+		return err
+	}
+	floor, err := r.loadProxyTLSFloorIn(ctx, namespace, cluster)
+	if err != nil || floor == nil {
+		return err
+	}
+	if !operatorReleaseFloor(floor) || floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] == "true" {
+		return nil
+	}
+	markDowngradeState(floor, true, true)
+	return r.Client.Update(ctx, floor)
+}
+
 func (r *ClusterReconciler) finishProxyTLSDowngrade(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {
 	floor, err := r.loadProxyTLSFloor(ctx, cluster)
 	if err != nil || floor == nil {
