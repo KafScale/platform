@@ -273,7 +273,7 @@ func TestProxyTLSPolicyValidation(t *testing.T) {
 		{authn.PQPolicy{Profile: authn.TLSProfileStrict}, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}, false},
 		{authn.PQPolicy{RequirePQ: true}, authn.PQPolicy{}, false},
 	} {
-		if proxyTLSWeaker(tc.next, tc.current) != tc.weaker {
+		if tc.next.WeakerThan(tc.current) != tc.weaker {
 			t.Fatal(tc)
 		}
 	}

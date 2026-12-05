@@ -222,7 +222,7 @@ What this does not cover:
 | --- | --- | --- | --- | --- |
 | `KAFSCALE_PROXY_TLS_REQUIRE_PQ` | `proxy.tls.pq.requirePQ` | `spec.proxy.tls.pq.requirePQ` | false | Reject handshakes that do not negotiate an ML-KEM group |
 | `KAFSCALE_PROXY_TLS_PROFILE` | `proxy.tls.pq.profile` | `spec.proxy.tls.pq.profile` | empty | Key exchange profile, see the table below |
-| none | `proxy.tls.pq.allowDowngrade` | `spec.proxy.tls.pq.allowDowngrade` | false | Allow one change to a weaker setting |
+| none | `proxy.tls.pq.allowDowngrade` | `spec.proxy.tls.pq.allowDowngrade` | false | Allow one change to a weaker setting. With the operator guard on, only a cluster admin may set it on a KafscaleCluster, see [Who may lower the policy](#who-may-lower-the-policy) |
 
 | Profile | Key exchange | TLS version | Notes |
 | --- | --- | --- | --- |
@@ -319,6 +319,19 @@ spec:
 #### Proxy image changes
 
 - `spec.lfsProxy.image` other than the operator built-in image or an image listed in `operator.proxyTLSFloorGuard.allowedProxyImages` is a downgrade. It needs `spec.proxy.tls.pq.allowDowngrade: true`, emits the Events `ProxyImageDowngradeBlocked` or `ProxyImageDowngrade`, and the operator keeps the image of the floor until it is allowed.
+#### Who may lower the policy
+
+- The strength order is `pq-strict`, then `hybrid-cnsa`, then no profile. `requirePQ: true` is stronger than `false`. Lowering means a move down that order, `requirePQ` from true to false, or removing `spec.proxy.tls.pq`. Any change away from `pq-strict` is lowering.
+- With the guard on, only a cluster admin may lower the policy of a KafscaleCluster. A cluster admin is a member of `system:masters`, or a user whom RBAC allows every verb on every resource in every API group cluster wide, the same as in the policies above. `proxy.guard.trustedSubjects` do not count here. The policy `<release namespace>-<release>-operator-pq-downgrade` denies anyone else:
+  - creating a KafscaleCluster with `spec.proxy.tls.pq.allowDowngrade: true`,
+  - setting `allowDowngrade` to true on an existing cluster,
+  - lowering `spec.proxy.tls.pq` as described above, even when `allowDowngrade` is already true,
+  - deleting a KafscaleCluster whose `allowDowngrade` is true, because that also removes its floors. A delete while the namespace is being deleted is still admitted.
+- This covers `kubectl edit`, `kubectl patch` (merge, JSON and strategic), `kubectl apply` and server-side apply, and both API versions, because they all reach the API server as the same create or update. Unchanged writes, raising the policy and setting `allowDowngrade` back to false stay open to anyone who may write the cluster. Disabling LFS or metrics needs `allowDowngrade`, so it is a cluster admin task too.
+- The operator also checks who could have written a downgrade. With a dedicated proxy namespace it applies a weaker spec only while `BrokerNamespaceIsolated` is `True`. Otherwise it keeps the applied policy and sets `ProxyTLSPolicyDowngradeBlocked` to `True`, with a message that names the reason. A subject that could write the cluster when the downgrade was written may have written it, so after you remove such access, rotate the forwarding key as `ForwardingKeyRotationRequired` asks, and check `spec.proxy.tls.pq` before the operator applies it.
+- After a downgrade to no policy, the operator keeps checking the cluster namespace while the key history of the cluster has an entry, so `ForwardingKeyRotationRequired` does not disappear with the policy.
+- A default under `spec.proxy` in the served KafscaleCluster CRD would change stored clusters without any write. The operator treats such a CRD as outdated: `ProxyNamespaceIsolated` is `False` with the reason `KafscaleClusterCRDOutdated`, and the applied policy is kept until the CRDs of this release are applied again.
+
 #### Admin-level limits
 
 - Admin-level limits remain. The policies do not stop a cluster administrator who deletes a policy or its binding, edits the `ValidatingAdmissionPolicy` objects, or runs an API server with the `ValidatingAdmissionPolicy` admission plugin disabled. `helm template` renders the policies only when the capability or Kubernetes 1.30 or later is passed. Restrict who may change `admissionregistration.k8s.io` objects. Ingress and Gateway API objects can route to the proxy Service from outside the proxy TLS listener, so restrict who may create them in front of the proxy, and deny `externalIPs` cluster wide with the `DenyServiceExternalIPs` admission plugin or a policy of your own.

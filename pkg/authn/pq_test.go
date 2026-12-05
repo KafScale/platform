@@ -592,3 +592,31 @@ func TestPQSelfTestFailures(t *testing.T) {
 		t.Fatal("classical negotiation accepted", err)
 	}
 }
+
+func TestPQPolicyStrengthOrder(t *testing.T) {
+	none, hybrid, strict := PQPolicy{}, PQPolicy{Profile: TLSProfileHybridCNSA}, PQPolicy{Profile: TLSProfileStrict}
+	if none.Strength() != 0 || hybrid.Strength() != 1 || strict.Strength() != 2 {
+		t.Fatal(none.Strength(), hybrid.Strength(), strict.Strength())
+	}
+	required := PQPolicy{Profile: TLSProfileStrict, RequirePQ: true}
+	for _, tc := range []struct {
+		next, current PQPolicy
+		weaker        bool
+	}{
+		{hybrid, strict, true},
+		{none, strict, true},
+		{none, hybrid, true},
+		{PQPolicy{RequirePQ: true}, strict, true},
+		{strict, required, true},
+		{PQPolicy{Profile: TLSProfileHybridCNSA, RequirePQ: true}, required, true},
+		{strict, strict, false},
+		{required, strict, false},
+		{strict, hybrid, false},
+		{hybrid, none, false},
+		{PQPolicy{RequirePQ: true}, none, false},
+	} {
+		if got := tc.next.WeakerThan(tc.current); got != tc.weaker {
+			t.Fatalf("%+v weaker than %+v: got %t", tc.next, tc.current, got)
+		}
+	}
+}

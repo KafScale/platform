@@ -94,24 +94,10 @@ func proxyTLSPolicy(cluster *kafscalev1.KafscaleCluster) (authn.PQPolicy, error)
 	return policy, nil
 }
 
-func proxyTLSRank(policy authn.PQPolicy) int {
-	switch policy.Profile {
-	case authn.TLSProfileStrict:
-		return 2
-	case authn.TLSProfileHybridCNSA:
-		return 1
-	}
-	return 0
-}
-
-func proxyTLSWeaker(next, current authn.PQPolicy) bool {
-	return proxyTLSRank(next) < proxyTLSRank(current) || (current.RequirePQ && !next.RequirePQ)
-}
-
 func strongestProxyTLSPolicy(policies ...authn.PQPolicy) authn.PQPolicy {
 	var best authn.PQPolicy
 	for _, policy := range policies {
-		if proxyTLSRank(policy) > proxyTLSRank(best) {
+		if policy.Strength() > best.Strength() {
 			best.Profile = policy.Profile
 		}
 		if policy.RequirePQ {
@@ -386,7 +372,7 @@ func (r *ClusterReconciler) applyProxyTLSFloor(ctx context.Context, cluster *kaf
 	fillProxyTLSFloor(desired, cluster, policy, image)
 	desiredAnnotations := desired.GetAnnotations()
 	delete(desiredAnnotations, proxyTLSAllowDowngradeAnnotation)
-	changing := proxyTLSWeaker(policy, stored) || !equality.Semantic.DeepEqual(protectedFloorFields(floor), protectedFloorFields(desired))
+	changing := policy.WeakerThan(stored) || !equality.Semantic.DeepEqual(protectedFloorFields(floor), protectedFloorFields(desired))
 	annotations := floor.GetAnnotations()
 	if annotations == nil {
 		annotations = map[string]string{}
@@ -473,7 +459,7 @@ func (r *ClusterReconciler) resolveProxyTLSPolicy(ctx context.Context, cluster *
 	if parsed, ok := parseProxyTLSPolicyAnnotation(liveAnn); ok {
 		held = strongestProxyTLSPolicy(held, parsed)
 	}
-	if proxyTLSWeaker(spec, held) && !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
+	if _, distrusted := downgradeDistrust(cluster); spec.WeakerThan(held) && (!cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || distrusted) {
 		return held, true, nil
 	}
 	return spec, false, nil
@@ -482,6 +468,13 @@ func (r *ClusterReconciler) resolveProxyTLSPolicy(ctx context.Context, cluster *
 func (r *ClusterReconciler) reportProxyTLSEvents(ctx context.Context, cluster *kafscalev1.KafscaleCluster, beforeEnv []corev1.EnvVar, beforeAnn string, applied authn.PQPolicy, blocked bool, result controllerutil.OperationResult) {
 	logger := ctrl.LoggerFrom(ctx).WithValues("cluster", cluster.Name, "profile", applied.Profile, "require_pq", applied.RequirePQ)
 	if blocked {
+		if reason, distrusted := downgradeDistrust(cluster); distrusted && cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
+			logger.Info("WARNING: proxy TLS post-quantum policy downgrade held back until "+brokerNamespaceCondition+" is True", "reason", reason)
+			if r.Recorder != nil {
+				r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, proxyTLSDowngradeBlockedReason, "Blocked", "%s", untrustedDowngradeMessage(cluster, applied, reason))
+			}
+			return
+		}
 		logger.Info("WARNING: proxy TLS post-quantum policy downgrade refused; set spec.proxy.tls.pq.allowDowngrade to apply the weaker spec")
 		if r.Recorder != nil {
 			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, proxyTLSDowngradeBlockedReason, "Blocked", "proxy TLS policy downgrade to profile %q require_pq=%t was refused; the last applied policy was kept. Set spec.proxy.tls.pq.allowDowngrade to true to apply it, then set it back to false", cluster.Spec.Proxy.TLS.PQ.Profile, cluster.Spec.Proxy.TLS.PQ.RequirePQ)
@@ -494,13 +487,13 @@ func (r *ClusterReconciler) reportProxyTLSEvents(ctx context.Context, cluster *k
 	beforeAnnPolicy, hasAnn := parseProxyTLSPolicyAnnotation(beforeAnn)
 	if hasAnn && beforeEnvPolicy != beforeAnnPolicy {
 		eventType := corev1.EventTypeNormal
-		if proxyTLSWeaker(beforeEnvPolicy, beforeAnnPolicy) {
+		if beforeEnvPolicy.WeakerThan(beforeAnnPolicy) {
 			eventType = corev1.EventTypeWarning
 		}
 		logger.Info("proxy TLS post-quantum policy restored after a Deployment edit")
 		r.Recorder.Eventf(cluster, nil, eventType, proxyTLSRestoreReason, "Reconcile", "proxy TLS policy restored to profile %q require_pq=%t after a Deployment edit", applied.Profile, applied.RequirePQ)
 	}
-	if hasAnn && proxyTLSWeaker(applied, beforeAnnPolicy) && cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
+	if hasAnn && applied.WeakerThan(beforeAnnPolicy) && cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
 		logger.Info("WARNING: proxy TLS post-quantum policy downgraded; set spec.proxy.tls.pq.allowDowngrade back to false")
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, proxyTLSDowngradeReason, "Downgrade", "proxy TLS policy downgraded from profile %q require_pq=%t to profile %q require_pq=%t; set spec.proxy.tls.pq.allowDowngrade back to false", beforeAnnPolicy.Profile, beforeAnnPolicy.RequirePQ, applied.Profile, applied.RequirePQ)
 	}
@@ -513,16 +506,25 @@ func (r *ClusterReconciler) setProxyTLSDowngradeCondition(cluster *kafscalev1.Ka
 		ObservedGeneration: cluster.Generation,
 		LastTransitionTime: metav1.Now(),
 	}
-	if blocked {
+	reason, distrusted := downgradeDistrust(cluster)
+	switch {
+	case decision.blocked && distrusted && cluster.Spec.Proxy.TLS.PQ.AllowDowngrade:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, proxyTLSDowngradeBlockedReason, untrustedDowngradeMessage(cluster, applied, reason)
+	case blocked:
 		condition.Status = metav1.ConditionTrue
 		condition.Reason = proxyTLSDowngradeBlockedReason
 		condition.Message = fmt.Sprintf("spec.proxy.tls.pq or spec.lfsProxy.image is weaker than the last applied policy (profile %q require_pq=%t, image %q); set allowDowngrade to apply it", applied.Profile, applied.RequirePQ, decision.image)
-	} else {
+	default:
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = "ProxyTLSPolicyApplied"
 		condition.Message = fmt.Sprintf("proxy TLS policy is profile %q require_pq=%t", applied.Profile, applied.RequirePQ)
 	}
 	meta.SetStatusCondition(&cluster.Status.Conditions, condition)
+}
+
+func untrustedDowngradeMessage(cluster *kafscalev1.KafscaleCluster, applied authn.PQPolicy, reason string) string {
+	pq := cluster.Spec.Proxy.TLS.PQ
+	return fmt.Sprintf("spec.proxy.tls.pq lowers the policy to profile %q require_pq=%t, but %s is not True (%s), so a subject that is not a cluster admin may have written it; the operator keeps profile %q require_pq=%t until %s is True. A cluster admin must remove that access, rotate the forwarding key if asked, and check spec.proxy.tls.pq before it is applied", pq.Profile, pq.RequirePQ, brokerNamespaceCondition, reason, applied.Profile, applied.RequirePQ, brokerNamespaceCondition)
 }
 
 func holdBackProxyTLSCondition(cluster *kafscalev1.KafscaleCluster) {

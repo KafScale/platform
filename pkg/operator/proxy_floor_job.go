@@ -222,10 +222,6 @@ func waitCRDEstablished(ctx context.Context, c client.Client, name string, timeo
 	})
 }
 
-func floorProfileRank(profile string) int {
-	return proxyTLSRank(authn.PQPolicy{Profile: profile})
-}
-
 func jobImageAllowed(opts FloorJobOptions) bool {
 	return opts.Image == opts.ChartImage || contains(opts.AllowedImages, opts.Image)
 }
@@ -263,7 +259,7 @@ func applyHelmFloor(ctx context.Context, c client.Client, opts FloorJobOptions) 
 	liveProfile, _, _ := unstructured.NestedString(live.Object, "spec", "profile")
 	liveRequire, _, _ := unstructured.NestedBool(live.Object, "spec", "requirePQ")
 	liveImage, _, _ := unstructured.NestedString(live.Object, "spec", "image")
-	weaker := floorProfileRank(opts.Profile) < floorProfileRank(liveProfile) || (liveRequire && !opts.RequirePQ)
+	weaker := authn.PQPolicy{Profile: opts.Profile, RequirePQ: opts.RequirePQ}.WeakerThan(authn.PQPolicy{Profile: liveProfile, RequirePQ: liveRequire})
 	protected := !reflect.DeepEqual(floorProtected(live), floorProtected(desired)) || !reflect.DeepEqual(live.GetLabels(), desired.GetLabels())
 	consent := weaker || (liveImage != opts.Image && !jobImageAllowed(opts))
 	if (weaker || protected) && !liveAllow {
