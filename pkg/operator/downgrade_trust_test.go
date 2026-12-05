@@ -113,7 +113,7 @@ func (f *downgradeFlow) expect(why, profile, broker string, blocked bool) {
 	if held == nil || (held.Status == metav1.ConditionTrue) != blocked {
 		f.t.Fatalf("%s: %s is %v", why, proxyTLSDowngradeBlockedCondition, held)
 	}
-	if blocked && f.cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && !strings.Contains(held.Message, "set allowDowngrade to false, wait until this message changes") {
+	if blocked && f.cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && !strings.Contains(held.Message, "Set allowDowngrade to false, then set it to true again") {
 		f.t.Fatalf("%s: %s", why, held.Message)
 	}
 }
@@ -213,7 +213,7 @@ func runDowngradeAfterAccessRemoval(t *testing.T, c client.Client, r *ClusterRec
 	f.reconcile()
 	f.reconcile()
 	f.expect("after the rotation the downgrade stays held until an admin sets allowDowngrade again", "pq-strict/true", brokerNamespaceCondition, true)
-	if held := conditionOf(f.cluster, proxyTLSDowngradeBlockedCondition); !strings.Contains(held.Message, "has not seen allowDowngrade false") || f.armed() {
+	if held := conditionOf(f.cluster, proxyTLSDowngradeBlockedCondition); !strings.Contains(held.Message, "has not been seen false") || f.armed() {
 		t.Fatal("the floor stays disarmed", held.Message)
 	}
 	f.setAllow(false)
@@ -568,7 +568,6 @@ func TestHeldProxyTLSChangesNamesTheFields(t *testing.T) {
 		`spec.proxy.tls.pq.profile "hybrid-cnsa" (applied "pq-strict")`,
 		`spec.proxy.tls.pq.requirePQ false (applied true)`,
 		`spec.lfsProxy.image "registry.example/other:1" (applied "` + lfsProxyImage + `")`,
-		"differ from what is applied",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatal(got, "missing", want)
@@ -595,5 +594,90 @@ func TestHeldProxyTLSChangesNamesTheFields(t *testing.T) {
 	}
 	if strings.Contains(condition.Message, "spec.proxy.tls.pq.profile") || strings.Contains(strings.ToLower(condition.Message), "secret") {
 		t.Fatal("the message must list only the fields that differ, and never secrets", condition.Message)
+	}
+}
+
+func TestHeldProxyTLSMessagesStayShort(t *testing.T) {
+	t.Setenv(proxyTLSGuardEnv, "true")
+	guidance := "Set allowDowngrade to false, then set it to true again"
+	longImage := "registry.example/" + strings.Repeat("x", 40000) + ":1"
+	appliedImage := "registry.example/" + strings.Repeat("y", 40000) + ":9"
+	cluster := dedicated("demo", "tenant", "px")
+	cluster.Spec.Proxy.TLS.PQ = kafscalev1.ProxyTLSPQSpec{Profile: authn.TLSProfileHybridCNSA, AllowDowngrade: true}
+	cluster.Spec.LfsProxy.Image = longImage
+	applied := authn.PQPolicy{Profile: authn.TLSProfileStrict, RequirePQ: true}
+	setBrokerCondition(cluster, metav1.ConditionFalse)
+	cluster.Status.Conditions[0].Reason = brokerKeyRotationReason
+
+	assertShort := func(name, message string) {
+		t.Helper()
+		if len([]rune(message)) > heldProxyTLSMessageLimit {
+			t.Fatalf("%s is %d runes, want at most %d: %q", name, len([]rune(message)), heldProxyTLSMessageLimit, message)
+		}
+		if !strings.Contains(message, guidance) && !strings.Contains(message, "including changes others wrote") {
+			t.Fatalf("%s lost the guidance: %q", name, message)
+		}
+		if strings.Contains(message, strings.Repeat("x", 200)) || strings.Contains(message, strings.Repeat("y", 200)) {
+			t.Fatalf("%s did not shorten the image: %q", name, message)
+		}
+		if !strings.Contains(message, "...") {
+			t.Fatalf("%s must end a long image with ...: %q", name, message)
+		}
+	}
+
+	distrusted := heldDowngradeMessage(cluster, applied, appliedImage)
+	assertShort("a distrusted hold", distrusted)
+	if !strings.Contains(distrusted, brokerKeyRotationReason) || !strings.HasSuffix(distrusted, guidance) {
+		t.Fatal("the distrust guidance must be intact at the end", distrusted)
+	}
+
+	cluster.Status.Conditions[0].Status = metav1.ConditionTrue
+	armed := heldDowngradeMessage(cluster, applied, appliedImage)
+	assertShort("a hold waiting for allowDowngrade", armed)
+	if !strings.HasSuffix(armed, guidance) {
+		t.Fatal("the toggle guidance must be intact at the end", armed)
+	}
+
+	r := &ClusterReconciler{Recorder: events.NewFakeRecorder(4)}
+	r.setProxyTLSDowngradeCondition(cluster, proxyTLSDecision{policy: applied, image: appliedImage, blocked: true, imageBlocked: true})
+	condition := conditionOf(cluster, proxyTLSDowngradeBlockedCondition)
+	if condition == nil {
+		t.Fatal("missing condition")
+	}
+	assertShort("the blocked condition", condition.Message)
+	if !strings.HasSuffix(condition.Message, guidance) {
+		t.Fatal(condition.Message)
+	}
+
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = false
+	r.setProxyTLSDowngradeCondition(cluster, proxyTLSDecision{policy: applied, image: appliedImage, imageBlocked: true})
+	condition = conditionOf(cluster, proxyTLSDowngradeBlockedCondition)
+	assertShort("the condition while allowDowngrade is false", condition.Message)
+	if !strings.Contains(condition.Message, "including changes others wrote") || !strings.HasSuffix(condition.Message, "including changes others wrote") {
+		t.Fatal(condition.Message)
+	}
+
+	recorder := r.Recorder.(*events.FakeRecorder)
+	r.reportProxyTLSEvents(context.Background(), cluster, nil, "", applied, appliedImage, true, controllerutil.OperationResultNone)
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	r.reportProxyTLSEvents(context.Background(), cluster, nil, "", applied, appliedImage, true, controllerutil.OperationResultNone)
+	if got := drain(recorder); !strings.Contains(got, guidance) || strings.Contains(got, strings.Repeat("x", 200)) {
+		t.Fatal("the Warning event must stay short and keep the guidance", got)
+	}
+	r.reportProxyImageEvents(context.Background(), cluster, proxyTLSDecision{image: appliedImage, imageBlocked: true}, true)
+	got := drain(recorder)
+	if !strings.Contains(got, "last applied image") || strings.Contains(got, strings.Repeat("x", 200)) || strings.Contains(got, strings.Repeat("y", 200)) {
+		t.Fatal("the image-blocked event must shorten the image", got)
+	}
+	if ev := got; len([]rune(ev)) > heldProxyTLSMessageLimit {
+		t.Fatalf("the image-blocked event is %d runes: %q", len([]rune(ev)), ev)
+	}
+
+	short := heldProxyTLSChanges(cluster, applied, lfsProxyImage)
+	if !strings.Contains(short, `spec.lfsProxy.image "registry.example/`+strings.Repeat("x", 80)) || !strings.HasSuffix(shortenHeldValue(longImage), "...") || len([]rune(shortenHeldValue(longImage))) != heldProxyTLSValueLimit {
+		t.Fatal("a long image is cut to 100 characters", shortenHeldValue(longImage), short)
+	}
+	if shortenHeldValue("short") != "short" {
+		t.Fatal("a short value is left alone")
 	}
 }

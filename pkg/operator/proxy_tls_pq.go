@@ -50,6 +50,8 @@ const (
 	proxyTLSPolicyAnnotation          = "kafscale.io/proxy-tls-policy"
 	proxyTLSAllowDowngradeAnnotation  = "kafscale.io/pq-allow-downgrade"
 	proxyTLSDowngradeArmedAnnotation  = "kafscale.io/pq-downgrade-armed"
+	heldProxyTLSValueLimit            = 100
+	heldProxyTLSMessageLimit          = 480
 	proxyTLSAllowLeftOnReason         = "ProxyTLSAllowDowngradeLeftOn"
 	proxyTLSFloorApp                  = "kafscale-proxy-tls-floor"
 	proxyTLSGuardEnv                  = "KAFSCALE_PROXY_TLS_GUARD"
@@ -561,7 +563,7 @@ func (r *ClusterReconciler) setProxyTLSDowngradeCondition(cluster *kafscalev1.Ka
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, proxyTLSDowngradeBlockedReason, heldDowngradeMessage(cluster, applied, decision.image)
 	case blocked:
 		condition.Status, condition.Reason = metav1.ConditionTrue, proxyTLSDowngradeBlockedReason
-		condition.Message = fmt.Sprintf("%s; set allowDowngrade to apply them, which applies every held change in the spec, including changes others wrote", heldProxyTLSChanges(cluster, applied, decision.image))
+		condition.Message = fmt.Sprintf("%s; set allowDowngrade to apply them, including changes others wrote", heldProxyTLSChanges(cluster, applied, decision.image))
 	case cluster.Spec.Proxy.TLS.PQ.AllowDowngrade:
 		condition.Status, condition.Reason = metav1.ConditionFalse, proxyTLSAllowLeftOnReason
 		condition.Message = fmt.Sprintf("proxy TLS policy is profile %q require_pq=%t, and spec.proxy.tls.pq.allowDowngrade is still true; set it back to false", applied.Profile, applied.RequirePQ)
@@ -576,9 +578,9 @@ func (r *ClusterReconciler) setProxyTLSDowngradeCondition(cluster *kafscalev1.Ka
 func heldDowngradeMessage(cluster *kafscalev1.KafscaleCluster, applied authn.PQPolicy, appliedImage string) string {
 	head := heldProxyTLSChanges(cluster, applied, appliedImage)
 	if reason, distrusted := downgradeDistrust(cluster); distrusted {
-		return fmt.Sprintf("%s: %s is not True (%s), so a subject that is not a cluster admin may have written it. A cluster admin must remove that access and rotate the forwarding key if asked, then set allowDowngrade to false, wait until this message changes, check the spec and set allowDowngrade to true again", head, brokerNamespaceCondition, reason)
+		return fmt.Sprintf("%s: %s is not True (%s). Set allowDowngrade to false, then set it to true again", head, brokerNamespaceCondition, reason)
 	}
-	return fmt.Sprintf("%s: the operator has not seen allowDowngrade false since the guard was enabled, since the last change it allowed, or since %s was last not True. A cluster admin must set allowDowngrade to false, wait until this message changes, check the spec and set allowDowngrade to true again", head, brokerNamespaceCondition)
+	return fmt.Sprintf("%s: allowDowngrade has not been seen false since this was held. Set allowDowngrade to false, then set it to true again", head)
 }
 
 func heldProxyTLSChanges(cluster *kafscalev1.KafscaleCluster, applied authn.PQPolicy, appliedImage string) string {
@@ -592,12 +594,20 @@ func heldProxyTLSChanges(cluster *kafscalev1.KafscaleCluster, applied authn.PQPo
 	}
 	want := lfsProxyImageFor(cluster)
 	if appliedImage != "" && want != appliedImage {
-		changes = append(changes, fmt.Sprintf("spec.lfsProxy.image %q (applied %q)", want, appliedImage))
+		changes = append(changes, fmt.Sprintf("spec.lfsProxy.image %q (applied %q)", shortenHeldValue(want), shortenHeldValue(appliedImage)))
 	}
 	if len(changes) == 0 {
 		return "the spec is weaker than the applied proxy TLS policy"
 	}
-	return strings.Join(changes, ", ") + " differ from what is applied"
+	return strings.Join(changes, ", ")
+}
+
+func shortenHeldValue(value string) string {
+	runes := []rune(value)
+	if len(runes) <= heldProxyTLSValueLimit {
+		return value
+	}
+	return string(runes[:heldProxyTLSValueLimit-3]) + "..."
 }
 
 func holdBackProxyTLSCondition(cluster *kafscalev1.KafscaleCluster) {
@@ -685,9 +695,9 @@ func (r *ClusterReconciler) recordProxyTLS(ctx context.Context, cluster *kafscal
 func (r *ClusterReconciler) reportProxyImageEvents(ctx context.Context, cluster *kafscalev1.KafscaleCluster, decision proxyTLSDecision, newlyBlocked bool) {
 	logger := ctrl.LoggerFrom(ctx).WithValues("cluster", cluster.Name)
 	if decision.imageBlocked && newlyBlocked {
-		logger.Info("WARNING: proxy image change refused; set spec.proxy.tls.pq.allowDowngrade to run an image outside the built-in and allowed images", "image", lfsProxyImageFor(cluster))
+		logger.Info("WARNING: proxy image change refused; set spec.proxy.tls.pq.allowDowngrade to run an image outside the built-in and allowed images", "image", shortenHeldValue(lfsProxyImageFor(cluster)))
 		if r.Recorder != nil {
-			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, proxyImageBlockedReason, "Blocked", "proxy image %q is neither the built-in image nor an allowed image, so the last applied image %q was kept. Set spec.proxy.tls.pq.allowDowngrade to true to apply it, then set it back to false", lfsProxyImageFor(cluster), decision.image)
+			r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, proxyImageBlockedReason, "Blocked", "proxy image %q is neither the built-in image nor an allowed image, so the last applied image %q was kept. Set spec.proxy.tls.pq.allowDowngrade to true to apply it, then set it back to false", shortenHeldValue(lfsProxyImageFor(cluster)), shortenHeldValue(decision.image))
 		}
 	}
 	if decision.imageChanged {
