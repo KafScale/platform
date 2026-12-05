@@ -185,3 +185,48 @@ func TestProxyPreflightReadErrorSurfaces(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyTLSConsentReadErrorsPreserveAuthorization(t *testing.T) {
+	for _, operation := range []string{"prepare", "finish"} {
+		for _, read := range []string{"get", "list"} {
+			t.Run(operation+"/"+read, func(t *testing.T) {
+				ctx := context.Background()
+				t.Setenv(proxyTLSGuardEnv, "true")
+				cluster, ns := gateCluster("px")
+				cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+				c, _, r := plainReconciler(t, cluster, nil, ns)
+				if err := r.applyProxyTLSFloorState(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, true, true); err != nil {
+					t.Fatal(err)
+				}
+				floor, err := r.loadProxyTLSFloor(ctx, cluster)
+				if err != nil || floor == nil {
+					t.Fatal("missing floor", err)
+				}
+				key := client.ObjectKeyFromObject(floor)
+				if read == "list" {
+					cluster.Spec.LfsProxy.Namespace = "px-next"
+				}
+				boom := errors.New("consent read failed")
+				kind := "Unstructured"
+				if read == "list" {
+					kind = "UnstructuredList"
+				}
+				wrapReconciler(t, r, failOn(boom, read, kind))
+				if operation == "prepare" {
+					err = r.prepareProxyTLSConsent(ctx, cluster)
+				} else {
+					err = r.finishProxyTLSDowngrade(ctx, cluster)
+				}
+				if !errors.Is(err, boom) {
+					t.Fatalf("consent read error was lost: %v", err)
+				}
+				if err := c.Get(ctx, key, floor); err != nil {
+					t.Fatal(err)
+				}
+				if floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] != "true" || floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] != "true" {
+					t.Fatal("read failure changed persisted consent", floor.GetAnnotations())
+				}
+			})
+		}
+	}
+}
