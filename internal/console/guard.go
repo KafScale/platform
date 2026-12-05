@@ -44,6 +44,7 @@ const (
 	guardCRDCondition    = "KafscaleClusterCRDCurrent"
 	guardHeldBackReason  = "ProxyTLSPolicyHeldBack"
 	guardAppliedReason   = "ProxyTLSPolicyApplied"
+	guardAllowLeftOn     = "ProxyTLSAllowDowngradeLeftOn"
 
 	guardDocsBase    = "https://github.com/KafScale/platform/blob/main/docs/"
 	guardDocsIsolate = guardDocsBase + "kafka-authentication.md#isolation-checks"
@@ -101,6 +102,7 @@ var guardReasons = map[string]guardReasonInfo{
 	"ExternalIPsPresent":             {"A proxy Service has external IPs.", guardDocsStageB},
 	guardHeldBackReason:              {"The proxy policy is not applied until the proxy namespace check passes.", guardDocsStageB},
 	"ProxyTLSPolicyDowngradeBlocked": {"A weaker proxy policy or image was refused, and the last applied one is kept.", guardDocsStageB},
+	guardAllowLeftOn:                 {"The proxy policy is applied, but allowDowngrade is still true. Set it back to false.", guardDocsStageB},
 	"KafscaleClusterCRDOutdated":     {"The KafscaleCluster CRD is older than the operator. Apply the CRDs of this release.", guardDocsStageA},
 	"KafscaleClusterCRDCheckFailed":  {"The operator could not read the KafscaleCluster CRD and tries again.", guardDocsStageA},
 	"ProxyNamespaceCheckFailed":      {"The operator could not finish a check or save a key fingerprint yet, and tries again. The result is unknown until then.", guardDocsIsolate},
@@ -170,7 +172,7 @@ func guardConditionSeverity(condition metav1.Condition) string {
 	case condition.Status == metav1.ConditionUnknown:
 		return guardStateDegraded
 	case condition.Type == guardPolicyCondition:
-		if condition.Reason == guardHeldBackReason || condition.Status == metav1.ConditionTrue {
+		if condition.Reason == guardHeldBackReason || condition.Reason == guardAllowLeftOn || condition.Status == metav1.ConditionTrue {
 			return guardStateDegraded
 		}
 		return guardSeverityOK

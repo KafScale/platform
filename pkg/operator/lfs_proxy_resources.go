@@ -52,7 +52,7 @@ func (r *ClusterReconciler) reconcileLfsProxyResources(ctx context.Context, clus
 	}
 	if !cluster.Spec.LfsProxy.Enabled {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, proxyNamespaceCondition)
-		meta.RemoveStatusCondition(&cluster.Status.Conditions, brokerNamespaceCondition)
+		r.syncBrokerNamespaceCondition(ctx, cluster)
 		return r.deleteLfsProxyResources(ctx, cluster)
 	}
 	if !r.proxyNamespaceGate(ctx, cluster) {
@@ -88,7 +88,10 @@ func (r *ClusterReconciler) writeLfsProxy(ctx context.Context, cluster *kafscale
 	} else if err := r.deleteLfsProxyMetricsService(ctx, cluster); err != nil {
 		return err
 	}
-	return r.syncProxyProtectedIPs(ctx, cluster)
+	if err := r.syncProxyProtectedIPs(ctx, cluster); err != nil {
+		return err
+	}
+	return r.finishProxyTLSDowngrade(ctx, cluster)
 }
 
 func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, cluster *kafscalev1.KafscaleCluster, endpoints []string) error {
@@ -214,6 +217,10 @@ func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster
 	if err != nil || !allowed {
 		return err
 	}
+	if err := r.prepareProxyTLSConsent(ctx, cluster); err != nil {
+		return err
+	}
+
 	deploy := &appsv1.Deployment{}
 	switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: lfsProxyName(cluster)}, deploy); {
 	case err == nil:
@@ -228,7 +235,10 @@ func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster
 	if err := r.deleteProxyService(ctx, cluster, lfsProxyMetricsName(cluster)); err != nil {
 		return err
 	}
-	return r.deleteProxyService(ctx, cluster, lfsProxyName(cluster))
+	if err := r.deleteProxyService(ctx, cluster, lfsProxyName(cluster)); err != nil {
+		return err
+	}
+	return r.finishProxyTLSDowngrade(ctx, cluster)
 }
 
 func (r *ClusterReconciler) deleteLfsProxyMetricsService(ctx context.Context, cluster *kafscalev1.KafscaleCluster) error {

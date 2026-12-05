@@ -281,7 +281,7 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 }
 
 func (r *ClusterReconciler) syncBrokerNamespaceCondition(ctx context.Context, cluster *kafscalev1.KafscaleCluster) {
-	if !proxyTLSGuardEnabled() || proxyNamespace(cluster) == cluster.Namespace || meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition) == nil {
+	if !proxyTLSGuardEnabled() || proxyNamespace(cluster) == cluster.Namespace || meta.FindStatusCondition(cluster.Status.Conditions, proxyNamespaceCondition) == nil && !keyHistoryKept(ctx, r.Client, cluster) {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, brokerNamespaceCondition)
 		return
 	}
@@ -315,4 +315,24 @@ func isolationNotReady(cluster *kafscalev1.KafscaleCluster) (string, string, boo
 		return condition.Reason, condition.Message, true
 	}
 	return "", "", false
+}
+
+func keyHistoryKept(ctx context.Context, c client.Reader, cluster *kafscalev1.KafscaleCluster) bool {
+	namespace := operatorNamespaceFromEnv()
+	if namespace == "" {
+		return false
+	}
+	history, _, err := readKeyHistory(ctx, c, namespace, cluster)
+	return err != nil || history.state != historyEmpty
+}
+
+func downgradeDistrust(cluster *kafscalev1.KafscaleCluster) (string, bool) {
+	if !proxyTLSGuardEnabled() {
+		return "", false
+	}
+	condition := meta.FindStatusCondition(cluster.Status.Conditions, brokerNamespaceCondition)
+	if condition == nil || condition.Status == metav1.ConditionTrue {
+		return "", false
+	}
+	return condition.Reason, true
 }

@@ -101,6 +101,7 @@ func TestGuardReasonsMapToStates(t *testing.T) {
 		{guardProxyCondition, metav1.ConditionFalse, "ExternalIPsPresent", guardStateDegraded},
 		{guardProxyCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", guardStateDegraded},
 		{guardPolicyCondition, metav1.ConditionFalse, "ProxyTLSPolicyHeldBack", guardStateDegraded},
+		{guardPolicyCondition, metav1.ConditionFalse, "ProxyTLSAllowDowngradeLeftOn", guardStateDegraded},
 		{guardPolicyCondition, metav1.ConditionTrue, "ProxyTLSPolicyDowngradeBlocked", guardStateDegraded},
 		{guardPolicyCondition, metav1.ConditionUnknown, "Anything", guardStateDegraded},
 		{guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", guardStateDegraded},

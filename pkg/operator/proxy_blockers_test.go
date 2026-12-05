@@ -189,8 +189,15 @@ func TestBrokerNamespaceIsolation(t *testing.T) {
 	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
 		t.Fatal(err)
 	}
+	if condition := conditionOf(cluster, brokerNamespaceCondition); condition == nil || condition.Status != metav1.ConditionTrue || conditionOf(cluster, proxyNamespaceCondition) != nil {
+		t.Fatal("a disabled proxy keeps the broker condition while the key history has an entry", condition)
+	}
+	t.Setenv(proxyOperatorNamespaceEnvKey, "")
+	if err := r.reconcileLfsProxyResources(ctx, cluster, []string{"etcd:2379"}); err != nil {
+		t.Fatal(err)
+	}
 	if conditionOf(cluster, brokerNamespaceCondition) != nil {
-		t.Fatal("a disabled proxy removes the condition")
+		t.Fatal("a disabled proxy without key history removes the condition")
 	}
 }
 

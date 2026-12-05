@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"k8s.io/apimachinery/pkg/types"
+	"os"
 	"strings"
 	"testing"
 
@@ -39,6 +40,9 @@ import (
 
 func plainReconciler(t *testing.T, cluster *kafscalev1.KafscaleCluster, funcs *interceptor.Funcs, objs ...client.Object) (client.Client, *events.FakeRecorder, *ClusterReconciler) {
 	t.Helper()
+	if strings.TrimSpace(os.Getenv(proxyOperatorReleaseEnv)) == "" {
+		t.Setenv(proxyOperatorReleaseEnv, "test-release")
+	}
 	scheme := guardScheme(t)
 	all := append([]client.Object{cluster.DeepCopy()}, objs...)
 	for _, ns := range []string{cluster.Namespace, proxyNamespace(cluster)} {

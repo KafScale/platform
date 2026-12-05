@@ -173,7 +173,11 @@ func (r *ClusterReconciler) deleteProxyService(ctx context.Context, cluster *kaf
 	if r.adoptable(cluster, svc) != nil {
 		return nil
 	}
-	return r.deleteServiceObject(ctx, cluster, svc, cluster.Spec.Proxy.TLS.PQ.AllowDowngrade)
+	trusted, err := r.downgradeTrusted(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	return r.deleteServiceObject(ctx, cluster, svc, trusted)
 }
 
 func (r *ClusterReconciler) deleteServiceObject(ctx context.Context, cluster *kafscalev1.KafscaleCluster, svc *corev1.Service, relax bool) error {
@@ -288,13 +292,24 @@ func (r *ClusterReconciler) removeProxyOutside(ctx context.Context, cluster *kaf
 			return err
 		}
 	}
-	if !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
-		return nil
+	trusted, err := r.downgradeTrusted(ctx, cluster)
+	if err != nil || !trusted {
+		return err
+	}
+	if keep != "" {
+		floor, err := r.loadProxyTLSFloorIn(ctx, keep, cluster)
+		if err != nil || floor == nil {
+			return err
+		}
 	}
 	return r.removeFloorsOutside(ctx, cluster, keep)
 }
 
 func (r *ClusterReconciler) removeFloorsOutside(ctx context.Context, cluster *kafscalev1.KafscaleCluster, keep string) error {
+	trusted, err := r.downgradeTrusted(ctx, cluster)
+	if err != nil {
+		return err
+	}
 	floors, err := r.clusterFloors(ctx, cluster)
 	if err != nil {
 		return err
@@ -315,7 +330,7 @@ func (r *ClusterReconciler) removeFloorsOutside(ctx context.Context, cluster *ka
 		policies = append(policies, policy)
 	}
 	for i, floor := range stale {
-		if !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && proxyTLSWeaker(kept, policies[i]) {
+		if !trusted && kept.WeakerThan(policies[i]) {
 			continue
 		}
 		if err := r.lowerAndDeleteFloor(ctx, floor); err != nil {
@@ -390,16 +405,56 @@ func (r *ClusterReconciler) sweepProxyEndpointSlices(ctx context.Context, cluste
 	return nil
 }
 
-func (r *ClusterReconciler) kafscaleClusterCRDCurrent(ctx context.Context) (bool, error) {
+func (r *ClusterReconciler) kafscaleClusterCRDCurrent(ctx context.Context) (bool, bool, error) {
 	crd := &unstructured.Unstructured{}
 	crd.SetGroupVersionKind(floorCRDGVK)
 	if err := r.Client.Get(ctx, client.ObjectKey{Name: kafscaleClusterCRDName}, crd); err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-			return true, nil
+			return true, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
-	return crdServesProxyNamespace(crd), nil
+	return crdServesProxyNamespace(crd), crdDefaultsProxy(crd), nil
+}
+
+func crdDefaultsProxy(crd *unstructured.Unstructured) bool {
+	versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+	for _, entry := range versions {
+		version, _ := entry.(map[string]any)
+		spec, _, _ := unstructured.NestedMap(version, "schema", "openAPIV3Schema", "properties", "spec")
+		properties, _ := spec["properties"].(map[string]any)
+		if proxy, ok := properties["proxy"].(map[string]any); ok && (schemaHasDefault(proxy) || defaultSetsProxy(spec["default"])) {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultSetsProxy(value any) bool {
+	defaults, _ := value.(map[string]any)
+	_, found := defaults["proxy"]
+	return found
+}
+
+func schemaHasDefault(node any) bool {
+	switch typed := node.(type) {
+	case map[string]any:
+		if _, found := typed["default"]; found {
+			return true
+		}
+		for _, child := range typed {
+			if schemaHasDefault(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range typed {
+			if schemaHasDefault(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func crdServesProxyNamespace(crd *unstructured.Unstructured) bool {
@@ -430,9 +485,12 @@ func (r *ClusterReconciler) isolationCondition(ctx context.Context, cluster *kaf
 	if err := r.sweepProxyEndpointSlices(ctx, cluster); err != nil {
 		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
 	}
-	current, err := r.kafscaleClusterCRDCurrent(ctx)
+	current, defaulted, err := r.kafscaleClusterCRDCurrent(ctx)
 	if err != nil {
 		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false
+	}
+	if defaulted {
+		return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyCRDOutdatedReason, Message: "the served KafscaleCluster CRD sets a default under spec.proxy, which can change the proxy TLS policy of a stored cluster without any write; the operator keeps the applied policy until the CRDs of this release are applied with " + crdApplyCommand}, true, false
 	}
 	if !current {
 		return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyCRDOutdatedReason, Message: "the served KafscaleCluster CRD has no spec.lfsProxy.namespace, so the field would be pruned; run the chart hook Job to apply the current CRD"}, true, false
@@ -492,7 +550,7 @@ func (r *ClusterReconciler) proxyNamespaceGate(ctx context.Context, cluster *kaf
 	}
 	if !set {
 		meta.RemoveStatusCondition(&cluster.Status.Conditions, proxyNamespaceCondition)
-		meta.RemoveStatusCondition(&cluster.Status.Conditions, brokerNamespaceCondition)
+		r.syncBrokerNamespaceCondition(ctx, cluster)
 		return true
 	}
 	if condition.Status != metav1.ConditionTrue {

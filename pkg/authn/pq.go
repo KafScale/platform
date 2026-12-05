@@ -77,6 +77,20 @@ func ParsePQPolicy(profile, requirePQ string) (PQPolicy, error) {
 	return policy, nil
 }
 
+func (p PQPolicy) Strength() int {
+	switch p.Profile {
+	case TLSProfileStrict:
+		return 2
+	case TLSProfileHybridCNSA:
+		return 1
+	}
+	return 0
+}
+
+func (p PQPolicy) WeakerThan(current PQPolicy) bool {
+	return p.Strength() < current.Strength() || (current.RequirePQ && !p.RequirePQ)
+}
+
 func (p PQPolicy) Enforced() bool {
 	return p.RequirePQ || p.Profile != ""
 }
