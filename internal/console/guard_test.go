@@ -508,3 +508,26 @@ func TestGuardProxyDisabledIgnoresTheLeftoverPolicyCondition(t *testing.T) {
 		t.Fatalf("with the proxy enabled the stale condition is pending: %+v", got)
 	}
 }
+
+func TestGuardAccessFailuresHaveActionableChecks(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		for _, reason := range []string{"ProvisioningFailed", "CleanupFailed"} {
+			condition := guardCondition(guardAccessCondition, metav1.ConditionFalse, reason, time.Hour)
+			condition.Message = "rolebindings is forbidden: operator needs permission"
+			cluster := guardFixture(append(healthyConditions(), condition), "pq-strict", true, "px")
+			got := guardOverview(enabled, []kafscalev1.KafscaleCluster{*cluster}, GuardClients{})
+			found := false
+			for _, check := range got.Clusters[0].Checks {
+				if check.Type == guardAccessCondition {
+					found = true
+					if check.Status != "False" || check.Reason != reason || check.Message != condition.Message || check.DocsURL != guardDocsAccess || !strings.Contains(check.Summary, "permissions") {
+						t.Fatal(check)
+					}
+				}
+			}
+			if !found || (enabled && (got.Clusters[0].Reason != reason || got.Clusters[0].Headline != "Client access needs attention")) {
+				t.Fatal(got)
+			}
+		}
+	}
+}

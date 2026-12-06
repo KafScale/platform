@@ -74,9 +74,9 @@ func TestConsoleGuardRBAC(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	wantRules := []rbacv1.PolicyRule{{APIGroups: []string{"kafscale.io"}, Resources: []string{"kafscaleclusters"}, Verbs: []string{"get", "list"}}}
+	wantRules := []rbacv1.PolicyRule{{APIGroups: []string{"kafscale.io"}, Resources: []string{"kafscaleclusters"}, Verbs: []string{"get", "list"}}, {APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"clusterroles", "clusterrolebindings"}, Verbs: []string{"get", "list"}}}
 	if !reflect.DeepEqual(role.Rules, wantRules) {
-		t.Fatalf("the console reads KafscaleClusters and nothing else: %+v", role.Rules)
+		t.Fatalf("the console reads clusters and RBAC metadata: %+v", role.Rules)
 	}
 	if binding.RoleRef.Name != role.Name || len(binding.Subjects) != 1 || binding.Subjects[0].Name != account.Name || binding.Subjects[0].Namespace != "kafscale" || binding.Subjects[0].Kind != "ServiceAccount" {
 		t.Fatalf("%+v", binding)
@@ -187,13 +187,13 @@ func TestProxyWithCustomRBACDoesNotReferenceMissingAccount(t *testing.T) {
 func TestStandaloneGuardCollectionRequiresIsolatedNamespace(t *testing.T) {
 	for _, tc := range []struct {
 		name, namespace, profile string
-		guard, shared, want      bool
+		guard, shared            bool
 	}{
-		{"dedicated guarded namespace", "px", "hybrid-cnsa", true, false, true},
-		{"shared cluster namespace", "kafscale", "pq-strict", true, false, false},
-		{"accepted tenant namespace", "px", "pq-strict", true, true, false},
-		{"guard disabled", "px", "pq-strict", false, false, false},
-		{"no floor", "px", "", true, false, false},
+		{"dedicated guarded namespace", "px", "hybrid-cnsa", true, false},
+		{"shared cluster namespace", "kafscale", "pq-strict", true, false},
+		{"accepted tenant namespace", "px", "pq-strict", true, true},
+		{"guard disabled", "px", "pq-strict", false, false},
+		{"no floor", "px", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := []string{"--set", "proxy.enabled=true", "--set", "console.enabled=true", "--set", "serviceAccount.create=true", "--set", "proxy.namespace=" + tc.namespace, "--set", "proxy.security.tlsSecretRef=tls", "--set", "proxy.security.identitySecretRef=identity", "--set", "proxy.tls.pq.profile=" + tc.profile, "--set", "operator.proxyTLSFloorGuard.enabled=" + strconv.FormatBool(tc.guard), "--set", "proxy.guard.allowSharedNamespace=" + strconv.FormatBool(tc.shared), "--kube-version", "1.35.0"}
@@ -207,15 +207,15 @@ func TestStandaloneGuardCollectionRequiresIsolatedNamespace(t *testing.T) {
 			}
 			found := false
 			for _, env := range deployment.Spec.Template.Spec.Containers[0].Env {
-				if env.Name == "KAFSCALE_GUARD_PROXY_NAMESPACE_VERIFIED" {
+				if env.Name == "KAFSCALE_GUARD_PROXY_ALLOW_SHARED_NAMESPACE" {
 					found = true
-					if env.Value != strconv.FormatBool(tc.want) {
-						t.Fatal(env.Value, tc.want)
+					if env.Value != strconv.FormatBool(tc.shared) {
+						t.Fatal(env.Value, tc.shared)
 					}
 				}
 			}
 			if !found {
-				t.Fatal("namespace verification setting missing")
+				t.Fatal("shared namespace configuration missing")
 			}
 		})
 	}

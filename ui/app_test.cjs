@@ -614,3 +614,15 @@ test('Guard identifies unverified namespaces without claiming a runtime mode', (
   const page = app(() => status(false));
   assert.equal(page.context.guardProxyModeText({ proxy: 'tenant/proxy', namespace_unverified: true, available: false }), 'tenant/proxy: Namespace isolation not verified');
 });
+
+test('Guard exposes provisioning failures with the guard on or off', () => {
+  for (const state of ['degraded', 'off']) {
+    const page = app(() => status(false));
+    const message = 'rolebindings is forbidden: <operator> needs permission';
+    const check = guardCheck('degraded', { type: 'GuardClientAccessReady', reason: 'ProvisioningFailed', summary: 'Check the operator permissions.', message });
+    page.context.renderGuardOverview(guardState(state, { clusters: [{ namespace: 'tenant', name: 'demo', state, headline: 'Client access needs attention', policy: {}, checks: [check] }] }));
+    const shown = texts(page.get('guard-overview'));
+    for (const value of ['GuardClientAccessReady', 'False (ProvisioningFailed)', message, 'Check the operator permissions.']) assert.ok(shown.includes(value), value);
+    assert.equal(collect(page.get('guard-overview'), node => node.tagName === 'operator').length, 0);
+  }
+});

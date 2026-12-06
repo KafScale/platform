@@ -18,6 +18,7 @@ package operator
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
@@ -190,5 +191,76 @@ func TestGuardCleanupFailureIsOptionalAndRecovers(t *testing.T) {
 	r.syncGuardClientAccess(context.Background(), cluster)
 	if condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition); condition != nil {
 		t.Fatal(condition)
+	}
+}
+
+func TestGuardProvisioningOutageDoesNotRollExistingProxy(t *testing.T) {
+	t.Setenv(authn.GuardConsoleUserEnv, "system:serviceaccount:release:console")
+	t.Setenv("KAFSCALE_GUARD_READER_ROLE", "console-reader")
+	t.Setenv("KAFSCALE_GUARD_REVIEW_ROLE", "proxy-reviewer")
+	for _, outage := range []string{"account read", "binding read", "cleanup"} {
+		t.Run(outage, func(t *testing.T) {
+			cluster := dedicated("demo", "tenant", "px")
+			cluster.Spec.Proxy.TLS.PQ.Profile = ""
+			failing := false
+			c, _, r := plainReconciler(t, cluster, &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				_, account := obj.(*corev1.ServiceAccount)
+				_, binding := obj.(*rbacv1.RoleBinding)
+				if failing && ((outage == "account read" && account) || (outage == "binding read" && binding)) {
+					return errors.New("temporary API failure")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			}})
+			ctx := context.Background()
+			if err := r.writeLfsProxy(ctx, cluster, nil); err != nil {
+				t.Fatal(err)
+			}
+			var before appsv1.Deployment
+			key := client.ObjectKey{Namespace: "px", Name: "demo-lfs-proxy"}
+			if err := c.Get(ctx, key, &before); err != nil {
+				t.Fatal(err)
+			}
+			failing = true
+			if outage == "cleanup" {
+				guardAccessFailure(ctx, cluster, "CleanupFailed", errors.New("temporary cleanup failure"))
+			}
+			if err := r.writeLfsProxy(ctx, cluster, nil); err != nil {
+				t.Fatal(err)
+			}
+			condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition)
+			if condition == nil || condition.Status != metav1.ConditionFalse {
+				t.Fatal(condition)
+			}
+			failing = false
+			r.cleanupGuardClientAccess(ctx, cluster, "px")
+			if err := r.writeLfsProxy(ctx, cluster, nil); err != nil {
+				t.Fatal(err)
+			}
+			var after appsv1.Deployment
+			if err := c.Get(ctx, key, &after); err != nil {
+				t.Fatal(err)
+			}
+			if before.ResourceVersion != after.ResourceVersion || !reflect.DeepEqual(before.Spec.Template, after.Spec.Template) || after.Spec.Template.Spec.ServiceAccountName != proxyGuardAccount(cluster) {
+				t.Fatal("provisioning outage/recovery changed the proxy deployment", before.ResourceVersion, after.ResourceVersion)
+			}
+		})
+	}
+}
+
+func TestGuardAccountFallbackDoesNotAdoptForeignOrMissingAccount(t *testing.T) {
+	t.Setenv(authn.GuardConsoleUserEnv, "system:serviceaccount:release:console")
+	t.Setenv("KAFSCALE_GUARD_READER_ROLE", "console-reader")
+	t.Setenv("KAFSCALE_GUARD_REVIEW_ROLE", "proxy-reviewer")
+	for _, existing := range []bool{false, true} {
+		cluster := dedicated("demo", "tenant", "px")
+		c, _, r := plainReconciler(t, cluster, nil)
+		if existing {
+			if err := c.Create(context.Background(), &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: proxyGuardAccount(cluster), Namespace: "px"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := r.guardProxyServiceAccount(context.Background(), cluster, proxyGuardAccount(cluster)); got != "" {
+			t.Fatal(existing, got)
+		}
 	}
 }

@@ -84,7 +84,7 @@ the override returns that cluster to the operator default.
 | `operator.leaderKey` | Kubernetes leader election lock name. Use a DNS-1123 compatible name. |
 | `console.service.*` | Type/port used to expose the UI. Combine with `.console.ingress` to publish via an ingress controller. |
 | `console.auth.*` | Console login credentials. Set `console.auth.existingSecret` to a Secret with `username` and `password` keys, or set both `console.auth.username` and `console.auth.password`, to enable the UI. |
-| `console.enabled` | The console runs as its own service account with cluster-wide `get`/`list` only on `kafscaleclusters.kafscale.io`. Namespaced RoleBindings allow Pod listing and Deployment/ReplicaSet reads in managed proxy namespaces; no Pod proxy access is granted (unless `rbac.create=false`, when an administrator must provision access). It uses them for the read-only Guard overview and never reads Secrets. See [Guard overview in the console](kafka-authentication.md#guard-overview-in-the-console). |
+| `console.enabled` | The console runs as its own service account with cluster-wide `get`/`list` on `kafscaleclusters.kafscale.io`, ClusterRoles and ClusterRoleBindings. Namespaced RoleBindings allow Pod listing, Deployment/ReplicaSet reads and Role/RoleBinding metadata reads in managed proxy namespaces; no Pod proxy access is granted (unless `rbac.create=false`, when an administrator must provision access). It uses them for the read-only Guard overview and never reads Secrets. See [Guard overview in the console](kafka-authentication.md#guard-overview-in-the-console). |
 | `imagePullSecrets` | Provide if your container registry (e.g., GHCR) is private. |
 
 ## Post-install steps

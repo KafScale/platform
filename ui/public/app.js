@@ -198,7 +198,7 @@ function guardClusterSection(cluster) {
   const fix = label && guardDocsLink(label, cluster.docs_url);
   if (fix) section.appendChild(fix);
   section.appendChild(guardElement('p', 'guard-detail', guardPolicyText(cluster.policy)));
-  if (cluster.state === 'off') return section;
+  if (cluster.state === 'off' && !cluster.checks.length) return section;
   const table = guardElement('table', 'guard-checks');
   const head = guardElement('tr', '');
   ['Check', 'Status', 'Result'].forEach(title => head.appendChild(guardElement('th', '', title)));

@@ -42,6 +42,7 @@ const (
 	guardProxyCondition  = "ProxyNamespaceIsolated"
 	guardPolicyCondition = "ProxyTLSPolicyDowngradeBlocked"
 	guardCRDCondition    = "KafscaleClusterCRDCurrent"
+	guardAccessCondition = "GuardClientAccessReady"
 	guardHeldBackReason  = "ProxyTLSPolicyHeldBack"
 	guardAppliedReason   = "ProxyTLSPolicyApplied"
 	guardAllowLeftOn     = "ProxyTLSAllowDowngradeLeftOn"
@@ -51,6 +52,7 @@ const (
 	guardDocsOptIn   = guardDocsBase + "kafka-authentication.md#opting-a-namespace-in"
 	guardDocsStageA  = guardDocsBase + "upgrade/v2.2.0-to-v2.3.0.md#stage-a-software-hop-guard-off"
 	guardDocsStageB  = guardDocsBase + "upgrade/v2.2.0-to-v2.3.0.md#stage-b-enable-the-guard-optional-one-way"
+	guardDocsAccess  = guardDocsBase + "kafka-authentication.md#guard-client-access-and-custom-rbac"
 )
 
 var guardHeadlines = map[string]string{
@@ -72,7 +74,7 @@ var guardStateRank = map[string]int{
 
 var guardSeverityRank = map[string]int{guardSeverityOK: 0, guardStateDegraded: 1, guardStateAtRisk: 2}
 
-var guardConditionOrder = []string{guardBrokerCondition, guardProxyCondition, guardPolicyCondition, guardCRDCondition}
+var guardConditionOrder = []string{guardBrokerCondition, guardProxyCondition, guardPolicyCondition, guardCRDCondition, guardAccessCondition}
 
 var guardAtRiskReasons = map[string]bool{
 	"BrokerNamespaceNotIsolated":    true,
@@ -113,6 +115,7 @@ var guardOKText = map[string]string{
 	guardProxyCondition:  "The proxy namespace is isolated.",
 	guardPolicyCondition: "The proxy policy is applied.",
 	guardCRDCondition:    "The KafscaleCluster CRD is current.",
+	guardAccessCondition: "Guard client access is configured.",
 }
 
 type GuardClusterLister interface {
@@ -218,6 +221,12 @@ func guardCheckFor(condition metav1.Condition, generation int64) guardCheck {
 		info = guardReasonInfo{"The operator reports " + condition.Reason + ".", guardDocsIsolate}
 	}
 	check.Summary, check.DocsURL, check.Message = info.summary, info.docs, guardMessage(condition.Message)
+	if condition.Type == guardAccessCondition {
+		check.Summary, check.DocsURL = "Guard client access provisioning failed. Check the operator's permissions and proxy service account bindings.", guardDocsAccess
+		if condition.Reason == "CleanupFailed" {
+			check.Summary = "Guard client access cleanup failed. Check the operator's permissions and remove stale proxy accounts and bindings."
+		}
+	}
 	return check
 }
 
@@ -225,7 +234,7 @@ func guardChecks(cluster *kafscalev1.KafscaleCluster) []guardCheck {
 	checks := []guardCheck{}
 	for _, name := range guardConditionOrder {
 		for _, condition := range cluster.Status.Conditions {
-			if condition.Type == name && (name != guardPolicyCondition || cluster.Spec.LfsProxy.Enabled) {
+			if condition.Type == name && ((name != guardPolicyCondition && name != guardAccessCondition) || cluster.Spec.LfsProxy.Enabled) {
 				check := guardCheckFor(condition, cluster.Generation)
 				noPolicy := cluster.Spec.Proxy.TLS.PQ.Profile == "" && !cluster.Spec.Proxy.TLS.PQ.RequirePQ
 				if strings.HasPrefix(condition.Message, "proxy TLS policy is profile ") {
@@ -266,6 +275,11 @@ func guardClusterFor(enabled bool, cluster *kafscalev1.KafscaleCluster) guardClu
 	profile := strings.TrimSpace(pq.Profile)
 	result := guardCluster{Namespace: cluster.Namespace, Name: cluster.Name, Policy: guardPolicy{Profile: profile, RequirePQ: pq.RequirePQ}, Checks: []guardCheck{}}
 	if !enabled {
+		for _, check := range guardChecks(cluster) {
+			if check.Type == guardAccessCondition {
+				result.Checks = append(result.Checks, check)
+			}
+		}
 		result.State, result.Summary, result.DocsURL = guardStateOff, "The quantum guard is not enabled, so the proxy is not protected against a forwarding key leak or a classical key exchange.", guardDocsStageB
 		result.Headline = guardHeadlines[result.State]
 		return result
@@ -295,6 +309,9 @@ func guardClusterFor(enabled bool, cluster *kafscalev1.KafscaleCluster) guardClu
 		result.State, result.Summary, result.Since = guardStateProtected, "The operator reports that guard checks passed and pq-strict is configured. Replica runtime mode must also be verified.", guardNewest(result.Checks)
 	}
 	result.Headline = guardHeadlines[result.State]
+	if worst != nil && worst.Type == guardAccessCondition {
+		result.Headline = "Client access needs attention"
+	}
 	if result.State == guardStateNoPolicy && cluster.Spec.LfsProxy.Enabled && (profile != "" || pq.RequirePQ) {
 		result.Headline = "On, logging"
 	}

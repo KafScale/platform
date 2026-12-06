@@ -34,12 +34,17 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/kubernetes/scheme"
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func guardReplicaFixture(t *testing.T, servers ...*httptest.Server) *kubeGuardClientLister {
@@ -80,7 +85,7 @@ func guardReplicaFixture(t *testing.T, servers ...*httptest.Server) *kubeGuardCl
 		}
 		return false, nil, nil
 	})
-	return &kubeGuardClientLister{client: client, httpClient: &http.Client{Timeout: guardReplicaTimeout}, options: GuardClientOptions{Clusters: fakeLister{clusters: []kafscalev1.KafscaleCluster{*cluster}}}, readToken: func() ([]byte, error) { return []byte("guard-audience-token"), nil }}
+	return &kubeGuardClientLister{client: client, isolation: ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).Build(), httpClient: &http.Client{Timeout: guardReplicaTimeout}, options: GuardClientOptions{Clusters: fakeLister{clusters: []kafscalev1.KafscaleCluster{*cluster}}}, readToken: func() ([]byte, error) { return []byte("guard-audience-token"), nil }}
 }
 
 func TestKubeGuardClientsMergeReplicasAndReportFailures(t *testing.T) {
@@ -247,7 +252,7 @@ func TestSharedNamespaceForgedOwnershipReceivesNoToken(t *testing.T) {
 	calls := atomic.Int32{}
 	server := newIPv4Server(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 	defer server.Close()
-	for _, mode := range []string{"cluster namespace", "accepted shared namespace", "stale isolation", "unknown isolation", "standalone"} {
+	for _, mode := range []string{"cluster namespace", "accepted shared namespace", "unsafe live permissions", "unreadable live permissions", "standalone"} {
 		t.Run(mode, func(t *testing.T) {
 			lister := guardReplicaFixture(t, server)
 			cluster := lister.options.Clusters.(fakeLister).clusters[0]
@@ -264,10 +269,18 @@ func TestSharedNamespaceForgedOwnershipReceivesNoToken(t *testing.T) {
 				}
 			case "accepted shared namespace":
 				cluster.Spec.LfsProxy.AllowSharedNamespace = true
-			case "stale isolation":
-				cluster.Generation++
-			case "unknown isolation":
-				cluster.Status.Conditions = nil
+			case "unsafe live permissions":
+				reader := lister.isolation.(ctrlclient.Client)
+				for _, obj := range []ctrlclient.Object{
+					&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "tenant-writer", Namespace: "px"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"create"}}}},
+					&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "tenant-writer", Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "tenant-writer"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "tenant"}}},
+				} {
+					if err := reader.Create(context.Background(), obj); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "unreadable live permissions":
+				lister.isolation = nil
 			case "standalone":
 				lister.options = GuardClientOptions{StandaloneNamespace: "px", StandaloneDeployment: "demo-lfs-proxy", StandaloneInstance: "demo"}
 			}
@@ -320,5 +333,144 @@ func TestGuardCollectionSharesAndCachesFailure(t *testing.T) {
 	}
 	if _, err := lister.ListClients(context.Background()); err == nil || source.calls.Load() != 1 {
 		t.Fatal("failure was not shared and cached", source.calls.Load(), err)
+	}
+}
+
+func guardStandaloneFixture(t *testing.T, server *httptest.Server) *kubeGuardClientLister {
+	t.Helper()
+	lister := guardReplicaFixture(t, server)
+	ctx := context.Background()
+	labels := map[string]string{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": "guard"}
+	deployment, err := lister.client.AppsV1().Deployments("px").Get(ctx, "demo-lfs-proxy", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployment.Spec.Template.Labels = labels
+	if _, err := lister.client.AppsV1().Deployments("px").Update(ctx, deployment, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	sets, err := lister.client.AppsV1().ReplicaSets("px").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rs := range sets.Items {
+		rs.Labels, rs.Spec.Template.Labels = labels, labels
+		if _, err := lister.client.AppsV1().ReplicaSets("px").Update(ctx, &rs, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pods, err := lister.client.CoreV1().Pods("px").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pod := range pods.Items {
+		pod.Labels = labels
+		if _, err := lister.client.CoreV1().Pods("px").Update(ctx, &pod, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lister.options = GuardClientOptions{StandaloneNamespace: "px", StandaloneClusterNamespace: "release", StandaloneDeployment: "demo-lfs-proxy", StandaloneInstance: "guard"}
+	return lister
+}
+
+func TestGuardCollectionRechecksLiveRBACWithoutOperatorReconcile(t *testing.T) {
+	for _, standalone := range []bool{false, true} {
+		for _, clusterWide := range []bool{false, true} {
+			t.Run(fmt.Sprintf("standalone=%v/cluster-binding=%v", standalone, clusterWide), func(t *testing.T) {
+				calls := atomic.Int32{}
+				server := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					_ = json.NewEncoder(w).Encode(authn.TLSClientSnapshot{Clients: []authn.WeakTLSClient{}})
+				}))
+				defer server.Close()
+				lister := guardReplicaFixture(t, server)
+				if standalone {
+					lister = guardStandaloneFixture(t, server)
+				} else {
+					cluster := lister.options.Clusters.(fakeLister).clusters[0]
+					cluster.Status.Conditions = nil
+					lister.options.Clusters = fakeLister{clusters: []kafscalev1.KafscaleCluster{cluster}}
+				}
+				ctx := context.Background()
+				before, err := lister.ListClients(ctx)
+				if err != nil || len(before.UnavailableProxies) != 0 || calls.Load() != 1 {
+					t.Fatal(before, err, calls.Load())
+				}
+				reader := lister.isolation.(ctrlclient.Client)
+				rules := []rbacv1.PolicyRule{{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"create"}}}
+				var role, binding ctrlclient.Object
+				if clusterWide {
+					role = &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "new-tenant-role"}, Rules: rules}
+					binding = &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "new-tenant-grant"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "new-tenant-role"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "tenant"}}}
+				} else {
+					role = &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "new-tenant-role", Namespace: "px"}, Rules: rules}
+					binding = &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "new-tenant-grant", Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "new-tenant-role"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "tenant"}}}
+				}
+				for _, obj := range []ctrlclient.Object{role, binding} {
+					if err := reader.Create(ctx, obj); err != nil {
+						t.Fatal(err)
+					}
+				}
+				lister.at = time.Time{}
+				blocked, err := lister.ListClients(ctx)
+				if err != nil || len(blocked.Proxies) != 1 || !blocked.Proxies[0].NamespaceUnverified || calls.Load() != 1 {
+					t.Fatal("stale operator/chart state allowed token disclosure", blocked, err, calls.Load())
+				}
+				if err := reader.Delete(ctx, binding); err != nil {
+					t.Fatal(err)
+				}
+				lister.at = time.Time{}
+				restored, err := lister.ListClients(ctx)
+				if err != nil || len(restored.UnavailableProxies) != 0 || calls.Load() != 2 {
+					t.Fatal(restored, err, calls.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestGuardCollectionFailsClosedWhenLiveRBACCannotBeRead(t *testing.T) {
+	for _, operation := range []string{"list", "get"} {
+		t.Run(operation, func(t *testing.T) {
+			calls := atomic.Int32{}
+			server := newIPv4Server(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			defer server.Close()
+			lister := guardReplicaFixture(t, server)
+			lister.isolation = ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "reader", Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "reader"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "reader"}}}).WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+					if operation == "list" {
+						return errors.New("RBAC list forbidden")
+					}
+					return c.List(ctx, list, opts...)
+				},
+				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					return errors.New("RBAC get forbidden")
+				},
+			}).Build()
+			result, err := lister.ListClients(context.Background())
+			if err != nil || len(result.Proxies) != 1 || !result.Proxies[0].NamespaceUnverified || calls.Load() != 0 {
+				t.Fatal(result, err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestGuardLiveIsolationUsesConfiguredTrust(t *testing.T) {
+	calls := atomic.Int32{}
+	server := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(authn.TLSClientSnapshot{Clients: []authn.WeakTLSClient{}})
+	}))
+	defer server.Close()
+	lister := guardReplicaFixture(t, server)
+	lister.options.OperatorUser = "system:serviceaccount:release:operator"
+	lister.options.TrustedSubjects = []string{"release-maintainer"}
+	lister.isolation = ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "workload-manager"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"create", "update"}}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "operator"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "workload-manager"}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: "release", Name: "operator"}}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "maintainer", Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "workload-manager"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "release-maintainer"}}},
+	).Build()
+	if result, err := lister.ListClients(context.Background()); err != nil || len(result.UnavailableProxies) != 0 || calls.Load() != 1 {
+		t.Fatal(result, err, calls.Load())
 	}
 }

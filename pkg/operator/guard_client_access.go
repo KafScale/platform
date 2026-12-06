@@ -24,6 +24,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -33,9 +34,28 @@ import (
 
 const guardClientAccessCondition = "GuardClientAccessReady"
 
+func (r *ClusterReconciler) guardProxyServiceAccount(ctx context.Context, cluster *kafscalev1.KafscaleCluster, previous string) string {
+	if _, configured := guardConsoleSubject(); !configured {
+		return ""
+	}
+	name := proxyGuardAccount(cluster)
+	if condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition); condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == cluster.Generation {
+		return name
+	}
+	if previous != name {
+		return ""
+	}
+	account := &corev1.ServiceAccount{}
+	err := r.Client.Get(ctx, client.ObjectKey{Namespace: proxyNamespace(cluster), Name: name}, account)
+	if apierrors.IsNotFound(err) || (err == nil && r.adoptable(cluster, account) != nil) {
+		return ""
+	}
+	return previous
+}
+
 func guardAccessFailure(ctx context.Context, cluster *kafscalev1.KafscaleCluster, reason string, err error) {
 	ctrl.LoggerFrom(ctx).Error(err, "guard client visibility is unavailable", "cluster", client.ObjectKeyFromObject(cluster))
-	setClusterCondition(&cluster.Status.Conditions, metav1.Condition{Type: guardClientAccessCondition, Status: metav1.ConditionFalse, ObservedGeneration: cluster.Generation, Reason: reason, Message: "Guard client access could not be configured; proxy reconciliation continues"})
+	setClusterCondition(&cluster.Status.Conditions, metav1.Condition{Type: guardClientAccessCondition, Status: metav1.ConditionFalse, ObservedGeneration: cluster.Generation, Reason: reason, Message: "Guard client access could not be configured; proxy reconciliation continues: " + err.Error()})
 }
 
 func (r *ClusterReconciler) syncGuardClientAccess(ctx context.Context, cluster *kafscalev1.KafscaleCluster) {

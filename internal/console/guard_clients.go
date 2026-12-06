@@ -18,6 +18,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,16 +32,19 @@ import (
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
+	"github.com/KafScale/platform/v2/pkg/operator"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const guardReplicaTimeout = 2 * time.Second
+
+var errGuardIsolation = errors.New("proxy namespace isolation is not verified")
 
 type GuardClient struct {
 	authn.WeakTLSClient
@@ -68,10 +72,13 @@ type GuardClientOptions struct {
 	Clusters                                                      GuardClusterLister
 	StandaloneNamespace, StandaloneDeployment, StandaloneInstance string
 	TokenFile                                                     string
-	StandaloneNamespaceVerified                                   bool
+	StandaloneClusterNamespace, OperatorUser                      string
+	StandaloneAllowSharedNamespace                                bool
+	TrustedSubjects                                               []string
 }
 type kubeGuardClientLister struct {
 	client     kubernetes.Interface
+	isolation  client.Reader
 	httpClient *http.Client
 	options    GuardClientOptions
 	readToken  func() ([]byte, error)
@@ -96,7 +103,11 @@ type guardReplica struct {
 func NewKubeGuardClientLister(config *rest.Config, options ...GuardClientOptions) (GuardClientLister, error) {
 	copied := rest.CopyConfig(config)
 	copied.Timeout = guardReplicaTimeout
-	client, err := kubernetes.NewForConfig(copied)
+	kube, err := kubernetes.NewForConfig(copied)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := client.New(copied, client.Options{})
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +118,7 @@ func NewKubeGuardClientLister(config *rest.Config, options ...GuardClientOptions
 			opts.TokenFile = authn.GuardTokenPath
 		}
 	}
-	l := &kubeGuardClientLister{client: client, options: opts, httpClient: &http.Client{Timeout: guardReplicaTimeout, Transport: &http.Transport{Proxy: nil, MaxConnsPerHost: 4}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	l := &kubeGuardClientLister{client: kube, isolation: reader, options: opts, httpClient: &http.Client{Timeout: guardReplicaTimeout, Transport: &http.Transport{Proxy: nil, MaxConnsPerHost: 4}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	l.readToken = func() ([]byte, error) { return os.ReadFile(opts.TokenFile) }
 	return l, nil
 }
@@ -127,20 +138,26 @@ func (l *kubeGuardClientLister) targets(ctx context.Context) ([]guardTarget, err
 			if ns == "" {
 				ns = c.Namespace
 			}
-			condition := meta.FindStatusCondition(c.Status.Conditions, "ProxyNamespaceIsolated")
-			verified := ns != c.Namespace && !c.Spec.LfsProxy.AllowSharedNamespace && condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == c.Generation
+			verified := ns != c.Namespace && !c.Spec.LfsProxy.AllowSharedNamespace
 			targets = append(targets, guardTarget{namespace: ns, deployment: c.Name + "-lfs-proxy", cluster: c.Namespace + "/" + c.Name, clusterUID: string(c.UID), unverified: !verified, selector: map[string]string{"app": "kafscale-lfs-proxy", "cluster": c.Name}})
 		}
 	}
 	if o := l.options; o.StandaloneNamespace != "" && o.StandaloneDeployment != "" && o.StandaloneInstance != "" {
-		targets = append(targets, guardTarget{namespace: o.StandaloneNamespace, deployment: o.StandaloneDeployment, unverified: !o.StandaloneNamespaceVerified, selector: map[string]string{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": o.StandaloneInstance}})
+		targets = append(targets, guardTarget{namespace: o.StandaloneNamespace, deployment: o.StandaloneDeployment, unverified: o.StandaloneClusterNamespace == "" || o.StandaloneNamespace == o.StandaloneClusterNamespace || o.StandaloneAllowSharedNamespace, selector: map[string]string{"app.kubernetes.io/component": "proxy", "app.kubernetes.io/instance": o.StandaloneInstance}})
 	}
 	return targets, nil
 }
 
 func (l *kubeGuardClientLister) replicas(ctx context.Context, target guardTarget) ([]guardReplica, error) {
-	if target.unverified {
-		return nil, fmt.Errorf("proxy namespace isolation is not verified")
+	if target.unverified || l.isolation == nil {
+		return nil, errGuardIsolation
+	}
+	risks, err := operator.NamespaceRisks(ctx, l.isolation, operator.IsolationScope{Namespace: target.namespace, OperatorUser: l.options.OperatorUser, TrustedSubjects: l.options.TrustedSubjects})
+	if err != nil {
+		return nil, fmt.Errorf("%w: live RBAC check failed: %v", errGuardIsolation, err)
+	}
+	if len(risks) > 0 {
+		return nil, fmt.Errorf("%w: live RBAC check found unsafe permissions", errGuardIsolation)
 	}
 	dep, err := l.client.AppsV1().Deployments(target.namespace).Get(ctx, target.deployment, metav1.GetOptions{})
 	if err != nil {
@@ -349,7 +366,7 @@ func (l *kubeGuardClientLister) collectClients(ctx context.Context) (GuardClient
 		if err != nil {
 			mu.Lock()
 			result.UnavailableProxies = append(result.UnavailableProxies, target.namespace+"/"+target.deployment)
-			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster, NamespaceUnverified: target.unverified})
+			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster, NamespaceUnverified: errors.Is(err, errGuardIsolation)})
 			mu.Unlock()
 			continue
 		}

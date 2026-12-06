@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
+	"github.com/KafScale/platform/v2/pkg/operator"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func TestProxyPQGuardClientRBAC(t *testing.T) {
@@ -61,12 +63,37 @@ func TestProxyPQGuardClientRBAC(t *testing.T) {
 		return result.Status.Allowed
 	}
 	if err := wait.PollUntilContextTimeout(context.Background(), 50*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
-		return allowed(console, admissionNamespace, "", "pods", "list") && allowed(proxy, "", "authentication.k8s.io", "tokenreviews", "create"), nil
+		return allowed(console, admissionNamespace, "", "pods", "list") && allowed(console, admissionNamespace, "rbac.authorization.k8s.io", "rolebindings", "list") && allowed(console, "", "rbac.authorization.k8s.io", "clusterrolebindings", "list") && allowed(proxy, "", "authentication.k8s.io", "tokenreviews", "create"), nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if allowed(console, "unrelated", "", "pods", "list") || allowed(console, admissionNamespace, "", "pods/proxy", "get") || allowed(console, "", "authentication.k8s.io", "tokenreviews", "create") {
 		t.Fatal("console has out-of-scope privileges")
+	}
+	if !allowed(console, admissionNamespace, "rbac.authorization.k8s.io", "rolebindings", "list") || !allowed(console, "", "rbac.authorization.k8s.io", "clusterrolebindings", "list") || allowed(console, "unrelated", "rbac.authorization.k8s.io", "roles", "get") || allowed(console, admissionNamespace, "rbac.authorization.k8s.io", "rolebindings", "create") || allowed(console, admissionNamespace, "", "secrets", "get") {
+		t.Fatal("live isolation checks must read RBAC metadata without write or Secret access")
+	}
+	consoleConfig := rest.CopyConfig(p.cfg)
+	consoleConfig.Impersonate = rest.ImpersonationConfig{UserName: console}
+	consoleReader, err := client.New(consoleConfig, client.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := operator.IsolationScope{Namespace: admissionNamespace}
+	if risks, err := operator.NamespaceRisks(context.Background(), consoleReader, scope); err != nil || len(risks) != 0 {
+		t.Fatal("console could not verify current isolation", risks, err)
+	}
+	if _, err := kube.RbacV1().Roles(admissionNamespace).Create(context.Background(), &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "new-tenant-role"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"create"}}}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kube.RbacV1().RoleBindings(admissionNamespace).Create(context.Background(), &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "new-tenant-grant"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "new-tenant-role"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "tenant"}}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if risks, err := operator.NamespaceRisks(context.Background(), consoleReader, scope); err != nil || len(risks) == 0 {
+		t.Fatal("console missed a live permission change", risks, err)
+	}
+	if err := kube.RbacV1().RoleBindings(admissionNamespace).Delete(context.Background(), "new-tenant-grant", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
 	}
 	if !allowed(proxy, "", "authentication.k8s.io", "tokenreviews", "create") || allowed(proxy, admissionNamespace, "", "secrets", "get") {
 		t.Fatal("proxy reviewer role is incorrect")

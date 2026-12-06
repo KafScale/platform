@@ -14,6 +14,14 @@
 # limitations under the License.
 
 {{- if .Values.console.enabled }}
+{{- $trustedSubjects := dig "guard" "trustedSubjects" (list) .Values.proxy }}
+{{- $floorExists := false }}
+{{- if .Capabilities.APIVersions.Has "kafscale.io/v1/ClusterProxyTLSFloor" }}
+{{- $floorExists = not (empty (lookup "kafscale.io/v1" "ClusterProxyTLSFloor" "" (include "kafscale.proxyTLSFloorName" .))) }}
+{{- end }}
+{{- if or (dig "proxyTLSFloorGuard" "enabled" false .Values.operator) (and .Values.proxy.enabled (or .Values.proxy.tls.pq.profile .Values.proxy.tls.pq.requirePQ .Values.proxy.tls.pq.allowDowngrade $floorExists)) }}
+{{- $trustedSubjects = append $trustedSubjects (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.proxyFloorJobName" .)) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -67,6 +75,12 @@ spec:
           env:
             - name: KAFSCALE_GUARD_TOKEN_FILE
               value: /var/run/secrets/kafscale-guard/token
+            - name: KAFSCALE_GUARD_CLUSTER_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            - name: KAFSCALE_GUARD_OPERATOR_USER
+              value: {{ printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.operatorServiceAccountName" .) | quote }}
+            - name: KAFSCALE_GUARD_TRUSTED_SUBJECTS
+              value: {{ join "," $trustedSubjects | quote }}
 {{- if .Values.proxy.enabled }}
             - name: KAFSCALE_GUARD_PROXY_NAMESPACE
               value: {{ include "kafscale.proxyNamespace" . | quote }}
@@ -74,8 +88,8 @@ spec:
               value: {{ include "kafscale.componentName" (dict "root" . "component" "proxy") | quote }}
             - name: KAFSCALE_GUARD_PROXY_INSTANCE
               value: {{ .Release.Name | quote }}
-            - name: KAFSCALE_GUARD_PROXY_NAMESPACE_VERIFIED
-              value: {{ and (dig "proxyTLSFloorGuard" "enabled" false .Values.operator) (ne (include "kafscale.proxyNamespace" .) .Release.Namespace) (not (dig "guard" "allowSharedNamespace" false .Values.proxy)) (not (empty (or .Values.proxy.tls.pq.profile .Values.proxy.tls.pq.requirePQ))) | quote }}
+            - name: KAFSCALE_GUARD_PROXY_ALLOW_SHARED_NAMESPACE
+              value: {{ dig "guard" "allowSharedNamespace" false .Values.proxy | quote }}
 {{- end }}
             - name: KAFSCALE_CONSOLE_HTTP_ADDR
               value: ":8080"

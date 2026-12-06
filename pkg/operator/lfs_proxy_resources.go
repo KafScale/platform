@@ -136,10 +136,9 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		deploy.Spec.Template.Labels = labels
 		setACLChecksum(&deploy.Spec.Template, checksum)
 		setS3CredentialsChecksum(&deploy.Spec.Template, s3Checksum, s3ChecksumKnown)
+		account := r.guardProxyServiceAccount(ctx, cluster, deploy.Spec.Template.Spec.ServiceAccountName)
 		deploy.Spec.Template.Spec = renderedProxyPodSpec(r.lfsProxyContainer(cluster, endpoints, decision.image))
-		if condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition); condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == cluster.Generation {
-			deploy.Spec.Template.Spec.ServiceAccountName = proxyGuardAccount(cluster)
-		}
+		deploy.Spec.Template.Spec.ServiceAccountName = account
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
