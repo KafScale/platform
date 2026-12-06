@@ -10,7 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.97.3
 	github.com/aws/smithy-go v1.24.2
 	github.com/jackc/pgproto3/v2 v2.3.4-0.20250125160525-bc041643406d
-	github.com/klauspost/compress v1.20.2
+	github.com/klauspost/compress v1.20.5
 	github.com/pierrec/lz4/v4 v4.1.25
 	github.com/prometheus/client_golang v1.19.0
 	github.com/prometheus/client_model v0.5.0
