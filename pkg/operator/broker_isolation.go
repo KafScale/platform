@@ -222,12 +222,19 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 	if stored, ok := unsavedKeys.Load(pendingKey); ok {
 		pending = stored.(pendingKeys)
 	}
+	failedCondition := func(err error) (metav1.Condition, error) {
+		if len(exposures) > 0 {
+			condition.Reason = brokerNamespaceRiskReason
+			condition.Message = strings.Join(append(exposures, policies...), "; ") + "; could not save/check key history: " + err.Error()
+		}
+		return condition, err
+	}
 	fail := func(err error) (metav1.Condition, error) {
 		pending.recheck = pending.recheck || len(exposures) > 0 || proxyExposed
 		if !pending.empty() {
 			unsavedKeys.Store(pendingKey, pending)
 		}
-		return condition, err
+		return failedCondition(err)
 	}
 	var key, proxyKey []byte
 	allowed := false
@@ -258,7 +265,7 @@ func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *k
 		unsavedKeys.Store(pendingKey, pending)
 	}
 	if err != nil {
-		return condition, err
+		return failedCondition(err)
 	}
 	current := history.fingerprint(key)
 	switch {
@@ -288,11 +295,13 @@ func (r *ClusterReconciler) syncBrokerNamespaceCondition(ctx context.Context, cl
 	previous := meta.FindStatusCondition(cluster.Status.Conditions, brokerNamespaceCondition)
 	condition, err := r.brokerNamespaceState(ctx, cluster)
 	if err != nil {
-		if previous != nil && previous.Status == metav1.ConditionFalse {
+		if condition.Reason != brokerNamespaceRiskReason && previous != nil && previous.Status == metav1.ConditionFalse {
 			ctrl.LoggerFrom(ctx).Info("WARNING: the broker namespace check failed; the last finding is kept", "cluster", cluster.Name, "error", err.Error())
 			return
 		}
-		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, proxyCheckFailedReason, err.Error()
+		if condition.Reason != brokerNamespaceRiskReason {
+			condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, proxyCheckFailedReason, err.Error()
+		}
 	}
 	condition.ObservedGeneration = cluster.Generation
 	condition.LastTransitionTime = metav1.Now()

@@ -1041,3 +1041,10 @@ button {
 .guard-check-at_risk td:first-child {
   border-left: 3px solid #dc2626;
 }
+
+#tab-guard > section { grid-column: 1 / -1; min-width: 0; }
+.guard-cluster { min-width: 0; overflow-wrap: anywhere; }
+.guard-checks { table-layout: fixed; }
+.guard-checks th, .guard-checks td { white-space: normal; overflow-wrap: anywhere; }
+.guard-clients-wrap { overflow-x: auto; }
+.guard-clients { width: 100%; font-size: 0.85rem; }

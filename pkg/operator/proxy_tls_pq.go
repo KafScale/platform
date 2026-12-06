@@ -132,11 +132,14 @@ func proxyTLSEnvPolicy(env []corev1.EnvVar) authn.PQPolicy {
 func applyProxyTLSPolicy(container *corev1.Container, policy authn.PQPolicy) {
 	env := container.Env[:0]
 	for _, entry := range container.Env {
-		if entry.Name != authn.TLSProfileEnv && entry.Name != authn.TLSRequirePQEnv {
+		if entry.Name != authn.TLSProfileEnv && entry.Name != authn.TLSRequirePQEnv && entry.Name != authn.TLSGuardEnv {
 			env = append(env, entry)
 		}
 	}
 	container.Env = env
+	if proxyTLSGuardEnabled() {
+		container.Env = append(container.Env, corev1.EnvVar{Name: authn.TLSGuardEnv, Value: "true"})
+	}
 	if !policy.Enforced() {
 		return
 	}

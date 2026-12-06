@@ -75,6 +75,7 @@ func TestProxyPQAdmissionDeployment(t *testing.T) {
 	spec := func(d *unstructured.Unstructured) map[string]any {
 		return d.Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	}
+	assertAdmitted(t, "guard-off policy stays in logging mode", update(envMutate(func(env []any) []any { return envWith(env, authn.TLSGuardEnv, "false") })))
 	assertDenied(t, "a weaker profile", update(envMutate(func(env []any) []any { return envWith(env, authn.TLSProfileEnv, authn.TLSProfileHybridCNSA) })))
 	assertDenied(t, "a duplicate profile", update(envMutate(func(env []any) []any {
 		return append(env, map[string]any{"name": authn.TLSProfileEnv, "value": ""})

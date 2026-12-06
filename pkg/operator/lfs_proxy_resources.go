@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/KafScale/platform/v2/pkg/authn"
+	"os"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -72,6 +74,7 @@ func (r *ClusterReconciler) writeLfsProxy(ctx context.Context, cluster *kafscale
 	if err := r.preflightProxyObjects(ctx, cluster); err != nil {
 		return err
 	}
+	r.syncGuardClientAccess(ctx, cluster)
 	if err := r.reconcileLfsProxyDeployment(ctx, cluster, endpoints); err != nil {
 		return err
 	}
@@ -133,7 +136,9 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		deploy.Spec.Template.Labels = labels
 		setACLChecksum(&deploy.Spec.Template, checksum)
 		setS3CredentialsChecksum(&deploy.Spec.Template, s3Checksum, s3ChecksumKnown)
+		account := r.guardProxyServiceAccount(ctx, cluster, deploy.Spec.Template.Spec.ServiceAccountName)
 		deploy.Spec.Template.Spec = renderedProxyPodSpec(r.lfsProxyContainer(cluster, endpoints, decision.image))
+		deploy.Spec.Template.Spec.ServiceAccountName = account
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
@@ -217,6 +222,7 @@ func (r *ClusterReconciler) deleteLfsProxyResources(ctx context.Context, cluster
 	if err != nil || !allowed {
 		return err
 	}
+	r.cleanupGuardClientAccess(ctx, cluster, "")
 	if err := r.prepareProxyTLSConsent(ctx, cluster); err != nil {
 		return err
 	}
@@ -329,6 +335,9 @@ func (r *ClusterReconciler) lfsProxyContainer(cluster *kafscalev1.KafscaleCluste
 			e.Name = strings.Replace(e.Name, "KAFSCALE_LFS_PROXY_", "KAFSCALE_PROXY_", 1)
 			env = append(env, e)
 		}
+	}
+	if _, configured := guardConsoleSubject(); configured {
+		env = append(env, corev1.EnvVar{Name: authn.GuardConsoleUserEnv, Value: os.Getenv(authn.GuardConsoleUserEnv)})
 	}
 	env = append(env, corev1.EnvVar{Name: "KAFSCALE_PROXY_LFS_ENABLED", Value: "true"})
 

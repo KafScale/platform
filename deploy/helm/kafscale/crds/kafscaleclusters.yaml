@@ -1169,10 +1169,10 @@ spec:
                           type: object
                           properties:
                             requirePQ:
-                              description: Reject TLS handshakes that do not negotiate an ML-KEM group.
+                              description: Observe weak TLS clients. Rejection requires the guard enabled and profile pq-strict.
                               type: boolean
                             profile:
-                              description: Key exchange profile. Empty keeps the Go default.
+                              description: Prefer hybrid-cnsa while observing weak clients; pq-strict rejects clients without ML-KEM-1024 only when the guard is enabled.
                               type: string
                               enum:
                                 - ""
@@ -1218,6 +1218,9 @@ spec:
                         type: string
                       status:
                         type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
                       lastTransitionTime:
                         type: string
                       reason:
@@ -2364,10 +2367,10 @@ spec:
                           type: object
                           properties:
                             requirePQ:
-                              description: Reject TLS handshakes that do not negotiate an ML-KEM group.
+                              description: Observe weak TLS clients. Rejection requires the guard enabled and profile pq-strict.
                               type: boolean
                             profile:
-                              description: Key exchange profile. Empty keeps the Go default.
+                              description: Prefer hybrid-cnsa while observing weak clients; pq-strict rejects clients without ML-KEM-1024 only when the guard is enabled.
                               type: string
                               enum:
                                 - ""
@@ -2413,6 +2416,9 @@ spec:
                         type: string
                       status:
                         type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
                       lastTransitionTime:
                         type: string
                       reason:

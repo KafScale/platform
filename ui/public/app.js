@@ -121,7 +121,7 @@ function guardDocsLink(text, url) {
 
 function guardLifetime(since) {
   const lasted = formatGuardDuration(since);
-  return lasted ? `This state has lasted ${lasted}.` : '';
+  return lasted ? `This condition status has lasted ${lasted}.` : '';
 }
 
 function fillGuardCard(card, guard) {
@@ -145,6 +145,8 @@ function fillGuardCard(card, guard) {
     card.appendChild(guardElement('p', 'guard-detail', `Cluster ${guard.cluster}`));
   }
   card.appendChild(guardElement('p', 'guard-detail', guard.summary));
+  if (guard.clusters.length === 1) card.appendChild(guardElement('p', 'guard-detail', guardPolicyText(guard.clusters[0].policy)));
+  (guard.proxies || []).forEach(proxy => card.appendChild(guardElement('p', 'guard-detail', guardProxyModeText(proxy))));
   const lifetime = guardLifetime(guard.since);
   if (lifetime) card.appendChild(guardElement('p', 'guard-detail', lifetime));
   const links = guardElement('p', 'guard-links');
@@ -162,11 +164,12 @@ function fillGuardCard(card, guard) {
 }
 
 function guardPolicyText(policy) {
-  if (!policy || (!policy.profile && !policy.require_pq)) return 'No quantum safe proxy policy is set.';
   const parts = [];
-  if (policy.profile) parts.push(`profile ${policy.profile}`);
-  if (policy.require_pq) parts.push('requirePQ on');
-  return `Proxy policy: ${parts.join(', ')}.`;
+  if (policy?.profile) parts.push(`profile ${policy.profile}`);
+  if (policy?.require_pq) parts.push('requirePQ on');
+  const configured = parts.length ? `Proxy policy: ${parts.join(', ')}.` : 'No proxy policy is configured in the cluster spec.';
+  const mode = policy?.rejecting === true ? 'Verified replicas are rejecting clients without ML-KEM-1024.' : policy?.rejecting === false ? 'Verified replicas are logging only; weak clients are accepted.' : 'Replica runtime mode has not been verified.';
+  return `${configured} ${mode}`;
 }
 
 function guardCheckRow(check) {
@@ -194,8 +197,8 @@ function guardClusterSection(cluster) {
   const label = guardFixLabels[cluster.state];
   const fix = label && guardDocsLink(label, cluster.docs_url);
   if (fix) section.appendChild(fix);
-  if (cluster.state === 'off') return section;
   section.appendChild(guardElement('p', 'guard-detail', guardPolicyText(cluster.policy)));
+  if (cluster.state === 'off' && !cluster.checks.length) return section;
   const table = guardElement('table', 'guard-checks');
   const head = guardElement('tr', '');
   ['Check', 'Status', 'Result'].forEach(title => head.appendChild(guardElement('th', '', title)));
@@ -240,6 +243,7 @@ async function fetchGuard() {
   }
   if (guardCardElement) fillGuardCard(guardCardElement, guardCache);
   renderGuardOverview(guardCache);
+  fetchGuardClients();
 }
 
 function showTab(target) {
@@ -559,6 +563,11 @@ function renderTopicDetail(topic) {
 }
 
 function showLogin(message) {
+  guardClientsRequest++;
+  guardClientsData = null;
+  const guardClients = document.getElementById('guard-clients');
+  if (guardClients) guardClients.innerHTML = '';
+
   consoleStarted = false;
   stopLfsConsole();
   clearLoginAlerts();
@@ -1250,3 +1259,64 @@ initLfsTab();
 document.querySelectorAll('.tab-button').forEach(button => {
   button.addEventListener('click', () => showTab(button.getAttribute('data-tab')));
 });
+
+let guardClientsData = null;
+let guardClientsRequest = 0;
+
+function guardProxyModeText(proxy) {
+  const mode = proxy.namespace_unverified ? 'Namespace isolation not verified' : proxy.template_unverified ? 'Owned Pod template not verified' : !proxy.available ? 'Runtime unavailable' : proxy.rejecting ? 'Rejecting clients without ML-KEM-1024' : 'Logging only';
+  return `${proxy.proxy}: ${mode}`;
+}
+
+function renderGuardClients(data) {
+  const container = document.getElementById('guard-clients');
+  if (!container) return;
+  container.innerHTML = '';
+  if (!data?.available) {
+    container.appendChild(guardElement('p', '', 'Weak client list unavailable.'));
+    return;
+  }
+  (data.proxies || []).forEach(proxy => {
+    container.appendChild(guardElement('p', 'guard-detail', guardProxyModeText(proxy)));
+  });
+  const filter = document.getElementById('guard-client-reason')?.value || 'strict';
+  const clients = data.clients.filter(client => filter === 'all' || (filter === 'strict' ? ['not_strict_ready', 'classical_fallback', 'profile_mismatch'].includes(client.reason) : client.reason === filter));
+  if (!clients.length) container.appendChild(guardElement('p', '', 'No recent entries for this filter. Exercise every client before switching policies.'));
+  const table = guardElement('table', 'guard-clients');
+  const head = guardElement('tr', '');
+  ['Proxy', 'Client IP', 'Certificate subject', 'Listener', 'Reason', 'Groups offered', 'Action', 'Count', 'First seen', 'Last seen'].forEach(text => head.appendChild(guardElement('th', '', text)));
+  table.appendChild(head);
+  clients.forEach(client => {
+    const row = guardElement('tr', '');
+    [client.proxy, client.ip, client.subject || '', client.listener, client.reason, client.groups, client.rejected ? 'Rejected' : 'Accepted', client.count, client.first_seen, client.last_seen].forEach(text => row.appendChild(guardElement('td', '', String(text))));
+    table.appendChild(row);
+  });
+  if (clients.length) container.appendChild(table);
+  if (data.unavailable_proxies.length) container.appendChild(guardElement('p', '', 'Some proxies could not be read: ' + data.unavailable_proxies.join(', ')));
+}
+
+async function fetchGuardClients() {
+  const request = ++guardClientsRequest;
+  try {
+    const resp = await fetch('/ui/api/guard/clients');
+    if (resp.status === 401) {
+      if (request === guardClientsRequest) {
+        guardClientsData = null;
+        const container = document.getElementById('guard-clients');
+        if (container) container.innerHTML = '';
+      }
+      return;
+    }
+    if (!resp.ok) throw new Error('unavailable');
+    const data = await resp.json();
+    if (request !== guardClientsRequest) return;
+    guardClientsData = data;
+  } catch (err) {
+    if (request !== guardClientsRequest) return;
+    guardClientsData = null;
+  }
+  renderGuardClients(guardClientsData);
+}
+
+const guardReasonFilter = document.getElementById('guard-client-reason');
+if (guardReasonFilter) guardReasonFilter.addEventListener('change', () => renderGuardClients(guardClientsData));

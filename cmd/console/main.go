@@ -81,6 +81,24 @@ func buildGuardOptions() consolepkg.GuardOptions {
 		return options
 	}
 	options.Clusters = lister
+	trusted := strings.Split(os.Getenv("KAFSCALE_GUARD_TRUSTED_SUBJECTS"), ",")
+	for i := range trusted {
+		trusted[i] = strings.TrimSpace(trusted[i])
+	}
+	options.Clients, err = consolepkg.NewKubeGuardClientLister(config, consolepkg.GuardClientOptions{
+		Clusters:                       lister,
+		StandaloneNamespace:            os.Getenv("KAFSCALE_GUARD_PROXY_NAMESPACE"),
+		StandaloneDeployment:           os.Getenv("KAFSCALE_GUARD_PROXY_DEPLOYMENT"),
+		StandaloneInstance:             os.Getenv("KAFSCALE_GUARD_PROXY_INSTANCE"),
+		StandaloneClusterNamespace:     os.Getenv("KAFSCALE_GUARD_CLUSTER_NAMESPACE"),
+		StandaloneAllowSharedNamespace: os.Getenv("KAFSCALE_GUARD_PROXY_ALLOW_SHARED_NAMESPACE") == "true",
+		OperatorUser:                   os.Getenv("KAFSCALE_GUARD_OPERATOR_USER"),
+		TrustedSubjects:                trusted,
+		TokenFile:                      os.Getenv("KAFSCALE_GUARD_TOKEN_FILE"),
+	})
+	if err != nil {
+		log.Printf("guard clients unavailable: %v", err)
+	}
 	return options
 }
 

@@ -116,6 +116,9 @@ spec:
 {{- end }}
 {{- end }}
     spec:
+      {{- if and .Values.console.enabled .Values.rbac.create }}
+      serviceAccountName: {{ include "kafscale.componentName" (dict "root" . "component" "proxy-guard") }}
+{{- end }}
 {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
 {{- range .Values.imagePullSecrets }}
@@ -166,6 +169,14 @@ spec:
             - name: KAFSCALE_PROXY_TLS_REQUIRE_PQ
               value: {{ $pqRequire | quote }}
 {{- end }}
+{{- end }}
+{{- if .Values.operator.proxyTLSFloorGuard.enabled }}
+            - name: KAFSCALE_PROXY_TLS_GUARD
+              value: "true"
+{{- end }}
+{{- if .Values.console.enabled }}
+            - name: KAFSCALE_GUARD_CONSOLE_USER
+              value: {{ printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "console")) | quote }}
 {{- end }}
             - name: KAFSCALE_PROXY_ADDR
               value: ":{{ .Values.proxy.service.port }}"

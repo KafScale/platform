@@ -31,7 +31,7 @@ import (
 
 func clearProxyTLSEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{authn.TLSProfileEnv, authn.TLSRequirePQEnv, "KAFSCALE_PROXY_LFS_ENABLED", "KAFSCALE_LFS_PROXY_HTTP_ADDR", "KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", "KAFSCALE_PROXY_TLS_CERT_FILE", "KAFSCALE_PROXY_TLS_KEY_FILE", "KAFSCALE_PROXY_TLS_CLIENT_CA_FILE", "KAFSCALE_PROXY_TLS_PRINCIPALS_FILE", "KAFSCALE_PROXY_IDENTITY_KEY_FILE"} {
+	for _, k := range []string{authn.TLSGuardEnv, authn.TLSProfileEnv, authn.TLSRequirePQEnv, "KAFSCALE_PROXY_LFS_ENABLED", "KAFSCALE_LFS_PROXY_HTTP_ADDR", "KAFSCALE_LFS_PROXY_HTTP_TLS_ENABLED", "KAFSCALE_PROXY_TLS_CERT_FILE", "KAFSCALE_PROXY_TLS_KEY_FILE", "KAFSCALE_PROXY_TLS_CLIENT_CA_FILE", "KAFSCALE_PROXY_TLS_PRINCIPALS_FILE", "KAFSCALE_PROXY_IDENTITY_KEY_FILE"} {
 		t.Setenv(k, "")
 	}
 }
@@ -115,7 +115,7 @@ func TestProxyTLSObserverOnKafkaListener(t *testing.T) {
 
 func TestLFSHTTPTLSObserver(t *testing.T) {
 	p := newTestPKI(t)
-	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, slog.New(slog.NewTextHandler(io.Discard, nil)), tlsLogInterval)
+	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, slog.New(slog.NewTextHandler(io.Discard, nil)), tlsLogInterval, true)
 	m := &lfsModule{}
 	if err := m.configureHTTPTLSObserver(); err != nil {
 		t.Fatal("observer configured without TLS", err)
@@ -177,7 +177,7 @@ func TestStartLFSHTTPServer(t *testing.T) {
 	p := newTestPKI(t)
 	logs := &strings.Builder{}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
-	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, logger, tlsLogInterval)
+	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, logger, tlsLogInterval, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -201,7 +201,7 @@ func TestProxyMetricsHandler(t *testing.T) {
 	if (&proxy{}).metricsHandler() != nil {
 		t.Fatal("no metrics without security or observer")
 	}
-	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, slog.New(slog.NewTextHandler(io.Discard, nil)), tlsLogInterval)
+	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, slog.New(slog.NewTextHandler(io.Discard, nil)), tlsLogInterval, true)
 	if (&proxy{tlsObserver: observer}).metricsHandler() != nil {
 		t.Fatal("observer without LFS TLS must not expose metrics")
 	}
