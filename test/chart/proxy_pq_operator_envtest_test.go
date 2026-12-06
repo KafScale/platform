@@ -178,13 +178,14 @@ func TestOperatorProxyPQAdmission(t *testing.T) {
 	assertAdmitted(t, "recording the protected addresses needs no annotation", operator.Update(ctx, addresses))
 	assertAdmitted(t, "raising an operator floor", setProfile(operator, authn.TLSProfileStrict, false))
 
-	strictEnv := []any{map[string]any{"name": authn.TLSProfileEnv, "value": authn.TLSProfileStrict}, map[string]any{"name": "KAFSCALE_PROXY_TLS_REQUIRE_PQ", "value": "false"}}
+	strictEnv := []any{map[string]any{"name": authn.TLSGuardEnv, "value": "true"}, map[string]any{"name": authn.TLSProfileEnv, "value": authn.TLSProfileStrict}, map[string]any{"name": "KAFSCALE_PROXY_TLS_REQUIRE_PQ", "value": "false"}}
 	weakEnv := []any{map[string]any{"name": authn.TLSProfileEnv, "value": ""}, map[string]any{"name": "KAFSCALE_PROXY_TLS_REQUIRE_PQ", "value": "false"}}
 	legit := operatorPod("demo-lfs-proxy-0", "demo", operatorImage, strictEnv, nil)
 	assertAdmitted(t, "the operator pod template", p.c.Create(ctx, legit.DeepCopy()))
 	cases := map[string]*unstructured.Unstructured{
-		"a weaker bare operator Pod":         operatorPod("weaker", "demo", operatorImage, weakEnv, nil),
-		"an operator Pod with another image": operatorPod("image", "demo", "ghcr.io/kafscale/kafscale-lfs-proxy:v1", strictEnv, nil),
+		"a weaker bare operator Pod":          operatorPod("weaker", "demo", operatorImage, weakEnv, nil),
+		"an operator Pod disabling the guard": operatorPod("guard-off", "demo", operatorImage, append([]any{map[string]any{"name": authn.TLSGuardEnv, "value": "false"}}, strictEnv[1:]...), nil),
+		"an operator Pod with another image":  operatorPod("image", "demo", "ghcr.io/kafscale/kafscale-lfs-proxy:v1", strictEnv, nil),
 		"an operator Pod with a sidecar": operatorPod("sidecar", "demo", operatorImage, strictEnv, func(spec map[string]any) {
 			spec["containers"] = append(spec["containers"].([]any), map[string]any{"name": "side", "image": "busybox:1.36"})
 		}),

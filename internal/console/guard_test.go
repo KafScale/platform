@@ -110,7 +110,7 @@ func TestGuardReasonsMapToStates(t *testing.T) {
 	} {
 		t.Run(tc.kind+"/"+tc.reason+"/"+string(tc.status), func(t *testing.T) {
 			conditions := replaceCondition(healthyConditions(), guardCondition(tc.kind, tc.status, tc.reason, 5*time.Minute))
-			got := guardClusterFor(true, guardFixture(conditions, "hybrid-cnsa", true, "tenant-proxy"))
+			got := guardClusterFor(true, guardFixture(conditions, "pq-strict", true, "tenant-proxy"))
 			if got.State != tc.want || got.Reason != tc.reason || got.Headline != guardHeadlines[tc.want] {
 				t.Fatalf("got %s %s %q, want %s %s", got.State, got.Reason, got.Headline, tc.want, tc.reason)
 			}
@@ -147,21 +147,21 @@ func TestGuardStates(t *testing.T) {
 		reason     string
 		since      time.Duration
 	}{
-		{"off ignores risks", false, replaceCondition(healthyConditions(), guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyMismatch", 0)), "hybrid-cnsa", true, dedicated, guardStateOff, "", 0},
-		{"protected", true, healthyConditions(), "hybrid-cnsa", true, dedicated, guardStateProtected, "", time.Hour},
-		{"protected without a broker check in a shared namespace", true, dropCondition(healthyConditions(), guardBrokerCondition), "hybrid-cnsa", true, "", guardStateProtected, "", 2 * time.Hour},
-		{"protected without a CRD condition", true, dropCondition(healthyConditions(), guardCRDCondition), "hybrid-cnsa", true, dedicated, guardStateProtected, "", time.Hour},
+		{"off ignores risks", false, replaceCondition(healthyConditions(), guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyMismatch", 0)), "pq-strict", true, dedicated, guardStateOff, "", 0},
+		{"protected", true, healthyConditions(), "pq-strict", true, dedicated, guardStateProtected, "", time.Hour},
+		{"protected without a broker check in a shared namespace", true, dropCondition(healthyConditions(), guardBrokerCondition), "pq-strict", true, "", guardStateProtected, "", 2 * time.Hour},
+		{"protected without a CRD condition", true, dropCondition(healthyConditions(), guardCRDCondition), "pq-strict", true, dedicated, guardStateProtected, "", time.Hour},
 		{"no policy", true, []metav1.Condition{guardCondition(guardPolicyCondition, metav1.ConditionFalse, guardAppliedReason, time.Minute), guardCondition(guardCRDCondition, metav1.ConditionTrue, guardCRDCondition, time.Hour)}, "", true, dedicated, guardStateNoPolicy, "", time.Minute},
 		{"no policy and no conditions", true, nil, "", false, "", guardStateNoPolicy, "", 0},
-		{"policy but no proxy", true, dropCondition(dropCondition(healthyConditions(), guardProxyCondition), guardBrokerCondition), "hybrid-cnsa", false, dedicated, guardStateNoPolicy, "", 4 * time.Hour},
-		{"a policy kept by the floor is in force", true, healthyConditions(), "", true, dedicated, guardStateProtected, "", time.Hour},
+		{"policy but no proxy", true, dropCondition(dropCondition(healthyConditions(), guardProxyCondition), guardBrokerCondition), "pq-strict", false, dedicated, guardStateNoPolicy, "", 4 * time.Hour},
+		{"empty desired policy does not claim rejection", true, healthyConditions(), "", true, dedicated, guardStateNoPolicy, "", time.Hour},
 		{"a policy kept by the floor needs every check", true, dropCondition(healthyConditions(), guardBrokerCondition), "", true, dedicated, guardStateDegraded, guardPendingReason, 0},
-		{"proxy check missing", true, dropCondition(healthyConditions(), guardProxyCondition), "hybrid-cnsa", true, dedicated, guardStateDegraded, guardPendingReason, 0},
-		{"policy check missing", true, dropCondition(healthyConditions(), guardPolicyCondition), "hybrid-cnsa", true, dedicated, guardStateDegraded, guardPendingReason, 0},
-		{"broker check missing with a dedicated namespace", true, dropCondition(healthyConditions(), guardBrokerCondition), "hybrid-cnsa", true, dedicated, guardStateDegraded, guardPendingReason, 0},
-		{"red beats amber", true, replaceCondition(replaceCondition(healthyConditions(), guardCondition(guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", 0)), guardCondition(guardProxyCondition, metav1.ConditionFalse, "ProxyNamespaceNotIsolated", time.Minute)), "hybrid-cnsa", true, dedicated, guardStateAtRisk, "ProxyNamespaceNotIsolated", time.Minute},
+		{"proxy check missing", true, dropCondition(healthyConditions(), guardProxyCondition), "pq-strict", true, dedicated, guardStateDegraded, guardPendingReason, 0},
+		{"policy check missing", true, dropCondition(healthyConditions(), guardPolicyCondition), "pq-strict", true, dedicated, guardStateDegraded, guardPendingReason, 0},
+		{"broker check missing with a dedicated namespace", true, dropCondition(healthyConditions(), guardBrokerCondition), "pq-strict", true, dedicated, guardStateDegraded, guardPendingReason, 0},
+		{"red beats amber", true, replaceCondition(replaceCondition(healthyConditions(), guardCondition(guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", 0)), guardCondition(guardProxyCondition, metav1.ConditionFalse, "ProxyNamespaceNotIsolated", time.Minute)), "pq-strict", true, dedicated, guardStateAtRisk, "ProxyNamespaceNotIsolated", time.Minute},
 		{"amber beats blue", true, []metav1.Condition{guardCondition(guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", time.Hour)}, "", true, dedicated, guardStateDegraded, "KafscaleClusterCRDOutdated", time.Hour},
-		{"first failing check wins within a severity", true, replaceCondition(replaceCondition(healthyConditions(), guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyHistoryFull", time.Hour)), guardCondition(guardProxyCondition, metav1.ConditionFalse, "ProxyNamespaceNotIsolated", time.Minute)), "hybrid-cnsa", true, dedicated, guardStateAtRisk, "ForwardingKeyHistoryFull", time.Hour},
+		{"first failing check wins within a severity", true, replaceCondition(replaceCondition(healthyConditions(), guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyHistoryFull", time.Hour)), guardCondition(guardProxyCondition, metav1.ConditionFalse, "ProxyNamespaceNotIsolated", time.Minute)), "pq-strict", true, dedicated, guardStateAtRisk, "ForwardingKeyHistoryFull", time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := guardClusterFor(tc.enabled, guardFixture(tc.conditions, tc.profile, tc.proxy, tc.namespace))
@@ -196,7 +196,7 @@ func TestGuardRequirePQAloneIsAPolicy(t *testing.T) {
 
 func TestGuardChecksCarryMessagesOnlyWhenNotTrue(t *testing.T) {
 	conditions := replaceCondition(healthyConditions(), guardCondition(guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", time.Hour))
-	got := guardClusterFor(true, guardFixture(conditions, "hybrid-cnsa", true, "tenant-proxy"))
+	got := guardClusterFor(true, guardFixture(conditions, "pq-strict", true, "tenant-proxy"))
 	if len(got.Checks) != 4 {
 		t.Fatal(got.Checks)
 	}
@@ -206,7 +206,7 @@ func TestGuardChecksCarryMessagesOnlyWhenNotTrue(t *testing.T) {
 			t.Fatalf("%+v", check)
 		}
 	}
-	if got.Policy.Profile != "hybrid-cnsa" {
+	if got.Policy.Profile != "pq-strict" {
 		t.Fatal(got.Policy)
 	}
 	fallback := guardCheckFor(guardCondition(guardBrokerCondition, metav1.ConditionFalse, "SomethingNew", 0), 0)
@@ -219,13 +219,13 @@ func TestGuardChecksCarryMessagesOnlyWhenNotTrue(t *testing.T) {
 }
 
 func TestGuardOverviewPicksTheWorstCluster(t *testing.T) {
-	good := guardFixture(healthyConditions(), "hybrid-cnsa", true, "tenant-proxy")
+	good := guardFixture(healthyConditions(), "pq-strict", true, "tenant-proxy")
 	good.Name = "a-good"
 	noPolicy := guardFixture(nil, "", false, "")
 	noPolicy.Name = "b-nopolicy"
-	amber := guardFixture(replaceCondition(healthyConditions(), guardCondition(guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", time.Hour)), "hybrid-cnsa", true, "tenant-proxy")
+	amber := guardFixture(replaceCondition(healthyConditions(), guardCondition(guardCRDCondition, metav1.ConditionFalse, "KafscaleClusterCRDOutdated", time.Hour)), "pq-strict", true, "tenant-proxy")
 	amber.Name = "c-amber"
-	red := guardFixture(replaceCondition(healthyConditions(), guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyRotationRequired", time.Minute)), "hybrid-cnsa", true, "tenant-proxy")
+	red := guardFixture(replaceCondition(healthyConditions(), guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyRotationRequired", time.Minute)), "pq-strict", true, "tenant-proxy")
 	red.Name = "d-red"
 
 	got := guardOverview(true, []kafscalev1.KafscaleCluster{*red, *amber, *noPolicy, *good})
@@ -241,8 +241,8 @@ func TestGuardOverviewPicksTheWorstCluster(t *testing.T) {
 	if got := guardOverview(true, []kafscalev1.KafscaleCluster{*good}); got.State != guardStateProtected || got.Headline != "Protected" {
 		t.Fatalf("%+v", got)
 	}
-	if got := guardOverview(false, []kafscalev1.KafscaleCluster{*good, *red}); got.State != guardStateAtRisk || !got.GuardEnabled || got.Cluster != "tenant/d-red" {
-		t.Fatalf("a guard condition shows the guard is on even when the flag is off: %+v", got)
+	if got := guardOverview(false, []kafscalev1.KafscaleCluster{*good, *red}); got.State != guardStateOff || got.GuardEnabled {
+		t.Fatalf("old conditions must not imply rejection when the guard flag is off: %+v", got)
 	}
 	if got := guardOverview(false, []kafscalev1.KafscaleCluster{*noPolicy}); got.State != guardStateOff || got.GuardEnabled {
 		t.Fatalf("%+v", got)
@@ -297,10 +297,10 @@ func TestGuardHandler(t *testing.T) {
 	var logs bytes.Buffer
 	damaged := guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyHistoryDamaged", time.Minute)
 	damaged.Message = "the forwarding key history kafscale-key-history-0a1b2c3d4e5f6a7b8c9d of this cluster in the operator namespace is missing or damaged, so the operator cannot tell whether the current key was exposed; an administrator must rotate the forwarding key and reset the history"
-	red := guardFixture(replaceCondition(healthyConditions(), damaged), "hybrid-cnsa", true, "tenant-proxy")
+	red := guardFixture(replaceCondition(healthyConditions(), damaged), "pq-strict", true, "tenant-proxy")
 	full := guardCondition(guardBrokerCondition, metav1.ConditionFalse, "ForwardingKeyHistoryFull", time.Minute)
 	full.Message = "the forwarding key history kafscale-key-history-0a1b2c3d4e5f6a7b8c9d of this cluster holds more than 32 exposed keys; an administrator must rotate the forwarding key and reset the history"
-	fullCluster := guardFixture(replaceCondition(healthyConditions(), full), "hybrid-cnsa", true, "tenant-proxy")
+	fullCluster := guardFixture(replaceCondition(healthyConditions(), full), "pq-strict", true, "tenant-proxy")
 	fullCluster.Name = "full"
 	t.Run("methods other than GET", func(t *testing.T) {
 		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
@@ -362,7 +362,7 @@ func TestKubeGuardLister(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"apiVersion":"kafscale.io/v1","kind":"KafscaleClusterList","items":[{"apiVersion":"kafscale.io/v1","kind":"KafscaleCluster","metadata":{"name":"demo","namespace":"tenant"},"spec":{"proxy":{"tls":{"pq":{"profile":"hybrid-cnsa"}}},"lfsProxy":{"enabled":true}},"status":{"conditions":[{"type":"ProxyNamespaceIsolated","status":"True","reason":"ProxyNamespaceIsolated","lastTransitionTime":"2026-12-04T09:00:00Z"}]}}]}`)
+		_, _ = io.WriteString(w, `{"apiVersion":"kafscale.io/v1","kind":"KafscaleClusterList","items":[{"apiVersion":"kafscale.io/v1","kind":"KafscaleCluster","metadata":{"name":"demo","namespace":"tenant"},"spec":{"proxy":{"tls":{"pq":{"profile":"pq-strict"}}},"lfsProxy":{"enabled":true}},"status":{"conditions":[{"type":"ProxyNamespaceIsolated","status":"True","reason":"ProxyNamespaceIsolated","lastTransitionTime":"2026-12-04T09:00:00Z"}]}}]}`)
 	}))
 	defer api.Close()
 
@@ -374,7 +374,7 @@ func TestKubeGuardLister(t *testing.T) {
 	if err != nil || path != "GET /apis/kafscale.io/v1/kafscaleclusters" {
 		t.Fatal(path, err)
 	}
-	if len(clusters) != 1 || clusters[0].Name != "demo" || clusters[0].Spec.Proxy.TLS.PQ.Profile != "hybrid-cnsa" || len(clusters[0].Status.Conditions) != 1 {
+	if len(clusters) != 1 || clusters[0].Name != "demo" || clusters[0].Spec.Proxy.TLS.PQ.Profile != "pq-strict" || len(clusters[0].Status.Conditions) != 1 {
 		t.Fatalf("%+v", clusters)
 	}
 
@@ -395,7 +395,7 @@ func TestGuardStaleConditionsArePending(t *testing.T) {
 	for i := range stale {
 		stale[i].ObservedGeneration = 3
 	}
-	cluster := guardFixture(stale, "hybrid-cnsa", true, "tenant-proxy")
+	cluster := guardFixture(stale, "pq-strict", true, "tenant-proxy")
 	cluster.Generation = 3
 	if got := guardClusterFor(true, cluster); got.State != guardStateProtected {
 		t.Fatalf("current conditions: %+v", got)
@@ -412,7 +412,7 @@ func TestGuardStaleConditionsArePending(t *testing.T) {
 }
 
 func TestGuardProxyDisabledSummary(t *testing.T) {
-	got := guardClusterFor(true, guardFixture(nil, "hybrid-cnsa", false, ""))
+	got := guardClusterFor(true, guardFixture(nil, "pq-strict", false, ""))
 	if got.State != guardStateNoPolicy || got.Summary != "The proxy is not enabled, so no policy is in force." {
 		t.Fatalf("%+v", got)
 	}
@@ -426,7 +426,7 @@ func TestGuardProfileIsTrimmed(t *testing.T) {
 	if got.State != guardStateNoPolicy || got.Policy.Profile != "" {
 		t.Fatalf("a blank profile is no policy: %+v", got)
 	}
-	if got := guardClusterFor(true, guardFixture(healthyConditions(), " hybrid-cnsa ", true, "tenant-proxy")); got.Policy.Profile != "hybrid-cnsa" {
+	if got := guardClusterFor(true, guardFixture(healthyConditions(), " pq-strict ", true, "tenant-proxy")); got.Policy.Profile != "pq-strict" {
 		t.Fatalf("%+v", got)
 	}
 }
@@ -497,7 +497,7 @@ func TestGuardProxyDisabledIgnoresTheLeftoverPolicyCondition(t *testing.T) {
 	leftover.ObservedGeneration = 7
 	crd := guardCondition(guardCRDCondition, metav1.ConditionTrue, guardCRDCondition, time.Hour)
 	crd.ObservedGeneration = 8
-	cluster := guardFixture([]metav1.Condition{leftover, crd}, "hybrid-cnsa", false, "")
+	cluster := guardFixture([]metav1.Condition{leftover, crd}, "pq-strict", false, "")
 	cluster.Generation = 8
 	got := guardClusterFor(true, cluster)
 	if got.State != guardStateNoPolicy || got.Summary != "The proxy is not enabled, so no policy is in force." || len(got.Checks) != 1 || got.Checks[0].Type != guardCRDCondition {
@@ -506,5 +506,28 @@ func TestGuardProxyDisabledIgnoresTheLeftoverPolicyCondition(t *testing.T) {
 	cluster.Spec.LfsProxy.Enabled = true
 	if got := guardClusterFor(true, cluster); got.Reason != guardPendingReason || len(got.Checks) != 2 {
 		t.Fatalf("with the proxy enabled the stale condition is pending: %+v", got)
+	}
+}
+
+func TestGuardAccessFailuresHaveActionableChecks(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		for _, reason := range []string{"ProvisioningFailed", "CleanupFailed"} {
+			condition := guardCondition(guardAccessCondition, metav1.ConditionFalse, reason, time.Hour)
+			condition.Message = "rolebindings is forbidden: operator needs permission"
+			cluster := guardFixture(append(healthyConditions(), condition), "pq-strict", true, "px")
+			got := guardOverview(enabled, []kafscalev1.KafscaleCluster{*cluster}, GuardClients{})
+			found := false
+			for _, check := range got.Clusters[0].Checks {
+				if check.Type == guardAccessCondition {
+					found = true
+					if check.Status != "False" || check.Reason != reason || check.Message != condition.Message || check.DocsURL != guardDocsAccess || !strings.Contains(check.Summary, "permissions") {
+						t.Fatal(check)
+					}
+				}
+			}
+			if !found || (enabled && (got.Clusters[0].Reason != reason || got.Clusters[0].Headline != "Client access needs attention")) {
+				t.Fatal(got)
+			}
+		}
 	}
 }

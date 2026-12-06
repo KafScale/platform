@@ -325,8 +325,8 @@ func TestBrokerNamespaceRotationFailsClosed(t *testing.T) {
 	rc := rotationFixture(t, funcs, role, binding)
 	for _, step := range []string{"list", historyNamespace + "/" + keyHistoryIndex, historyNamespace + "/" + keyHistoryName(rc.cluster), "tenant/identity", "px/identity", "create"} {
 		failing = step
-		if condition := rc.sync(); condition.Status != metav1.ConditionUnknown || condition.Reason != proxyCheckFailedReason {
-			t.Fatal("a failed check is Unknown, never True", step, condition)
+		if condition := rc.sync(); condition.Status == metav1.ConditionTrue || step != "list" && condition.Reason != brokerNamespaceRiskReason {
+			t.Fatal("a live exposure survives later check failures", step, condition)
 		}
 	}
 	failing = ""

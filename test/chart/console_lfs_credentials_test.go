@@ -16,6 +16,7 @@
 package chart
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -67,10 +68,22 @@ func TestConsoleLFSCredentialsSecret(t *testing.T) {
 	if len(c.EnvFrom) != 1 || c.EnvFrom[0].SecretRef == nil || c.EnvFrom[0].SecretRef.Name != secret {
 		t.Fatalf("envFrom = %+v, want the whole Secret so AWS_SESSION_TOKEN reaches the console", c.EnvFrom)
 	}
-	if len(c.VolumeMounts) != 1 || c.VolumeMounts[0].MountPath != dir || !c.VolumeMounts[0].ReadOnly || c.VolumeMounts[0].SubPath != "" || dir == "" {
+	var credentialMount corev1.VolumeMount
+	for _, mount := range c.VolumeMounts {
+		if mount.Name == "lfs-s3-credentials" {
+			credentialMount = mount
+		}
+	}
+	if credentialMount.MountPath != dir || !credentialMount.ReadOnly || credentialMount.SubPath != "" || dir == "" {
 		t.Fatalf("mounts = %+v, dir = %q", c.VolumeMounts, dir)
 	}
-	if len(spec.Volumes) != 1 || spec.Volumes[0].Secret == nil || spec.Volumes[0].Secret.SecretName != secret || spec.Volumes[0].Name != c.VolumeMounts[0].Name {
+	var credentialVolume corev1.Volume
+	for _, volume := range spec.Volumes {
+		if volume.Name == credentialMount.Name {
+			credentialVolume = volume
+		}
+	}
+	if credentialVolume.Secret == nil || credentialVolume.Secret.SecretName != secret {
 		t.Fatalf("volumes = %+v", spec.Volumes)
 	}
 	if d.Spec.Template.Annotations["kafscale.io/s3-credentials-checksum"] != "unavailable" {

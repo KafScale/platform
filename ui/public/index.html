@@ -153,6 +153,19 @@
           <h2>Guard overview</h2>
           <p class="guard-detail">Read only. This tab shows the quantum guard checks of each cluster and changes nothing.</p>
           <div id="guard-overview"></div>
+          <h3>Recent weak and rejected TLS clients</h3>
+          <p class="guard-detail">Read only. Up to 1,024 entries per proxy; entries expire after two hours without a sighting. Addresses are as seen by the proxy and may be NAT addresses. Lists reset on proxy restart.</p>
+          <label for="guard-client-reason">Client list reason</label>
+          <select id="guard-client-reason">
+            <option value="strict">Strict readiness and rejections</option>
+            <option value="all">All reasons</option>
+            <option value="not_strict_ready">Not strict ready</option>
+            <option value="classical_kex">Classical key exchange</option>
+            <option value="old_tls">TLS below 1.3</option>
+            <option value="weak_suite">Non AES-256 suite</option>
+            <option value="classical_cert">Classical certificate</option>
+          </select>
+          <div id="guard-clients" class="guard-clients-wrap"></div>
         </section>
       </div>
 
