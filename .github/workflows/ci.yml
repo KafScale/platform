@@ -115,7 +115,7 @@ jobs:
           java-version: "17"
       - name: Restore Java SDK Maven repository
         id: sdk-maven-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-${{ runner.arch }}-sdk-maven-v2-${{ hashFiles('lfs-client-sdk/java/pom.xml', 'scripts/maven_ci.sh', '.github/maven-settings.xml') }}
@@ -274,7 +274,7 @@ jobs:
       - name: Restore schema client Maven repository
         if: startsWith(matrix.suite, 'schema-')
         id: schema-maven-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/kafscale-e2e-m2
           key: ${{ runner.os }}-${{ runner.arch }}-schema-maven-v1-${{ hashFiles('test/e2e/testdata/schemaregistry/java/pom.xml', 'test/e2e/schema_registry_test.go', 'scripts/maven_ci.sh', '.github/maven-settings.xml') }}
