@@ -119,6 +119,10 @@
       expression: 'request.operation != "DELETE" && has(object.spec) && has(object.spec.proxy) && has(object.spec.proxy.tls) && has(object.spec.proxy.tls.pq) && has(object.spec.proxy.tls.pq.allowDowngrade) ? object.spec.proxy.tls.pq.allowDowngrade : false'
     - name: oldAllow
       expression: 'request.operation != "CREATE" && has(oldObject.spec) && has(oldObject.spec.proxy) && has(oldObject.spec.proxy.tls) && has(oldObject.spec.proxy.tls.pq) && has(oldObject.spec.proxy.tls.pq.allowDowngrade) ? oldObject.spec.proxy.tls.pq.allowDowngrade : false'
+    - name: newShared
+      expression: 'request.operation != "DELETE" && has(object.spec) && has(object.spec.lfsProxy) && has(object.spec.lfsProxy.allowSharedNamespace) ? object.spec.lfsProxy.allowSharedNamespace : false'
+    - name: oldShared
+      expression: 'request.operation != "CREATE" && has(oldObject.spec) && has(oldObject.spec.lfsProxy) && has(oldObject.spec.lfsProxy.allowSharedNamespace) ? oldObject.spec.lfsProxy.allowSharedNamespace : false'
     - name: sameSpec
       expression: 'request.operation == "UPDATE" && (has(object.spec.brokers) ? has(oldObject.spec.brokers) && object.spec.brokers == oldObject.spec.brokers : !has(oldObject.spec.brokers)) && (has(object.spec.config) ? has(oldObject.spec.config) && object.spec.config == oldObject.spec.config : !has(oldObject.spec.config)) && (has(object.spec.etcd) ? has(oldObject.spec.etcd) && object.spec.etcd == oldObject.spec.etcd : !has(oldObject.spec.etcd)) && (has(object.spec.lfsProxy) ? has(oldObject.spec.lfsProxy) && object.spec.lfsProxy == oldObject.spec.lfsProxy : !has(oldObject.spec.lfsProxy)) && (has(object.spec.s3) ? has(oldObject.spec.s3) && object.spec.s3 == oldObject.spec.s3 : !has(oldObject.spec.s3)) && (has(object.spec.security) ? has(oldObject.spec.security) && object.spec.security == oldObject.spec.security : !has(oldObject.spec.security)) && (has(object.spec.ui) ? has(oldObject.spec.ui) && object.spec.ui == oldObject.spec.ui : !has(oldObject.spec.ui)) && variables.newProfile == variables.oldProfile && variables.newRequire == variables.oldRequire'
     - name: newStrength
@@ -126,6 +130,8 @@
     - name: oldStrength
       expression: 'variables.oldProfile == "pq-strict" ? 2 : (variables.oldProfile == "hybrid-cnsa" ? 1 : 0)'
   validations:
+    - expression: 'variables.admin || !variables.newShared || (request.operation == "UPDATE" && variables.oldShared)'
+      message: 'only a cluster admin may enable spec.lfsProxy.allowSharedNamespace'
     - expression: 'variables.admin || request.operation != "CREATE" || !variables.newAllow'
       message: 'only a cluster admin may create a KafscaleCluster with spec.proxy.tls.pq.allowDowngrade true'
     - expression: 'variables.admin || request.operation != "UPDATE" || ((!variables.newAllow || variables.oldAllow) && variables.newStrength >= variables.oldStrength && (variables.newRequire || !variables.oldRequire))'

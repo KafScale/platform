@@ -24,6 +24,7 @@ import (
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -135,4 +136,91 @@ func TestOperatorPQDowngradeAdmission(t *testing.T) {
 	}); err != nil {
 		t.Fatal("the namespace controller must delete the cluster while the namespace is deleted", last)
 	}
+}
+
+func TestOperatorPQSharedNamespaceAdmission(t *testing.T) {
+	p := startPQCluster(t, crdDir)
+	ctx := context.Background()
+	p.namespace(admissionNamespace)
+	operator := "system:serviceaccount:" + admissionNamespace + ":pq-kafscale"
+	p.grantNamespace(admissionNamespace, "tenant-admin", "trusted-tenant", operator)
+	tenant := p.asPlain("tenant-admin")
+	if err := p.apply(renderDocs(t, "templates/operator-tls-floor-guard.yaml", "--set", "operator.proxyTLSFloorGuard.enabled=true", "--set", "proxy.guard.trustedSubjects[0]=trusted-tenant")); err != nil {
+		t.Fatal(err)
+	}
+	shared := func(name string, enabled bool) *kafscalev1.KafscaleCluster {
+		cluster := downgradeCluster(name, kafscalev1.ProxyTLSPQSpec{})
+		cluster.Spec.LfsProxy.Enabled = true
+		cluster.Spec.LfsProxy.AllowSharedNamespace = enabled
+		return cluster
+	}
+	denial := "only a cluster admin may enable spec.lfsProxy.allowSharedNamespace"
+	p.activate(func() error { return tenant.Create(ctx, shared("probe", true), client.DryRunAll) })
+	for _, user := range []string{"tenant-admin", "trusted-tenant", operator} {
+		assertDeniedWith(t, user+" creating a shared namespace exception", p.asPlain(user).Create(ctx, shared("blocked", true)), denial)
+	}
+	latent := shared("latent", true)
+	latent.Spec.LfsProxy.Enabled = false
+	assertDeniedWith(t, "pre-setting the exception before enabling the proxy", tenant.Create(ctx, latent), denial)
+	latent.Spec.LfsProxy.AllowSharedNamespace = false
+	assertAdmitted(t, "creating a disabled proxy without the exception", tenant.Create(ctx, latent))
+	latent.Spec.LfsProxy.AllowSharedNamespace = true
+	assertDeniedWith(t, "enabling the exception on a disabled proxy", tenant.Update(ctx, latent), denial)
+	assertAdmitted(t, "a tenant creating without the exception", tenant.Create(ctx, shared("tenant", false)))
+	patch := func(c client.Client, name, body string) error {
+		return c.Patch(ctx, shared(name, false), client.RawPatch(types.MergePatchType, []byte(body)))
+	}
+	assertDeniedWith(t, "merge patch enabling the exception", patch(tenant, "tenant", `{"spec":{"lfsProxy":{"allowSharedNamespace":true}}}`), denial)
+	assertDeniedWith(t, "JSON patch enabling the exception", tenant.Patch(ctx, shared("tenant", false), client.RawPatch(types.JSONPatchType, []byte(`[{"op":"add","path":"/spec/lfsProxy/allowSharedNamespace","value":true}]`))), denial)
+	current := shared("tenant", false)
+	if err := p.c.Get(ctx, client.ObjectKeyFromObject(current), current); err != nil {
+		t.Fatal(err)
+	}
+	current.Spec.LfsProxy.AllowSharedNamespace = true
+	assertDeniedWith(t, "update enabling the exception", tenant.Update(ctx, current), denial)
+	apply := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "kafscale.io/v1", "kind": "KafscaleCluster", "metadata": map[string]any{"namespace": admissionNamespace, "name": "tenant"}, "spec": map[string]any{"lfsProxy": map[string]any{"allowSharedNamespace": true}}}}
+	assertDeniedWith(t, "server-side apply enabling the exception", tenant.Patch(ctx, apply, client.Apply, client.FieldOwner("tenant"), client.ForceOwnership), denial)
+	alpha := &unstructured.Unstructured{}
+	alpha.SetAPIVersion("kafscale.io/v1alpha1")
+	alpha.SetKind("KafscaleCluster")
+	alpha.SetNamespace(admissionNamespace)
+	alpha.SetName("tenant")
+	assertDeniedWith(t, "v1alpha1 enabling the exception", tenant.Patch(ctx, alpha, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"lfsProxy":{"allowSharedNamespace":true}}}`))), denial)
+	admin := p.as("cluster-admin-user")
+	assertAdmitted(t, "system:masters creating with the exception", admin.Create(ctx, shared("admin", true)))
+	assertAdmitted(t, "system:masters enabling on update", patch(admin, "tenant", `{"spec":{"lfsProxy":{"allowSharedNamespace":true}}}`))
+	assertAdmitted(t, "a tenant retaining an existing exception", patch(tenant, "tenant", `{"spec":{"brokers":{"replicas":2}}}`))
+	assertAdmitted(t, "a tenant clearing the exception", patch(tenant, "tenant", `{"spec":{"lfsProxy":{"allowSharedNamespace":false}}}`))
+	assertDeniedWith(t, "a tenant re-enabling after clearing", patch(tenant, "tenant", `{"spec":{"lfsProxy":{"allowSharedNamespace":true}}}`), denial)
+	assertAdmitted(t, "a tenant deleting a shared cluster", tenant.Delete(ctx, shared("admin", true)))
+	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "shared-namespace-cluster-admin"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"}, Subjects: []rbacv1.Subject{{Kind: "Group", Name: "kubeadm:cluster-admins", APIGroup: rbacv1.GroupName}}}
+	if err := p.c.Create(ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	rbacAdmin := p.asConfig(p.memberConfig("rbac-admin", "kubeadm:cluster-admins"))
+	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
+		return rbacAdmin.Create(ctx, shared("rbac-probe", true), client.DryRunAll) == nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertAdmitted(t, "RBAC cluster admin without system:masters", rbacAdmin.Create(ctx, shared("rbac-admin", true)))
+	assertAdmitted(t, "RBAC cluster admin enabling on update", patch(rbacAdmin, "tenant", `{"spec":{"lfsProxy":{"allowSharedNamespace":true}}}`))
+}
+
+func TestOperatorPQSharedNamespaceWithGuardOff(t *testing.T) {
+	p := startPQCluster(t, crdDir)
+	ctx := context.Background()
+	p.namespace(admissionNamespace)
+	p.grantNamespace(admissionNamespace, "tenant")
+	if err := p.apply(renderDocs(t, "templates/operator-tls-floor-guard.yaml", "--set", "operator.proxyTLSFloorGuard.enabled=false")); err != nil {
+		t.Fatal(err)
+	}
+	tenant := p.asPlain("tenant")
+	cluster := downgradeCluster("guard-off", kafscalev1.ProxyTLSPQSpec{})
+	cluster.Spec.LfsProxy.AllowSharedNamespace = true
+	assertAdmitted(t, "guard-off tenant create", tenant.Create(ctx, cluster))
+	cluster.Spec.LfsProxy.AllowSharedNamespace = false
+	assertAdmitted(t, "guard-off tenant clear", tenant.Update(ctx, cluster))
+	cluster.Spec.LfsProxy.AllowSharedNamespace = true
+	assertAdmitted(t, "guard-off tenant enable", tenant.Update(ctx, cluster))
 }
