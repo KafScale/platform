@@ -25,7 +25,7 @@
     "typescript": "^5.6.0",
     "esbuild": "^0.25.0",
     "vitest": "^4.1.11",
-    "@playwright/test": "1.58.2"
+    "@playwright/test": "1.65.2"
   },
   "files": [
     "dist",
