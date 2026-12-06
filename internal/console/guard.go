@@ -147,16 +147,18 @@ type guardPolicy struct {
 }
 
 type guardCluster struct {
-	Namespace string       `json:"namespace"`
-	Name      string       `json:"name"`
-	State     string       `json:"state"`
-	Headline  string       `json:"headline"`
-	Reason    string       `json:"reason,omitempty"`
-	Summary   string       `json:"summary"`
-	Since     string       `json:"since,omitempty"`
-	DocsURL   string       `json:"docs_url,omitempty"`
-	Policy    guardPolicy  `json:"policy"`
-	Checks    []guardCheck `json:"checks"`
+	ProxyNamespace       string       `json:"proxy_namespace,omitempty"`
+	AllowSharedNamespace bool         `json:"allow_shared_namespace"`
+	Namespace            string       `json:"namespace"`
+	Name                 string       `json:"name"`
+	State                string       `json:"state"`
+	Headline             string       `json:"headline"`
+	Reason               string       `json:"reason,omitempty"`
+	Summary              string       `json:"summary"`
+	Since                string       `json:"since,omitempty"`
+	DocsURL              string       `json:"docs_url,omitempty"`
+	Policy               guardPolicy  `json:"policy"`
+	Checks               []guardCheck `json:"checks"`
 }
 
 type guardResponse struct {
@@ -274,6 +276,13 @@ func guardClusterFor(enabled bool, cluster *kafscalev1.KafscaleCluster) guardClu
 	pq := cluster.Spec.Proxy.TLS.PQ
 	profile := strings.TrimSpace(pq.Profile)
 	result := guardCluster{Namespace: cluster.Namespace, Name: cluster.Name, Policy: guardPolicy{Profile: profile, RequirePQ: pq.RequirePQ}, Checks: []guardCheck{}}
+	result.AllowSharedNamespace = cluster.Spec.LfsProxy.AllowSharedNamespace
+	if cluster.Spec.LfsProxy.Enabled {
+		result.ProxyNamespace = strings.TrimSpace(cluster.Spec.LfsProxy.Namespace)
+		if result.ProxyNamespace == "" {
+			result.ProxyNamespace = cluster.Namespace
+		}
+	}
 	if !enabled {
 		for _, check := range guardChecks(cluster) {
 			if check.Type == guardAccessCondition {

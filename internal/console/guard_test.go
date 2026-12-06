@@ -531,3 +531,26 @@ func TestGuardAccessFailuresHaveActionableChecks(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardNamespacePlacementAndExceptionComeFromSpec(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		cluster := guardFixture(healthyConditions(), "pq-strict", true, " px ")
+		cluster.Spec.LfsProxy.AllowSharedNamespace = true
+		got := guardClusterFor(enabled, cluster)
+		if !got.AllowSharedNamespace || got.ProxyNamespace != "px" {
+			t.Fatal("healthy operator conditions hid the configured exception", got)
+		}
+		cluster.Spec.LfsProxy.Namespace = ""
+		cluster.Spec.LfsProxy.AllowSharedNamespace = false
+		got = guardClusterFor(enabled, cluster)
+		if got.AllowSharedNamespace || got.ProxyNamespace != cluster.Namespace {
+			t.Fatal("implicit shared namespace was not exposed", got)
+		}
+		cluster.Spec.LfsProxy.Enabled = false
+		cluster.Spec.LfsProxy.AllowSharedNamespace = true
+		got = guardClusterFor(enabled, cluster)
+		if !got.AllowSharedNamespace || got.ProxyNamespace != "" {
+			t.Fatal("disabled proxy reported as running or hid the latent exception", got)
+		}
+	}
+}

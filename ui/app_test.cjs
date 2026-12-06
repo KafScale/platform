@@ -631,3 +631,22 @@ test('Guard identifies an owned replica whose template was not verified', () => 
   const page = app(() => status(false));
   assert.equal(page.context.guardProxyModeText({ proxy: 'px/proxy-b', available: false, template_unverified: true }), 'px/proxy-b: Owned Pod template not verified');
 });
+
+test('Guard exposes shared placement and its exception before operator conditions change', () => {
+  for (const state of ['protected', 'off']) {
+    const page = app(() => status(false));
+    const cluster = { namespace: 'tenant', name: 'demo', state, headline: 'Guard', policy: {}, checks: [], proxy_namespace: 'tenant', allow_shared_namespace: true };
+    page.context.renderGuardOverview(guardState(state, { clusters: [cluster] }));
+    const shown = texts(page.get('guard-overview'));
+    assert.ok(shown.includes('Configured proxy namespace: tenant (shared with cluster).'));
+    assert.ok(shown.includes('Shared namespace exception enabled (allowSharedNamespace=true). Tenant workloads may share the proxy namespace.'));
+    assert.equal(collect(page.get('guard-overview'), node => String(node.className).includes('guard-sharing-warning')).length, 1);
+    cluster.proxy_namespace = 'tenant-proxy';
+    page.context.renderGuardOverview(guardState(state, { clusters: [cluster] }));
+    assert.ok(texts(page.get('guard-overview')).includes('Configured proxy namespace: tenant-proxy.'));
+    assert.ok(texts(page.get('guard-overview')).some(value => value.includes('allowSharedNamespace=true')));
+    cluster.allow_shared_namespace = false;
+    page.context.renderGuardOverview(guardState(state, { clusters: [cluster] }));
+    assert.ok(!texts(page.get('guard-overview')).some(value => value.includes('allowSharedNamespace=true')));
+  }
+});

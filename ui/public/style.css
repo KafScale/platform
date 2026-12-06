@@ -1016,6 +1016,10 @@ button {
   margin: 0.5rem 0 0;
 }
 
+.guard-sharing-warning {
+  color: #f59e0b;
+}
+
 .guard-link {
   color: var(--mint);
   font-size: 0.85rem;

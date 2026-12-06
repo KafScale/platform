@@ -192,6 +192,13 @@ function guardClusterSection(cluster) {
   section.appendChild(guardElement('h3', '', `${cluster.namespace}/${cluster.name}`));
   section.appendChild(guardElement('strong', 'guard-headline', cluster.headline));
   section.appendChild(guardElement('p', 'guard-detail', cluster.summary));
+  if (cluster.proxy_namespace) {
+    const placement = cluster.proxy_namespace === cluster.namespace ? `Configured proxy namespace: ${cluster.proxy_namespace} (shared with cluster).` : `Configured proxy namespace: ${cluster.proxy_namespace}.`;
+    section.appendChild(guardElement('p', 'guard-detail', placement));
+  }
+  if (cluster.allow_shared_namespace) {
+    section.appendChild(guardElement('p', 'guard-detail guard-sharing-warning', 'Shared namespace exception enabled (allowSharedNamespace=true). Tenant workloads may share the proxy namespace.'));
+  }
   const lifetime = guardLifetime(cluster.since);
   if (lifetime) section.appendChild(guardElement('p', 'guard-detail', lifetime));
   const label = guardFixLabels[cluster.state];
