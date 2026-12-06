@@ -31,25 +31,24 @@ The security changes are based on PR #332. Alert closure must be checked on
 | go-jose/v4 | 4.1.6 | Iceberg processor |
 | andybalholm/brotli | 1.2.7 | Iceberg processor |
 | fast-xml-parser | no longer a dependency | Node LFS SDK; the xml-builder overrides were dropped, and xml-builder 3.972.43 no longer depends on fast-xml-parser |
-| tar | 7.5.24 | Node LFS SDK |
+| tar | no longer a dependency | Node LFS SDK; unused native Kafka client and installer removed |
 | Go build toolchain | 1.27.4 | Go modules and container builders |
 | etcd | 3.6.14 | Root/Iceberg modules, managed server and snapshot tools |
 | etcd | 3.5.33 | SQL module and Docker Compose |
 
 ## JavaScript LFS SDK `tar` dependency
 
-The JavaScript LFS SDK (`lfs-client-sdk/js`) depends on Confluent's
-`@confluentinc/kafka-javascript` client.
+The JavaScript LFS SDK (`lfs-client-sdk/js`) exports envelope helpers, an
+HTTP producer and an S3 resolver. It does not import or expose a Kafka client.
 
-- Its installer, `@mapbox/node-pre-gyp`, uses `tar` only at install
-time to unpack Confluent's prebuilt binary. There is no runtime use.
-- `node-pre-gyp` 2.0.3 and 2.0.4-pre.0, and client 1.11.1, do not
-support `tar` 8.
-- `tar` is pinned to 7.5.24, the latest 7.x, until Confluent supports
-`tar` 8.
+- The unused `@confluentinc/kafka-javascript` dependency was removed, along
+with its `@mapbox/node-pre-gyp` installer, the transitive `tar` packages and
+the `tar` override. Installing this SDK no longer installs a native Kafka
+client or extracts its binary with `tar`.
+- Applications that use a Kafka client choose and declare that dependency
+themselves; it is not part of this SDK's public API.
 - `fast-xml-parser` is no longer a dependency. The `@aws-sdk/xml-builder`
 pins were dropped, and xml-builder 3.972.43 no longer depends on it.
-- This is tracked in [#509](https://github.com/KafScale/platform/issues/509).
 
 ## Python lock files
 
