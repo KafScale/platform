@@ -74,6 +74,7 @@ func guardReplicaFixture(t *testing.T, servers ...*httptest.Server) *kubeGuardCl
 			unrelated.Namespace = "unrelated"
 			tampered := pod.DeepCopy()
 			tampered.Name = "tampered"
+			tampered.OwnerReferences[0].UID = types.UID("unrelated")
 			tampered.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "MALICIOUS", Value: "true"}}
 			objects = append(objects, unowned, unrelated, tampered)
 		}
@@ -472,5 +473,53 @@ func TestGuardLiveIsolationUsesConfiguredTrust(t *testing.T) {
 	).Build()
 	if result, err := lister.ListClients(context.Background()); err != nil || len(result.UnavailableProxies) != 0 || calls.Load() != 1 {
 		t.Fatal(result, err, calls.Load())
+	}
+}
+
+func TestOwnedUnverifiedReplicaPreventsProtectedOverview(t *testing.T) {
+	for _, mismatch := range []string{"sidecar", "changed container"} {
+		t.Run(mismatch, func(t *testing.T) {
+			verifiedCalls, unverifiedCalls := atomic.Int32{}, atomic.Int32{}
+			verified := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				verifiedCalls.Add(1)
+				if r.Header.Get("Authorization") != "Bearer guard-audience-token" {
+					t.Error("verified proxy received no bearer token")
+				}
+				_ = json.NewEncoder(w).Encode(authn.TLSClientSnapshot{Rejecting: true, Profile: "pq-strict", Clients: []authn.WeakTLSClient{}})
+			}))
+			defer verified.Close()
+			unverified := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				unverifiedCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(authn.TLSClientSnapshot{Rejecting: true, Profile: "pq-strict", Clients: []authn.WeakTLSClient{}})
+			}))
+			defer unverified.Close()
+			lister := guardReplicaFixture(t, verified, unverified)
+			ctx := context.Background()
+			pod, err := lister.client.CoreV1().Pods("px").Get(ctx, "proxy-1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mismatch == "sidecar" {
+				pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "injected", Image: "unverified"})
+			} else {
+				pod.Spec.Containers[0].Image = "altered"
+			}
+			if _, err := lister.client.CoreV1().Pods("px").Update(ctx, pod, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := lister.ListClients(ctx)
+			if err != nil || len(snapshot.Proxies) != 2 || len(snapshot.UnavailableProxies) != 1 || snapshot.UnavailableProxies[0] != "px/proxy-1" || verifiedCalls.Load() != 1 || unverifiedCalls.Load() != 0 {
+				t.Fatal(snapshot, err, verifiedCalls.Load(), unverifiedCalls.Load())
+			}
+			bad := snapshot.Proxies[1]
+			if bad.Proxy != "px/proxy-1" || bad.Available || !bad.TemplateUnverified {
+				t.Fatal(bad)
+			}
+			cluster := lister.options.Clusters.(fakeLister).clusters[0]
+			overview := guardOverview(true, []kafscalev1.KafscaleCluster{cluster}, snapshot)
+			if overview.State != guardStateDegraded || overview.Clusters[0].Reason != "ProxyRuntimeUnavailable" || overview.Clusters[0].Policy.Rejecting != nil {
+				t.Fatal("an owned unverified replica produced a false all-clear", overview)
+			}
+		})
 	}
 }

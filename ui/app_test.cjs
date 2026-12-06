@@ -626,3 +626,8 @@ test('Guard exposes provisioning failures with the guard on or off', () => {
     assert.equal(collect(page.get('guard-overview'), node => node.tagName === 'operator').length, 0);
   }
 });
+
+test('Guard identifies an owned replica whose template was not verified', () => {
+  const page = app(() => status(false));
+  assert.equal(page.context.guardProxyModeText({ proxy: 'px/proxy-b', available: false, template_unverified: true }), 'px/proxy-b: Owned Pod template not verified');
+});

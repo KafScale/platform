@@ -55,6 +55,7 @@ type GuardProxy struct {
 	Cluster             string `json:"cluster,omitempty"`
 	Available           bool   `json:"available"`
 	NamespaceUnverified bool   `json:"namespace_unverified,omitempty"`
+	TemplateUnverified  bool   `json:"template_unverified,omitempty"`
 	Rejecting           bool   `json:"rejecting"`
 	Profile             string `json:"profile"`
 	RequirePQ           bool   `json:"require_pq"`
@@ -95,9 +96,10 @@ type guardTarget struct {
 	unverified                     bool
 }
 type guardReplica struct {
-	pod     corev1.Pod
-	cluster string
-	port    int32
+	pod        corev1.Pod
+	cluster    string
+	port       int32
+	unverified bool
 }
 
 func NewKubeGuardClientLister(config *rest.Config, options ...GuardClientOptions) (GuardClientLister, error) {
@@ -208,7 +210,11 @@ func (l *kubeGuardClientLister) replicas(ctx context.Context, target guardTarget
 				continue
 			}
 			rs := owned[string(owner.UID)]
-			if rs == nil || rs.Name != owner.Name || !guardPodMatchesTemplate(&pod, rs) {
+			if rs == nil || rs.Name != owner.Name {
+				continue
+			}
+			if !guardPodMatchesTemplate(&pod, rs) {
+				replicas = append(replicas, guardReplica{pod: pod, cluster: target.cluster, unverified: true})
 				continue
 			}
 			port := int32(0)
@@ -270,6 +276,9 @@ func guardPodMatchesTemplate(pod *corev1.Pod, rs *appsv1.ReplicaSet) bool {
 
 func (l *kubeGuardClientLister) readReplica(ctx context.Context, replica guardReplica, token string) (authn.TLSClientSnapshot, error) {
 	var snapshot authn.TLSClientSnapshot
+	if replica.unverified {
+		return snapshot, fmt.Errorf("owned proxy Pod does not match its ReplicaSet template")
+	}
 	if replica.pod.Status.Phase != corev1.PodRunning || net.ParseIP(replica.pod.Status.PodIP) == nil || replica.port <= 0 {
 		return snapshot, fmt.Errorf("proxy is not running with a health address")
 	}
@@ -385,14 +394,14 @@ func (l *kubeGuardClientLister) collectClients(ctx context.Context) (GuardClient
 				case <-ctx.Done():
 					mu.Lock()
 					result.UnavailableProxies = append(result.UnavailableProxies, name)
-					result.Proxies = append(result.Proxies, GuardProxy{Proxy: name, Cluster: replica.cluster})
+					result.Proxies = append(result.Proxies, GuardProxy{Proxy: name, Cluster: replica.cluster, TemplateUnverified: replica.unverified})
 					mu.Unlock()
 					return
 				}
 				snapshot, err := l.readReplica(ctx, replica, token)
 				mu.Lock()
 				defer mu.Unlock()
-				proxy := GuardProxy{Proxy: name, Cluster: replica.cluster, Available: err == nil, Rejecting: snapshot.Rejecting, Profile: snapshot.Profile, RequirePQ: snapshot.RequirePQ}
+				proxy := GuardProxy{Proxy: name, Cluster: replica.cluster, Available: err == nil, TemplateUnverified: replica.unverified, Rejecting: snapshot.Rejecting, Profile: snapshot.Profile, RequirePQ: snapshot.RequirePQ}
 				result.Proxies = append(result.Proxies, proxy)
 				if err != nil {
 					result.UnavailableProxies = append(result.UnavailableProxies, name)
