@@ -70,7 +70,7 @@ var guardStateRank = map[string]int{
 	guardStateProtected: 1,
 	guardStateNoPolicy:  2,
 	guardStateOff:       3,
-	guardStateRetained:  3,
+	guardStateRetained:  2,
 	guardStateDegraded:  4,
 	guardStateAtRisk:    5,
 }

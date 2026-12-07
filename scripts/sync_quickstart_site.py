@@ -27,6 +27,8 @@ PAGES = {
     "docs/cli-install.md": ("cli-install", "Install the native CLI", 4),
     "docs/operations.md": ("operations", "Operations", 5),
     "docs/schema-registry.md": ("schema-registry", "Schema registry", 6),
+    "docs/kafka-authentication.md": ("kafka-authentication", "Kafka client authentication", 7),
+    "docs/upgrade/v2.2.0-to-v2.3.0.md": ("upgrade-v2.2.0-to-v2.3.0", "Upgrade v2.2.0 to v2.3.0", 8),
 }
 LINK = re.compile(r"(\]\()([^\s)]+)(\))")
 
@@ -99,7 +101,7 @@ def sync(source, site):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Publish the local, S3, CLI and Helm onboarding pages.")
+    parser = argparse.ArgumentParser(description="Publish user documentation to the website.")
     parser.add_argument("--source", required=True)
     parser.add_argument("--site", required=True)
     args = parser.parse_args()

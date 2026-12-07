@@ -815,3 +815,19 @@ func TestGuardOffReportsRetainedTLSWithoutClaimingKeyProtection(t *testing.T) {
 		})
 	}
 }
+
+func TestGuardOverviewDoesNotHideOffClusterBehindRetained(t *testing.T) {
+	for _, retainedName := range []string{"a", "z"} {
+		retained := guardFixture(nil, "pq-strict", true, "px")
+		retained.Name = retainedName
+		off := retained.DeepCopy()
+		off.Name = "m"
+		result := guardOverview(false, []kafscalev1.KafscaleCluster{*retained, *off}, GuardClients{Available: true, Proxies: []GuardProxy{
+			{Cluster: "tenant/" + retainedName, Available: true, Rejecting: true},
+			{Cluster: "tenant/m", Available: true},
+		}})
+		if result.State != guardStateOff || result.Cluster != "tenant/m" {
+			t.Fatal("retained cluster hid the logging cluster", result)
+		}
+	}
+}

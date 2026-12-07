@@ -403,14 +403,23 @@ With the guard on, the proxy namespace is the security boundary, because Kuberne
 
 - The operations console shows the guard in a "Quantum guard" card in Cluster Health and in a read-only "Guard overview" tab. Neither changes anything. The console reads KafscaleCluster conditions and merges recent weak-client lists from verified proxy replicas. Its cluster-wide role reads KafscaleClusters and ClusterRole/ClusterRoleBinding metadata. Namespaced RoleBindings allow Pod listing, Deployment/ReplicaSet reads and Role/RoleBinding metadata reads only in proxy namespaces; it has no `pods/proxy` permission and never reads Secrets or key material. The chart binds the reader role in the standalone proxy namespace, and the operator binds it in each managed proxy namespace and removes the binding when the proxy moves or is deleted.
 - Each cluster in the Guard tab shows its configured proxy namespace and explicitly labels sharing with the cluster namespace. The shared-namespace exception is highlighted from `spec.lfsProxy.allowSharedNamespace`, even when the last operator condition still reports an isolated namespace or the guard is off. This makes an accepted exception visible before the next reconcile.
-- The card has one of five states. The worst cluster decides it when there are several.
-  - Not quantum protected (grey): the guard is not enabled. This is not an error. See [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md#stage-b-enable-the-guard-optional-one-way).
+- The card has one of six states. The worst cluster decides it when there are several.
+  - Guard setting off (grey): the guard setting is off; retained admission policies and TLS floors may still apply. This is not an error. See [Upgrading from v2.2.0 to v2.3.0](upgrade/v2.2.0-to-v2.3.0.md#stage-b-enable-the-guard-optional-one-way).
+  - TLS policy retained (blue): the guard setting is off, but verified replicas still reject weak key exchanges. Forwarding-key protection is not verified. A cluster with Guard off takes priority over this state in the overview.
   - On, no policy (blue): the guard is on and the proxy is observing clients rather than rejecting them. This includes `hybrid-cnsa`, `requirePQ` alone, and no policy. This is the normal middle step of Stage B. A cluster whose proxy is not enabled also shows this, because no policy is in force. The Guard view reports the configured policy; investigate held-back or downgrade-blocked conditions before relying on it.
   - Protected (green): operator checks pass for the current generation and every discovered replica reports that its running process rejects weak key exchanges. A mixed rollout or an unavailable replica shows amber; the desired CRD profile alone cannot make the card green.
   - Degraded (amber): nothing is exposed, but the policy is not fully in force. For example `ProxyTLSPolicyHeldBack`, `ProxyTLSAllowDowngradeLeftOn`, `KafscaleClusterCRDOutdated`, a condition that is `Unknown` (this includes a key fingerprint the operator has not saved yet), `BrokerNetworkPolicyNotOwned` (that policy may open direct access to the broker pods), or "checks pending" when a condition is `True` but its `observedGeneration` is older than the cluster's `metadata.generation`.
   - At risk (red): `BrokerNamespaceNotIsolated`, `ProxyNamespaceNotIsolated`, `ForwardingKeyRotationRequired`, `ForwardingKeyMismatch`, `ForwardingKeyHistoryFull` or `ForwardingKeyHistoryDamaged`.
 - Red beats amber, and amber beats blue. Under the headline the card shows the first failing reason in plain words, how long the state has lasted (from the `lastTransitionTime` of that condition), and a "How to fix" link. The tab lists every check of every cluster, with the operator message (cut to 512 characters) for each check that is not `True`. With the guard on and no KafscaleCluster, the card reads "No cluster found" in grey.
 - The console learns that the guard is on from `KAFSCALE_PROXY_TLS_GUARD`, which the chart sets from `operator.proxyTLSFloorGuard.enabled`, and does not infer the runtime mode from old status conditions. The console caches the cluster list and client snapshots for 5 seconds. Runtime mode comes from each proxy process, not the desired profile. Outside Kubernetes the console cannot read the clusters, and the card shows "Status unavailable".
+
+##### Retained TLS enforcement
+
+Turning the chart guard setting off does not remove existing admission policies or TLS floors. A managed proxy keeps strict rejection when its retained floor requires it, so subsequent image, certificate and resource updates can roll out. A new observation-only managed floor does not turn on rejection merely because the floor CRD is installed. Older strict floors without recorded observation state are treated as enforced for compatibility with retained admission policies. With the guard setting off, the cluster owner can approve a weaker profile by setting `spec.proxy.tls.pq.allowDowngrade: true` in the same update. The two-step arming requirement applies while the guard setting is on.
+
+With the guard setting off, verified rejecting replicas appear as "TLS policy retained" rather than "Protected" or "Not quantum protected". Mixed or unavailable replicas require attention. The console does not claim forwarding-key protection in this state.
+
+The chart sets `KAFSCALE_OPERATOR_PROXY_POD_POLICY` to the managed proxy Pod admission policy name. The operator reads that policy directly so a new strict cluster can start while the policy is retained; its first Pod enforces strict rejection even though the guard setting is off. When `rbac.create=false`, grant the operator `get` on that named `validatingadmissionpolicies` resource in `admissionregistration.k8s.io`; a denied read stops reconciliation.
 
 ##### Moving the proxy
 
@@ -705,12 +714,6 @@ How to read these numbers:
 - The identity key is read once per new backend connection. Pooled metadata requests reuse that connection and its principal.
 - The reconnect result is aggregate throughput, not individual request latency.
 - These in-memory microbenchmarks do not measure Kafka or Kubernetes throughput, network RTT, p99 latency, broker CPU or a production capacity limit.
-
-### Retained TLS enforcement
-
-Turning the chart guard setting off does not remove existing admission policies or TLS floors. A managed proxy keeps strict rejection when its retained floor requires it, so subsequent image, certificate and resource updates can roll out. A new observation-only managed floor does not turn on rejection merely because the floor CRD is installed. Older strict floors without recorded observation state are treated as enforced for compatibility with retained admission policies. An administrator must lower the floor through the existing downgrade process before strict rejection is removed.
-
-With the guard setting off, verified rejecting replicas appear as "TLS policy retained" rather than "Protected" or "Not quantum protected". Mixed or unavailable replicas require attention. The console does not claim forwarding-key protection in this state.
 
 ### Recent weak and rejected clients
 

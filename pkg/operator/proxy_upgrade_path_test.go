@@ -254,3 +254,64 @@ func TestRetainedGuardReadFailuresPreventUnsafeWrites(t *testing.T) {
 		t.Fatal("invalid retained policy accepted")
 	}
 }
+
+func TestGuardOffRaisesRetainedHybridFloorWithoutFailedRollout(t *testing.T) {
+	t.Setenv(proxyTLSGuardEnv, "true")
+	cluster := dedicated("raise", "tenant", "px")
+	cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileHybridCNSA
+	c, _, r := plainReconciler(t, cluster, nil)
+	if err := r.reconcileLfsProxyDeployment(context.Background(), cluster, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(proxyTLSGuardEnv, "false")
+	cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileStrict
+	if err := r.reconcileLfsProxyDeployment(context.Background(), cluster, nil); err != nil {
+		t.Fatal(err)
+	}
+	var deployment appsv1.Deployment
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	if envValue(deployment.Spec.Template.Spec.Containers[0].Env, authn.TLSGuardEnv) != "true" {
+		t.Fatal("first strict template dropped the retained guard")
+	}
+}
+
+func TestRetainedPodPolicyRead(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		policyName string
+		present    bool
+		failure    error
+		want       bool
+	}{
+		{name: "unconfigured"},
+		{name: "absent", policyName: "retained-pod"},
+		{name: "retained", policyName: "retained-pod", present: true, want: true},
+		{name: "denied", policyName: "retained-pod", failure: errors.New("policy read denied")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(proxyTLSGuardEnv, "false")
+			t.Setenv(proxyTLSPodPolicyEnv, tc.policyName)
+			cluster := dedicated("new", "tenant", "px")
+			var objects []client.Object
+			if tc.present {
+				policy := &unstructured.Unstructured{}
+				policy.SetAPIVersion("admissionregistration.k8s.io/v1")
+				policy.SetKind("ValidatingAdmissionPolicy")
+				policy.SetName(tc.policyName)
+				objects = append(objects, policy)
+			}
+			_, _, r := plainReconciler(t, cluster, &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if obj.GetObjectKind().GroupVersionKind().Kind == "ValidatingAdmissionPolicy" && tc.failure != nil {
+					return tc.failure
+				}
+				return c.Get(ctx, key, obj, opts...)
+			}}, objects...)
+			got, err := r.retainedProxyTLSGuard(context.Background(), cluster)
+			if got != tc.want || !errors.Is(err, tc.failure) {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}

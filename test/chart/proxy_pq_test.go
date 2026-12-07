@@ -399,8 +399,8 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 		t.Fatal("the operator floor is a ClusterProxyTLSFloor, not a ConfigMap")
 	}
 	off, err := helmTemplate(t, api...)
-	if err != nil || strings.Contains(off, "app: kafscale-proxy-tls-floor") || strings.Contains(off, "operator-proxy-pod") || strings.Contains(off, "KAFSCALE_PROXY_TLS_GUARD") {
-		t.Fatal("the guard is opt in and must render nothing by default", err)
+	if err != nil || strings.Contains(off, "app: kafscale-proxy-tls-floor") || strings.Contains(off, "kind: ValidatingAdmissionPolicy") || strings.Contains(off, "KAFSCALE_PROXY_TLS_GUARD") {
+		t.Fatal("the guard is opt in and must render no policies by default", err)
 	}
 	out, err = helmTemplate(t, "--kube-version", "1.29.0", "--set", "operator.proxyTLSFloorGuard.enabled=true")
 	if err != nil || strings.Contains(out, "app: kafscale-proxy-tls-floor\n") && strings.Contains(out, "operator-proxy-pod") {

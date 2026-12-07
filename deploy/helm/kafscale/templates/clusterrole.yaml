@@ -21,6 +21,10 @@ metadata:
   labels:
 {{ include "kafscale.labels" . | indent 4 }}
 rules:
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies"]
+    resourceNames: [{{ include "kafscale.operatorProxyPodPolicyName" . | quote }}]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods", "services", "endpoints", "configmaps", "secrets", "events"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

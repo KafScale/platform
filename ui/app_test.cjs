@@ -674,3 +674,11 @@ test('Guard exposes shared placement and its exception before operator condition
     assert.ok(!texts(page.get('guard-overview')).some(value => value.includes('allowSharedNamespace=true')));
   }
 });
+
+test('retained TLS clusters omit an empty check table', () => {
+  const page = app(() => status(false));
+  const cluster = { namespace: 'tenant', name: 'demo', state: 'retained_policy', headline: 'TLS policy retained', summary: 'Retained enforcement', policy: {}, checks: [] };
+  page.context.renderGuardOverview(guardState('retained_policy', { clusters: [cluster] }));
+  assert.ok(texts(page.get('guard-overview')).includes('TLS policy retained'));
+  assert.ok(!texts(page.get('guard-overview')).includes('Check'));
+});

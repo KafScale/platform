@@ -56,6 +56,7 @@ const (
 	proxyTLSAllowLeftOnReason          = "ProxyTLSAllowDowngradeLeftOn"
 	proxyTLSFloorApp                   = "kafscale-proxy-tls-floor"
 	proxyTLSGuardEnv                   = "KAFSCALE_PROXY_TLS_GUARD"
+	proxyTLSPodPolicyEnv               = "KAFSCALE_OPERATOR_PROXY_POD_POLICY"
 	proxyTLSGuardAnnotation            = "kafscale.io/proxy-tls-guard"
 	proxyTLSAllowedImagesEnv           = "KAFSCALE_PROXY_TLS_ALLOWED_IMAGES"
 	proxyImageBlockedReason            = "ProxyImageDowngradeBlocked"
@@ -797,11 +798,22 @@ func (r *ClusterReconciler) retainedProxyTLSGuard(ctx context.Context, cluster *
 		if err != nil {
 			return false, err
 		}
-		if policy.Profile == authn.TLSProfileStrict {
+		if floor.GetAnnotations()[proxyTLSGuardAnnotation] == "true" || policy.Profile == authn.TLSProfileStrict {
 			return true, nil
 		}
 	}
-	return false, nil
+	name := strings.TrimSpace(os.Getenv(proxyTLSPodPolicyEnv))
+	if name == "" {
+		return false, nil
+	}
+	policy := &unstructured.Unstructured{}
+	policy.SetAPIVersion("admissionregistration.k8s.io/v1")
+	policy.SetKind("ValidatingAdmissionPolicy")
+	err = r.Client.Get(ctx, client.ObjectKey{Name: name}, policy)
+	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func stampProxyTLS(deploy *appsv1.Deployment, applied authn.PQPolicy, lfsHTTP, guard bool) {

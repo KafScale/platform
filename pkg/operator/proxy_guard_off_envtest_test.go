@@ -47,6 +47,7 @@ func TestProxyGuardOffRolloutAPI(t *testing.T) {
 	}
 	t.Setenv(proxyTLSGuardEnv, "true")
 	t.Setenv(proxyOperatorReleaseEnv, "default.qa")
+	t.Setenv(proxyTLSPodPolicyEnv, "default-qa-operator-proxy-pod")
 	t.Setenv(authn.GuardConsoleUserEnv, "")
 	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "deploy", "helm", "kafscale", "crds")}, ErrorIfCRDPathMissing: true}
 	cfg, err := env.Start()
@@ -170,4 +171,28 @@ func TestProxyGuardOffRolloutAPI(t *testing.T) {
 			t.Fatal("retained policy denied the new proxy Pod", err)
 		}
 	}
+	fresh := dedicated("fresh", "tenant", "fresh-px")
+	fresh.UID = ""
+	for _, obj := range []client.Object{
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fresh-px", Annotations: map[string]string{proxyForAnnotation: "tenant/fresh"}}},
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "fresh-px"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: "fresh-px"}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}},
+		fresh,
+	} {
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.reconcileLfsProxyDeployment(ctx, fresh, nil); err != nil {
+		t.Fatal("new strict cluster could not reconcile with retained admission", err)
+	}
+	var freshDeployment appsv1.Deployment
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "fresh-px", Name: lfsProxyName(fresh)}, &freshDeployment); err != nil {
+		t.Fatal(err)
+	}
+	freshPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: "fresh-px", Labels: freshDeployment.Spec.Template.Labels}, Spec: *freshDeployment.Spec.Template.Spec.DeepCopy()}
+	if err := c.Create(ctx, freshPod); err != nil {
+		t.Fatal("retained policy denied the first Pod of a new strict cluster", err)
+	}
+
 }
