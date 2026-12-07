@@ -955,7 +955,9 @@ button {
 }
 
 .guard-card.guard-on_no_policy,
-.guard-cluster.guard-on_no_policy {
+.guard-cluster.guard-on_no_policy,
+.guard-card.guard-retained_policy,
+.guard-cluster.guard-retained_policy {
   border-color: #3b82f6;
 }
 
@@ -985,7 +987,8 @@ button {
   color: #16a34a;
 }
 
-.guard-on_no_policy .guard-headline {
+.guard-on_no_policy .guard-headline,
+.guard-retained_policy .guard-headline {
   color: #3b82f6;
 }
 

@@ -255,7 +255,7 @@ func TestGuardOverviewPicksTheWorstCluster(t *testing.T) {
 	if empty.State != guardStateNoCluster || empty.Reason != guardNoClustersReason || empty.Headline != "No cluster found" || empty.Clusters == nil || empty.DocsURL != "" {
 		t.Fatalf("%+v", empty)
 	}
-	if off := guardOverview(false, nil); off.State != guardStateOff || off.Headline != "Not quantum protected" || off.DocsURL == "" {
+	if off := guardOverview(false, nil); off.State != guardStateOff || off.Headline != "Guard setting off" || off.DocsURL == "" {
 		t.Fatalf("%+v", off)
 	}
 }

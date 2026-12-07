@@ -1,0 +1,173 @@
+//go:build e2e
+
+// Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
+// This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package operator
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/KafScale/platform/v2/pkg/authn"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+)
+
+func TestProxyGuardOffRolloutAPI(t *testing.T) {
+	if os.Getenv("KAFSCALE_E2E_AUTH") != "1" {
+		t.Skip("set KAFSCALE_E2E_AUTH=1 with Kubernetes envtest assets")
+	}
+	t.Setenv(proxyTLSGuardEnv, "true")
+	t.Setenv(proxyOperatorReleaseEnv, "default.qa")
+	t.Setenv(authn.GuardConsoleUserEnv, "")
+	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "deploy", "helm", "kafscale", "crds")}, ErrorIfCRDPathMissing: true}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	scheme := guardScheme(t)
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := RunProxyTLSFloorJob(ctx, c, FloorJobOptions{Timeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ns := range []string{"tenant", "px"} {
+		namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
+		if ns == "px" {
+			namespace.Annotations = map[string]string{proxyForAnnotation: "tenant/rollout"}
+		}
+		if err := c.Create(ctx, namespace); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "px"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "acl", Namespace: "px"}, Data: map[string][]byte{"acl.json": []byte(`{"default_policy":"deny"}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	cluster := dedicated("rollout", "tenant", "px")
+	cluster.UID = ""
+	if err := c.Create(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	r := &ClusterReconciler{Client: c, Scheme: scheme}
+	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+		t.Fatal(err)
+	}
+	chart := filepath.Join("..", "..", "deploy", "helm", "kafscale")
+	output, err := exec.Command("helm", "template", "qa", chart, "--namespace", "default", "--set", "operator.proxyTLSFloorGuard.enabled=true", "--set", "proxy.guard.allowedImages[0]=ghcr.io/kafscale/kafscale-proxy:v2.3.1", "--show-only", "templates/operator-tls-floor-guard.yaml", "--show-only", "templates/serviceaccount.yaml", "--show-only", "templates/clusterrole.yaml", "--show-only", "templates/clusterrolebinding.yaml").CombinedOutput()
+	if err != nil {
+		t.Fatal(err, string(output))
+	}
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(output), 4096)
+	for {
+		obj := &unstructured.Unstructured{}
+		if err := decoder.Decode(obj); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if obj.GetKind() != "" {
+			if obj.GetKind() == "ServiceAccount" {
+				obj.SetNamespace("default")
+			}
+			if err := c.Create(ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	deployment := &appsv1.Deployment{}
+	key := client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}
+	if err := c.Get(ctx, key, deployment); err != nil {
+		t.Fatal(err)
+	}
+	bad := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "missing-guard", Namespace: "px", Labels: deployment.Spec.Template.Labels}, Spec: *deployment.Spec.Template.Spec.DeepCopy()}
+	envVars := bad.Spec.Containers[0].Env[:0]
+	for _, entry := range bad.Spec.Containers[0].Env {
+		if entry.Name != authn.TLSGuardEnv {
+			envVars = append(envVars, entry)
+		}
+	}
+	bad.Spec.Containers[0].Env = envVars
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 20*time.Second, true, func(ctx context.Context) (bool, error) {
+		err := c.Create(ctx, bad.DeepCopy(), client.DryRunAll)
+		return err != nil && strings.Contains(err.Error(), "pq-strict requires KAFSCALE_PROXY_TLS_GUARD=true"), nil
+	}); err != nil {
+		t.Fatal("the retained strict admission policy did not activate", err)
+	}
+	operatorConfig := rest.CopyConfig(cfg)
+	operatorConfig.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:default:qa-kafscale", Groups: []string{"system:serviceaccounts", "system:serviceaccounts:default", "system:authenticated"}}
+	operatorClient, err := client.New(operatorConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		err := operatorClient.Get(ctx, client.ObjectKeyFromObject(newProxyTLSFloor(cluster)), newProxyTLSFloor(cluster))
+		if apierrors.IsForbidden(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.Client = operatorClient
+	t.Setenv(proxyTLSGuardEnv, "false")
+	image := "ghcr.io/kafscale/kafscale-proxy:v2.3.1"
+	t.Setenv(proxyTLSAllowedImagesEnv, image)
+	cluster.Spec.LfsProxy.Image = image
+	cluster.Spec.Security.TLSSecretRef = "tls-rotated"
+	for _, name := range []string{"updated", "recreated"} {
+		if name == "recreated" {
+			if err := c.Delete(ctx, deployment); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+			t.Fatal("guard-off proxy update was denied", err)
+		}
+		if err := c.Get(ctx, key, deployment); err != nil {
+			t.Fatal(err)
+		}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "px", Labels: deployment.Spec.Template.Labels}, Spec: *deployment.Spec.Template.Spec.DeepCopy()}
+		if err := c.Create(ctx, pod); err != nil {
+			t.Fatal("retained policy denied the new proxy Pod", err)
+		}
+	}
+}

@@ -88,7 +88,7 @@ function renderHealth(data) {
 }
 
 const guardDurationUnits = [['day', 86400], ['hour', 3600], ['minute', 60]];
-const guardFixLabels = { off: 'Upgrade guide', on_no_policy: 'Upgrade guide', degraded: 'How to fix', at_risk: 'How to fix' };
+const guardFixLabels = { off: 'Upgrade guide', retained_policy: 'Upgrade guide', on_no_policy: 'Upgrade guide', degraded: 'How to fix', at_risk: 'How to fix' };
 
 function formatGuardDuration(since, nowMs = Date.now()) {
   const start = Date.parse(since);
@@ -228,7 +228,7 @@ function renderGuardOverview(guard) {
     return;
   }
   if (!guard.guard_enabled) {
-    container.appendChild(guardElement('p', 'guard-detail', 'Guard is not enabled.'));
+    container.appendChild(guardElement('p', 'guard-detail', 'Guard setting is off. Retained policies may still apply.'));
     const link = guardDocsLink('Upgrade guide', guard.docs_url);
     if (link) container.appendChild(link);
   }

@@ -706,6 +706,12 @@ How to read these numbers:
 - The reconnect result is aggregate throughput, not individual request latency.
 - These in-memory microbenchmarks do not measure Kafka or Kubernetes throughput, network RTT, p99 latency, broker CPU or a production capacity limit.
 
+### Retained TLS enforcement
+
+Turning the chart guard setting off does not remove existing admission policies or TLS floors. A managed proxy keeps strict rejection when its retained floor requires it, so subsequent image, certificate and resource updates can roll out. A new observation-only managed floor does not turn on rejection merely because the floor CRD is installed. Older strict floors without recorded observation state are treated as enforced for compatibility with retained admission policies. An administrator must lower the floor through the existing downgrade process before strict rejection is removed.
+
+With the guard setting off, verified rejecting replicas appear as "TLS policy retained" rather than "Protected" or "Not quantum protected". Mixed or unavailable replicas require attention. The console does not claim forwarding-key protection in this state.
+
 ### Recent weak and rejected clients
 
 The Guard tab's read-only list shows client IP, certificate subject when available, listener, reason, offered groups, accepted/rejected action, count, first/last seen and the proxy that saw the client. A reason filter defaults to strict readiness and rejections; choose All reasons to see classical certificates, non AES-256 suites and other observations that do not by themselves block strict mode. Source ports are not retained. Offered-group summaries are limited to 128 groups and 2,048 bytes; strict-readiness detection uses the complete ClientHello. Each proxy keeps at most 1,024 entries keyed by IP/listener/reason, expires entries after two hours without a sighting and prioritizes strict-readiness and rejected rows. Other observations occupy at most 256 entries and are evicted first; if all 1,024 entries are priority rows, the oldest priority row is evicted. A source-address flood can still exhaust the bounded priority list. Restarting a proxy clears its list. IPs are personal data; the list is not persisted or used in Prometheus labels. NAT and load balancers may hide the original client IP.

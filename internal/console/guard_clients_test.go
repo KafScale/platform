@@ -789,3 +789,29 @@ func TestGuardRBACListCanUseCollectionBudget(t *testing.T) {
 		t.Fatal("proxy discovery must retain its short request timeout", err)
 	}
 }
+
+func TestGuardOffReportsRetainedTLSWithoutClaimingKeyProtection(t *testing.T) {
+	cluster := guardFixture(nil, "pq-strict", true, "px")
+	for _, tc := range []struct {
+		name      string
+		proxies   []GuardProxy
+		state     string
+		rejecting *bool
+	}{
+		{"verified strict", []GuardProxy{{Cluster: "tenant/demo", Available: true, Rejecting: true, Profile: "pq-strict"}}, guardStateRetained, ptr.To(true)},
+		{"mixed", []GuardProxy{{Cluster: "tenant/demo", Available: true, Rejecting: true}, {Cluster: "tenant/demo", Available: true}}, guardStateDegraded, nil},
+		{"partially unavailable", []GuardProxy{{Cluster: "tenant/demo", Available: true, Rejecting: true}, {Cluster: "tenant/demo"}}, guardStateDegraded, nil},
+		{"logging", []GuardProxy{{Cluster: "tenant/demo", Available: true}}, guardStateOff, ptr.To(false)},
+		{"unavailable", []GuardProxy{{Cluster: "tenant/demo"}}, guardStateOff, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := guardOverview(false, []kafscalev1.KafscaleCluster{*cluster}, GuardClients{Available: true, Proxies: tc.proxies})
+			if result.State != tc.state || !reflect.DeepEqual(result.Clusters[0].Policy.Rejecting, tc.rejecting) || !strings.Contains(result.Summary, "protection is not verified") {
+				t.Fatal(result)
+			}
+			if result.State == guardStateProtected || result.Headline == "Not quantum protected" {
+				t.Fatal("guard setting hid the retained runtime state", result)
+			}
+		})
+	}
+}

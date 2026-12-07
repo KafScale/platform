@@ -142,7 +142,7 @@ func (r *ClusterReconciler) reconcileLfsProxyDeployment(ctx context.Context, clu
 		if err := proxyKafkaSecurity(&deploy.Spec.Template.Spec, cluster.Spec.Security); err != nil {
 			return err
 		}
-		stampProxyTLS(deploy, decision.policy, lfsProxyHTTPEnabled(cluster.Spec.LfsProxy))
+		stampProxyTLS(deploy, decision.policy, lfsProxyHTTPEnabled(cluster.Spec.LfsProxy), decision.guard)
 		return r.ownProxyObject(cluster, deploy)
 	})
 	if err != nil {

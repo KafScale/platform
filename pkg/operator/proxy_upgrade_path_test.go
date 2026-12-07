@@ -17,15 +17,19 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	"github.com/KafScale/platform/v2/pkg/authn"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestSharedNamespaceHoldsThePolicyBackVisibly(t *testing.T) {
@@ -138,5 +142,115 @@ func TestHoldBackWithoutAGateCondition(t *testing.T) {
 	holdBackProxyTLSCondition(cluster)
 	if held := conditionOf(cluster, proxyTLSDowngradeBlockedCondition); held == nil || held.Reason != proxyTLSHeldBackReason {
 		t.Fatal(held)
+	}
+}
+
+func TestGuardOffKeepsStrictProxyRollable(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv(proxyTLSGuardEnv, "true")
+	cluster := dedicated("demo", "tenant", "px")
+	cluster.Spec.Proxy.TLS.PQ.RequirePQ = true
+	c, _, r := plainReconciler(t, cluster, nil)
+	if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+		t.Fatal(err)
+	}
+	floor := liveFloor(t, c, cluster)
+	annotations := floor.GetAnnotations()
+	delete(annotations, proxyTLSGuardAnnotation)
+	floor.SetAnnotations(annotations)
+	if err := c.Update(ctx, floor); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(proxyTLSGuardEnv, "false")
+	image := "ghcr.io/kafscale/kafscale-proxy:v2.3.1"
+	t.Setenv(proxyTLSAllowedImagesEnv, image)
+	cluster.Spec.LfsProxy.Image = image
+	cluster.Spec.Security.TLSSecretRef = "tls-rotated"
+	replicas := int32(3)
+	cluster.Spec.LfsProxy.Replicas = &replicas
+	for _, recreate := range []bool{false, true} {
+		deployment := &appsv1.Deployment{}
+		key := client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}
+		if recreate {
+			if err := c.Get(ctx, key, deployment); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Delete(ctx, deployment); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Get(ctx, key, deployment); err != nil {
+			t.Fatal(err)
+		}
+		container := deployment.Spec.Template.Spec.Containers[0]
+		if envValue(container.Env, authn.TLSGuardEnv) != "true" || envValue(container.Env, authn.TLSProfileEnv) != authn.TLSProfileStrict || container.Image != image || *deployment.Spec.Replicas != replicas {
+			t.Fatal("retained strict floor produced an unrollable proxy", recreate, deployment.Spec.Template)
+		}
+		if floorPolicy(t, c, cluster).Profile != authn.TLSProfileStrict {
+			t.Fatal("guard off lowered the floor")
+		}
+	}
+}
+
+func TestObservationFloorRetainsGuardOnlyAfterEnablement(t *testing.T) {
+	t.Setenv(proxyTLSGuardEnv, "false")
+	cluster := dedicated("observe", "tenant", "px")
+	c, _, r := plainReconciler(t, cluster, nil)
+	for range 2 {
+		if err := r.reconcileLfsProxyDeployment(context.Background(), cluster, nil); err != nil {
+			t.Fatal(err)
+		}
+		var deployment appsv1.Deployment
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, &deployment); err != nil {
+			t.Fatal(err)
+		}
+		if envValue(deployment.Spec.Template.Spec.Containers[0].Env, authn.TLSGuardEnv) != "" {
+			t.Fatal("an observation floor enabled rejection without the guard")
+		}
+	}
+	for _, enabled := range []string{"true", "false"} {
+		t.Setenv(proxyTLSGuardEnv, enabled)
+		if err := r.reconcileLfsProxyDeployment(context.Background(), cluster, nil); err != nil {
+			t.Fatal(err)
+		}
+		var deployment appsv1.Deployment
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, &deployment); err != nil {
+			t.Fatal(err)
+		}
+		if envValue(deployment.Spec.Template.Spec.Containers[0].Env, authn.TLSGuardEnv) != "true" {
+			t.Fatal("guard enablement was not retained", enabled)
+		}
+	}
+}
+
+func TestRetainedGuardReadFailuresPreventUnsafeWrites(t *testing.T) {
+	t.Setenv(proxyTLSGuardEnv, "false")
+	boom := errors.New("floor read denied")
+	cluster := dedicated("demo", "tenant", "px")
+	calls := 0
+	c, _, r := plainReconciler(t, cluster, &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if list.GetObjectKind().GroupVersionKind() == proxyTLSFloorListGVK {
+			calls++
+			if calls == 3 {
+				return boom
+			}
+		}
+		return c.List(ctx, list, opts...)
+	}})
+	if err := r.reconcileLfsProxyDeployment(context.Background(), cluster, nil); !errors.Is(err, boom) {
+		t.Fatal("floor read failure was ignored", err, calls)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "px", Name: lfsProxyName(cluster)}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatal("unsafe template was written", err)
+	}
+	floor := newProxyTLSFloor(cluster)
+	fillProxyTLSFloor(floor, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage)
+	_ = unstructured.SetNestedField(floor.Object, "invalid", "spec", "profile")
+	_, _, r = plainReconciler(t, cluster, nil, floor)
+	if _, err := r.retainedProxyTLSGuard(context.Background(), cluster); err == nil {
+		t.Fatal("invalid retained policy accepted")
 	}
 }
