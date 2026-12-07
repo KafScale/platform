@@ -20,13 +20,17 @@ import (
 	"github.com/go-logr/logr/funcr"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
 const upgradeNamespace = admissionNamespace
@@ -88,6 +92,7 @@ func TestProxyPQUpgradeWithDefaultValues(t *testing.T) {
 	if out, err := helmUpgradeWith(t, p, chartDir, nil); err != nil {
 		t.Fatal("a plain helm upgrade from v2.2.0 with the guard off must succeed", err, out)
 	}
+	verifyGuardUpgradeAccess(t, p)
 	if got := startupLog(p); !strings.Contains(got, "has no spec.lfsProxy.allowSharedNamespace, spec.lfsProxy.namespace, spec.proxy") || !strings.Contains(got, "--field-manager=kafscale-crd-upgrade") {
 		t.Fatal("with the guard off the v2.2.0 CRD stays and the operator warns with the apply command", got)
 	}
@@ -124,6 +129,50 @@ func TestProxyPQUpgradeWithDefaultValues(t *testing.T) {
 	assertAdmitted(t, "a proxy replica change", scaleTo(ctx, p.c, deploymentGVK, upgradeNamespace, "pq-kafscale-proxy", 0))
 	if out, err := helmUpgradeWith(t, p, chartDir, nil); err != nil {
 		t.Fatal("a repeated upgrade must succeed", err, out)
+	}
+}
+
+func verifyGuardUpgradeAccess(t *testing.T, p *pqCluster) {
+	t.Helper()
+	cfg := rest.CopyConfig(p.cfg)
+	cfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + upgradeNamespace + ":pq-kafscale"}
+	cacheOptions := operator.SecretCacheOptions()
+	cacheOptions.ReaderFailOnMissingInformer = true
+	manager, err := ctrl.NewManager(cfg, ctrl.Options{Client: operator.SecretClientOptions(), Cache: cacheOptions, Scheme: pqScheme(), Metrics: metricsserver.Options{BindAddress: "0"}, HealthProbeBindAddress: "0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := manager.GetClient()
+	ctx := context.Background()
+	objects := []client.Object{
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "upgrade-guard-probe", Namespace: upgradeNamespace}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "upgrade-guard-reader", Namespace: upgradeNamespace}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "pq-kafscale-console-proxy-reader"}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: upgradeNamespace, Name: "pq-kafscale-console"}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "upgrade-guard-reviewer"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "pq-kafscale-console-token-review"}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: upgradeNamespace, Name: "upgrade-guard-probe"}}},
+	}
+	for _, obj := range objects {
+		if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+			err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+			if apierrors.IsForbidden(err) {
+				return false, nil
+			}
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, err
+		}); err != nil {
+			t.Fatal("the plain upgrade must provide Guard read access without an informer", err)
+		}
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal("the plain upgrade must provide Guard provisioning rights", err)
+		}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Fatal("a newly provisioned object must be immediately readable", err)
+		}
+	}
+	for _, list := range []client.ObjectList{&corev1.ServiceAccountList{}, &rbacv1.RoleBindingList{}, &rbacv1.ClusterRoleBindingList{}} {
+		if err := c.List(ctx, list); err != nil {
+			t.Fatal("the plain upgrade must provide Guard cleanup reads without an informer", err)
+		}
 	}
 }
 

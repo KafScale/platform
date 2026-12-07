@@ -11,7 +11,7 @@ import (
 
 func TestSecretCacheContainsNoValuesOrAnnotations(t *testing.T) {
 	options := SecretClientOptions()
-	if options.Cache == nil || len(options.Cache.DisableFor) != 4 {
+	if options.Cache == nil || len(options.Cache.DisableFor) != 7 {
 		t.Fatal("Secret caching not disabled")
 	}
 	if _, ok := options.Cache.DisableFor[0].(*corev1.Secret); !ok {

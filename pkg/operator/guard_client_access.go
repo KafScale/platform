@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -105,20 +106,23 @@ func (r *ClusterReconciler) reconcileGuardClientAccess(ctx context.Context, clus
 		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: ns + "." + name}},
 	}
 	for _, obj := range objects {
-		_, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
-			if err := r.adoptable(cluster, obj); err != nil {
-				return err
-			}
-			obj.SetLabels(map[string]string{proxyClusterLabel: cluster.Name, proxyClusterNamespaceLabel: cluster.Namespace, "app": "kafscale-guard-access"})
-			switch v := obj.(type) {
-			case *rbacv1.RoleBinding:
-				v.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: os.Getenv("KAFSCALE_GUARD_READER_ROLE")}
-				v.Subjects = []rbacv1.Subject{console}
-			case *rbacv1.ClusterRoleBinding:
-				v.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: os.Getenv("KAFSCALE_GUARD_REVIEW_ROLE")}
-				v.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: ns, Name: name}}
-			}
-			return r.ownProxyObject(cluster, obj)
+		err := retry.OnError(retry.DefaultRetry, apierrors.IsAlreadyExists, func() error {
+			_, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
+				if err := r.adoptable(cluster, obj); err != nil {
+					return err
+				}
+				obj.SetLabels(map[string]string{proxyClusterLabel: cluster.Name, proxyClusterNamespaceLabel: cluster.Namespace, "app": "kafscale-guard-access"})
+				switch v := obj.(type) {
+				case *rbacv1.RoleBinding:
+					v.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: os.Getenv("KAFSCALE_GUARD_READER_ROLE")}
+					v.Subjects = []rbacv1.Subject{console}
+				case *rbacv1.ClusterRoleBinding:
+					v.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: os.Getenv("KAFSCALE_GUARD_REVIEW_ROLE")}
+					v.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: ns, Name: name}}
+				}
+				return r.ownProxyObject(cluster, obj)
+			})
+			return err
 		})
 		if err != nil {
 			return err
