@@ -26,16 +26,16 @@ runs:
   steps:
     - name: Set up QEMU for release platforms
       if: inputs.publish == 'true'
-      uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       with:
         buildkitd-config-inline: |
           [worker.oci]
             max-parallelism = 2
     - name: Log in to GHCR
       if: inputs.publish == 'true'
-      uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
       with:
         registry: ghcr.io
         username: ${{ github.actor }}
@@ -48,7 +48,7 @@ runs:
         SOURCE_REVISION: ${{ github.sha }}
       run: bash scripts/build_release_images.sh --print > "$RUNNER_TEMP/release-images.json"
     - name: Build all release images
-      uses: docker/bake-action@5be5f02ff8819ecd3092ea6b2e6261c31774f2b4 # v6
+      uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
       with:
         source: .
         files: ${{ runner.temp }}/release-images.json
