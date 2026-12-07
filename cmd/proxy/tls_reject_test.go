@@ -89,6 +89,18 @@ func TestKeyExchangeRejectionLogsOneWarn(t *testing.T) {
 	if strings.Contains(text, "client authentication failed") || strings.Contains(text, "tls: tls:") || strings.Count(text, "proxy TLS handshake rejected by the post-quantum policy") != 1 {
 		t.Fatal("a policy rejection must log one WARN", text)
 	}
+	dial(func(conn net.Conn) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		clientErr = tls.Client(conn, &tls.Config{RootCAs: p.roots, ServerName: "localhost", MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}).HandshakeContext(ctx)
+	})
+	if clientErr == nil || !strings.Contains(clientErr.Error(), "protocol version") {
+		t.Fatal("the TLS 1.2 client must see protocol_version", clientErr)
+	}
+	text = logs.snapshot().String()
+	if strings.Contains(text, "client authentication failed") || strings.Count(text, "reason=old_tls") != 1 {
+		t.Fatal("a TLS version rejection must log one WARN", text)
+	}
 	dial(func(conn net.Conn) { _, _ = conn.Write([]byte("not tls")) })
 	if !strings.Contains(logs.snapshot().String(), "client authentication failed") {
 		t.Fatal("other authentication failures must still be logged", logs.snapshot().String())
@@ -101,7 +113,7 @@ func TestLFSHTTPErrorLogDropsPolicyRejections(t *testing.T) {
 	observer := authn.NewTLSObserver(authn.PQPolicy{Profile: authn.TLSProfileStrict}, logger, tlsLogInterval, true)
 	config := &tls.Config{}
 	observer.Configure(config, authn.ListenerLFSHTTP)
-	if _, err := config.GetConfigForClient(&tls.ClientHelloInfo{SupportedCurves: []tls.CurveID{tls.X25519}, Conn: addrConn{addr: "192.0.2.7:5"}}); err != nil {
+	if _, err := config.GetConfigForClient(&tls.ClientHelloInfo{SupportedVersions: []uint16{tls.VersionTLS13}, SupportedCurves: []tls.CurveID{tls.X25519}, Conn: addrConn{addr: "192.0.2.7:5"}}); err != nil {
 		t.Fatal("the rejection must be left to CurvePreferences", err)
 	}
 	errorLog := lfsHTTPErrorLog(observer, logger)

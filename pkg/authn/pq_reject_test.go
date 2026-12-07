@@ -87,6 +87,42 @@ func TestRejectedKeyExchangeSendsHandshakeFailure(t *testing.T) {
 	}
 }
 
+func TestKafkaOldTLSRejectionIsVisibleInEveryMode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy PQPolicy
+		guard  bool
+	}{
+		{"off", PQPolicy{}, false},
+		{"strict-guard-off", PQPolicy{Profile: TLSProfileStrict}, false},
+		{"observe", PQPolicy{Profile: TLSProfileHybridCNSA}, true},
+		{"require-pq", PQPolicy{RequirePQ: true}, true},
+		{"strict", PQPolicy{Profile: TLSProfileStrict}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPKI(t)
+			o, logs := newTestObserver(t, tc.policy)
+			o.rejecting = tc.guard && tc.policy.Profile == TLSProfileStrict
+			options := p.options
+			options.Observer = o
+			clientErr, serverErr := rejectHandshake(t, options, &tls.Config{RootCAs: p.roots, ServerName: "localhost", MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12, CurvePreferences: []tls.CurveID{tls.X25519}})
+			if clientErr == nil || !strings.Contains(clientErr.Error(), "protocol version") || !errors.Is(serverErr, ErrTLSVersionRejected) || errors.Is(serverErr, ErrKeyExchangeRejected) {
+				t.Fatal("TLS 1.2 must fail with protocol_version", clientErr, serverErr)
+			}
+			clients := o.RecentClients()
+			if len(clients) != 1 || clients[0].Reason != "old_tls" || !clients[0].Rejected || clients[0].Listener != ListenerKafka || clients[0].Count != 1 || clients[0].IP != "127.0.0.1" {
+				t.Fatal("TLS version rejection missing or misclassified", clients)
+			}
+			if testutil.ToFloat64(o.rejected.WithLabelValues("old_tls")) != 1 || testutil.ToFloat64(o.rejected.WithLabelValues("classical_fallback")) != 0 || testutil.ToFloat64(o.weak.WithLabelValues("old_tls")) != 0 {
+				t.Fatal("TLS version rejection must be counted once, separately from accepted weak sessions")
+			}
+			if text := logs.String(); strings.Count(text, "reason=old_tls") != 1 || !strings.Contains(text, "level=WARN") || !strings.Contains(text, "listener=kafka") {
+				t.Fatal("expected one version rejection WARN", text)
+			}
+		})
+	}
+}
+
 func TestRequirePQAcceptsEveryMLKEMGroup(t *testing.T) {
 	policy := PQPolicy{RequirePQ: true}
 	config := &tls.Config{}

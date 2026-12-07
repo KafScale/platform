@@ -121,6 +121,9 @@ func (m *lfsModule) configureHTTPTLSObserver() error {
 	if err != nil {
 		return err
 	}
+	// The observer returns per-client clones of this config. Keep the
+	// certificate here; net/http loads its copy into a separate clone.
+	m.httpTLSConfig.Certificates = []tls.Certificate{cert}
 	m.tlsObserver.CheckServerCertificates([]tls.Certificate{cert}, authn.ListenerLFSHTTP)
 	m.tlsObserver.Configure(m.httpTLSConfig, authn.ListenerLFSHTTP)
 	return nil
