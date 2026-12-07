@@ -6,12 +6,13 @@ set -euo pipefail
 # Include command packages: the general coverage gate excludes them.
 profile="${1:-coverage-auth.out}"
 if [[ $# -eq 0 ]]; then
-  go test -race -coverprofile="$profile" ./pkg/authn ./pkg/acl ./pkg/metadata ./pkg/broker ./cmd/proxy ./cmd/broker ./pkg/operator
+  go test -race -coverprofile="$profile" ./pkg/authn ./pkg/acl ./pkg/metadata ./pkg/broker ./cmd/proxy ./cmd/broker ./pkg/operator ./internal/console
 fi
 python3 - "$profile" <<'PY'
 import sys
 
 required = {
+    'internal/console/guard_isolation.go',
     'pkg/authn/forward.go',
     'pkg/authn/tls.go',
     'pkg/authn/pq.go',

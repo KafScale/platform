@@ -35,6 +35,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/operator"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
@@ -45,20 +46,23 @@ import (
 const guardReplicaTimeout = 2 * time.Second
 
 var errGuardIsolation = errors.New("proxy namespace isolation is not verified")
+var errGuardIsolationCheck = errors.New("proxy namespace isolation check is unavailable")
 
 type GuardClient struct {
 	authn.WeakTLSClient
 	Proxy string `json:"proxy"`
 }
 type GuardProxy struct {
-	Proxy               string `json:"proxy"`
-	Cluster             string `json:"cluster,omitempty"`
-	Available           bool   `json:"available"`
-	NamespaceUnverified bool   `json:"namespace_unverified,omitempty"`
-	TemplateUnverified  bool   `json:"template_unverified,omitempty"`
-	Rejecting           bool   `json:"rejecting"`
-	Profile             string `json:"profile"`
-	RequirePQ           bool   `json:"require_pq"`
+	Proxy                  string `json:"proxy"`
+	Cluster                string `json:"cluster,omitempty"`
+	Available              bool   `json:"available"`
+	NamespaceUnverified    bool   `json:"namespace_unverified,omitempty"`
+	IsolationCheckFailed   bool   `json:"isolation_check_failed,omitempty"`
+	IsolationCheckTimedOut bool   `json:"isolation_check_timed_out,omitempty"`
+	TemplateUnverified     bool   `json:"template_unverified,omitempty"`
+	Rejecting              bool   `json:"rejecting"`
+	Profile                string `json:"profile"`
+	RequirePQ              bool   `json:"require_pq"`
 }
 type GuardClients struct {
 	Available          bool          `json:"available"`
@@ -150,16 +154,15 @@ func (l *kubeGuardClientLister) targets(ctx context.Context) ([]guardTarget, err
 	return targets, nil
 }
 
-func (l *kubeGuardClientLister) replicas(ctx context.Context, target guardTarget) ([]guardReplica, error) {
-	if target.unverified || l.isolation == nil {
+func (l *kubeGuardClientLister) replicas(ctx context.Context, target guardTarget, isolation *guardIsolationReader) ([]guardReplica, error) {
+	if target.unverified {
 		return nil, errGuardIsolation
 	}
-	risks, err := operator.NamespaceRisks(ctx, l.isolation, operator.IsolationScope{Namespace: target.namespace, OperatorUser: l.options.OperatorUser, TrustedSubjects: l.options.TrustedSubjects})
-	if err != nil {
-		return nil, fmt.Errorf("%w: live RBAC check failed: %v", errGuardIsolation, err)
+	if l.isolation == nil {
+		return nil, errGuardIsolationCheck
 	}
-	if len(risks) > 0 {
-		return nil, fmt.Errorf("%w: live RBAC check found unsafe permissions", errGuardIsolation)
+	if err := isolation.check(ctx, operator.IsolationScope{Namespace: target.namespace, OperatorUser: l.options.OperatorUser, TrustedSubjects: l.options.TrustedSubjects}); err != nil {
+		return nil, err
 	}
 	dep, err := l.client.AppsV1().Deployments(target.namespace).Get(ctx, target.deployment, metav1.GetOptions{})
 	if err != nil {
@@ -370,12 +373,14 @@ func (l *kubeGuardClientLister) collectClients(ctx context.Context) (GuardClient
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	seen := map[string]bool{}
+	isolation := newGuardIsolationReader(l.isolation)
 	for _, target := range targets {
-		replicas, err := l.replicas(ctx, target)
+		replicas, err := l.replicas(ctx, target, isolation)
 		if err != nil {
 			mu.Lock()
 			result.UnavailableProxies = append(result.UnavailableProxies, target.namespace+"/"+target.deployment)
-			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster, NamespaceUnverified: errors.Is(err, errGuardIsolation)})
+			failedCheck := errors.Is(err, errGuardIsolationCheck)
+			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster, NamespaceUnverified: errors.Is(err, errGuardIsolation), IsolationCheckFailed: failedCheck, IsolationCheckTimedOut: failedCheck && (errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || apierrors.IsTimeout(err))})
 			mu.Unlock()
 			continue
 		}
