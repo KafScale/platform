@@ -633,6 +633,12 @@ test('Guard identifies unverified namespaces without claiming a runtime mode', (
   assert.equal(page.context.guardProxyModeText({ proxy: 'tenant/proxy', namespace_unverified: true, available: false }), 'tenant/proxy: Namespace isolation not verified');
 });
 
+test('Guard distinguishes isolation timeouts and read failures from unsafe permissions', () => {
+  const page = app(() => status(false));
+  assert.equal(page.context.guardProxyModeText({ proxy: 'tenant/proxy', isolation_check_failed: true, isolation_check_timed_out: true }), 'tenant/proxy: Namespace isolation check timed out');
+  assert.equal(page.context.guardProxyModeText({ proxy: 'tenant/proxy', isolation_check_failed: true }), 'tenant/proxy: Namespace isolation check unavailable');
+});
+
 test('Guard exposes provisioning failures with the guard on or off', () => {
   for (const state of ['degraded', 'off']) {
     const page = app(() => status(false));

@@ -399,11 +399,14 @@ func (h *consoleHandlers) handleGuard(w http.ResponseWriter, r *http.Request) {
 
 func applyGuardRuntime(cluster *guardCluster, snapshot GuardClients) {
 	found, available, rejecting, logging := false, snapshot.Available, false, false
+	checkFailed, checkTimedOut := false, false
 	for _, proxy := range snapshot.Proxies {
 		if proxy.Cluster != cluster.Namespace+"/"+cluster.Name {
 			continue
 		}
 		found = true
+		checkFailed = checkFailed || proxy.IsolationCheckFailed
+		checkTimedOut = checkTimedOut || proxy.IsolationCheckTimedOut
 		if !proxy.Available {
 			available = false
 			continue
@@ -425,6 +428,10 @@ func applyGuardRuntime(cluster *guardCluster, snapshot GuardClients) {
 		return
 	}
 	switch {
+	case checkTimedOut:
+		cluster.State, cluster.Headline, cluster.Reason, cluster.Summary = guardStateDegraded, "Isolation check timed out", "ProxyIsolationCheckTimeout", "The console could not finish the namespace isolation check in time. No client list was requested from the affected proxies."
+	case checkFailed:
+		cluster.State, cluster.Headline, cluster.Reason, cluster.Summary = guardStateDegraded, "Isolation check unavailable", "ProxyIsolationCheckUnavailable", "The console could not read the namespace permissions. Check console RBAC and Kubernetes API availability. No client list was requested from the affected proxies."
 	case !found || !available:
 		cluster.State, cluster.Headline, cluster.Reason, cluster.Summary = guardStateDegraded, "Runtime unavailable", "ProxyRuntimeUnavailable", "The operator checks passed, but the console could not verify every proxy replica's runtime mode."
 	case rejecting && logging:

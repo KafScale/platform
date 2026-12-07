@@ -32,15 +32,21 @@ import (
 
 	kafscalev1 "github.com/KafScale/platform/v2/api/v1"
 	"github.com/KafScale/platform/v2/pkg/authn"
+	"github.com/KafScale/platform/v2/pkg/operator"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -141,12 +147,20 @@ func TestGuardRuntimeUsesReplicasInsteadOfDesiredSpec(t *testing.T) {
 		{"strict process", []GuardProxy{{Cluster: "tenant/demo", Available: true, Rejecting: true}}, guardStateProtected, ptr.To(true)},
 		{"mixed rollout", []GuardProxy{{Cluster: "tenant/demo", Available: true, Rejecting: true}, {Cluster: "tenant/demo", Available: true}}, guardStateDegraded, nil},
 		{"unavailable replica", []GuardProxy{{Cluster: "tenant/demo", Available: false}}, guardStateDegraded, nil},
+		{"isolation timeout", []GuardProxy{{Cluster: "tenant/demo", IsolationCheckFailed: true, IsolationCheckTimedOut: true}}, guardStateDegraded, nil},
+		{"isolation unavailable", []GuardProxy{{Cluster: "tenant/demo", IsolationCheckFailed: true}}, guardStateDegraded, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := guardOverview(true, []kafscalev1.KafscaleCluster{*cluster}, GuardClients{Available: true, Proxies: tc.proxies})
 			policy := got.Clusters[0].Policy
 			if got.State != tc.state || !reflect.DeepEqual(policy.Rejecting, tc.rejecting) {
 				t.Fatal(got, policy)
+			}
+			if tc.name == "isolation timeout" && got.Clusters[0].Headline != "Isolation check timed out" {
+				t.Fatal(got)
+			}
+			if tc.name == "isolation unavailable" && got.Clusters[0].Headline != "Isolation check unavailable" {
+				t.Fatal(got)
 			}
 		})
 	}
@@ -431,25 +445,32 @@ func TestGuardCollectionRechecksLiveRBACWithoutOperatorReconcile(t *testing.T) {
 }
 
 func TestGuardCollectionFailsClosedWhenLiveRBACCannotBeRead(t *testing.T) {
-	for _, operation := range []string{"list", "get"} {
+	for _, operation := range []string{"bindings", "clusterbindings", "roles", "clusterroles", "timeout"} {
 		t.Run(operation, func(t *testing.T) {
 			calls := atomic.Int32{}
 			server := newIPv4Server(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 			defer server.Close()
 			lister := guardReplicaFixture(t, server)
-			lister.isolation = ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "reader", Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "reader"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "reader"}}}).WithInterceptorFuncs(interceptor.Funcs{
+			kind := "Role"
+			if operation == "clusterroles" {
+				kind = "ClusterRole"
+			}
+			lister.isolation = ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "reader", Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: kind, Name: "reader"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "reader"}}}).WithInterceptorFuncs(interceptor.Funcs{
 				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
-					if operation == "list" {
+					_, roles := list.(*rbacv1.RoleList)
+					_, clusterRoles := list.(*rbacv1.ClusterRoleList)
+					_, clusterBindings := list.(*rbacv1.ClusterRoleBindingList)
+					if operation == "timeout" {
+						return context.DeadlineExceeded
+					}
+					if operation == "bindings" || operation == "clusterbindings" && clusterBindings || operation == "roles" && roles || operation == "clusterroles" && clusterRoles {
 						return errors.New("RBAC list forbidden")
 					}
 					return c.List(ctx, list, opts...)
 				},
-				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
-					return errors.New("RBAC get forbidden")
-				},
 			}).Build()
 			result, err := lister.ListClients(context.Background())
-			if err != nil || len(result.Proxies) != 1 || !result.Proxies[0].NamespaceUnverified || calls.Load() != 0 {
+			if err != nil || len(result.Proxies) != 1 || !result.Proxies[0].IsolationCheckFailed || result.Proxies[0].IsolationCheckTimedOut != (operation == "timeout") || result.Proxies[0].NamespaceUnverified || calls.Load() != 0 {
 				t.Fatal(result, err, calls.Load())
 			}
 		})
@@ -521,5 +542,250 @@ func TestOwnedUnverifiedReplicaPreventsProtectedOverview(t *testing.T) {
 				t.Fatal("an owned unverified replica produced a false all-clear", overview)
 			}
 		})
+	}
+}
+
+func TestGuardCollectionFitsDefaultRateLimitWithManyBindings(t *testing.T) {
+	clusterRoles := &rbacv1.ClusterRoleList{TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRoleList"}}
+	clusterBindings := &rbacv1.ClusterRoleBindingList{TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRoleBindingList"}}
+	roles := &rbacv1.RoleList{TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "RoleList"}}
+	bindings := &rbacv1.RoleBindingList{TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "RoleBindingList"}}
+	for i := 0; i < 78; i++ {
+		clusterRoles.Items = append(clusterRoles.Items, rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("reader-%d", i)}})
+		if i < 63 {
+			clusterBindings.Items = append(clusterBindings.Items, rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("grant-%d", i)}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: fmt.Sprintf("reader-%d", i)}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "auditor"}}})
+		}
+		if i < 14 {
+			name := fmt.Sprintf("local-%d", i)
+			roles.Items = append(roles.Items, rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "px"}})
+			bindings.Items = append(bindings.Items, rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: name}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "auditor"}}})
+		}
+	}
+	base := "/apis/rbac.authorization.k8s.io/v1/"
+	responses := map[string]any{base + "clusterroles": clusterRoles, base + "clusterrolebindings": clusterBindings, base + "namespaces/px/roles": roles, base + "namespaces/px/rolebindings": bindings}
+	lists, gets, calls := atomic.Int32{}, atomic.Int32{}, atomic.Int32{}
+	api := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if response, found := responses[r.URL.Path]; found {
+			lists.Add(1)
+			_ = json.NewEncoder(w).Encode(response)
+			return
+		}
+		gets.Add(1)
+		name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		if strings.Contains(r.URL.Path, "/clusterroles/") {
+			_ = json.NewEncoder(w).Encode(rbacv1.ClusterRole{TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRole"}, ObjectMeta: metav1.ObjectMeta{Name: name}})
+		} else {
+			_ = json.NewEncoder(w).Encode(rbacv1.Role{TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "Role"}, ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "px"}})
+		}
+	}))
+	defer api.Close()
+	live := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(authn.TLSClientSnapshot{Clients: []authn.WeakTLSClient{{IP: "192.0.2.1", Reason: "not_strict_ready"}}})
+	}))
+	defer live.Close()
+	lister := guardReplicaFixture(t, live)
+	clusters := lister.options.Clusters.(fakeLister).clusters
+	second := clusters[0].DeepCopy()
+	second.Name = "starting"
+	lister.options.Clusters = fakeLister{clusters: append(clusters, *second)}
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{rbacv1.SchemeGroupVersion})
+	for _, kind := range []string{"Role", "RoleBinding"} {
+		mapper.Add(rbacv1.SchemeGroupVersion.WithKind(kind), meta.RESTScopeNamespace)
+	}
+	for _, kind := range []string{"ClusterRole", "ClusterRoleBinding"} {
+		mapper.Add(rbacv1.SchemeGroupVersion.WithKind(kind), meta.RESTScopeRoot)
+	}
+	reader, err := ctrlclient.New(&rest.Config{Host: api.URL, QPS: 5, Burst: 10, Timeout: guardReplicaTimeout}, ctrlclient.Options{Scheme: scheme.Scheme, Mapper: mapper})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lister.isolation = reader
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result, err := lister.collectClients(ctx)
+	if err != nil || len(result.Clients) != 1 || calls.Load() != 1 || lists.Load() != 4 || gets.Load() != 0 || len(result.UnavailableProxies) != 1 || result.UnavailableProxies[0] != "px/starting-lfs-proxy" {
+		t.Fatal("RBAC batching failed under the default API rate limit", result, err, lists.Load(), gets.Load(), calls.Load())
+	}
+}
+
+func TestGuardCollectionRechecksChangedRoleRules(t *testing.T) {
+	calls := atomic.Int32{}
+	live := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(authn.TLSClientSnapshot{Clients: []authn.WeakTLSClient{}})
+	}))
+	defer live.Close()
+	lister := guardReplicaFixture(t, live)
+	reader := lister.isolation.(ctrlclient.Client)
+	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Namespace: "px"}}
+	binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: role.Name}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "tenant"}}}
+	ctx := context.Background()
+	for _, obj := range []ctrlclient.Object{role, binding} {
+		if err := reader.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, rules := range [][]rbacv1.PolicyRule{nil, {{Resources: []string{"pods"}, Verbs: []string{"create"}}}, nil} {
+		role.Rules = rules
+		if err := reader.Update(ctx, role); err != nil {
+			t.Fatal(err)
+		}
+		lister.at = time.Time{}
+		result, err := lister.ListClients(ctx)
+		blocked := i == 1
+		if err != nil || (len(result.UnavailableProxies) != 0) != blocked || calls.Load() != int32((i+2)/2) {
+			t.Fatal("role rules were reused across refreshes", i, result, err, calls.Load())
+		}
+	}
+}
+
+func TestGuardIsolationIgnoresDanglingRolesAndPreservesDirectReads(t *testing.T) {
+	ctx := context.Background()
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: "px"}}
+	raw := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(service,
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "dangling", Namespace: "px"}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: "missing"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "dangling"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "missing"}},
+	).Build()
+	reader := newGuardIsolationReader(raw)
+	if err := reader.check(ctx, operator.IsolationScope{Namespace: "px"}); err != nil {
+		t.Fatal("dangling bindings grant no permissions", err)
+	}
+	var found corev1.Service
+	if err := reader.Get(ctx, ctrlclient.ObjectKeyFromObject(service), &found); err != nil || found.Name != service.Name {
+		t.Fatal("non-RBAC reads were changed", found, err)
+	}
+}
+
+func TestGuardIsolationBatchesAcrossNamespacesWithoutSharingLocalRoles(t *testing.T) {
+	ctx := context.Background()
+	objects := []ctrlclient.Object{
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "reader"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "reader"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: "reader"}},
+	}
+	for _, ns := range []string{"safe", "unsafe"} {
+		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "same-name", Namespace: ns}}
+		if ns == "unsafe" {
+			role.Rules = []rbacv1.PolicyRule{{Resources: []string{"pods"}, Verbs: []string{"create"}}}
+		}
+		objects = append(objects, role, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "grant", Namespace: ns}, RoleRef: rbacv1.RoleRef{Kind: "Role", Name: role.Name}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "tenant"}}})
+	}
+	lists := map[string]int{}
+	raw := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+			options := (&ctrlclient.ListOptions{}).ApplyOptions(opts)
+			lists[fmt.Sprintf("%T/%s", list, options.Namespace)]++
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	reader := newGuardIsolationReader(raw)
+	if err := reader.check(ctx, operator.IsolationScope{Namespace: "safe"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := reader.check(ctx, operator.IsolationScope{Namespace: "unsafe"}); !errors.Is(err, errGuardIsolation) {
+			t.Fatal("another namespace's safe role hid unsafe permissions", err)
+		}
+	}
+	for _, key := range []string{"*v1.ClusterRoleList/", "*v1.ClusterRoleBindingList/", "*v1.RoleList/safe", "*v1.RoleList/unsafe", "*v1.RoleBindingList/safe", "*v1.RoleBindingList/unsafe"} {
+		if lists[key] != 1 {
+			t.Fatal("RBAC list was repeated or skipped", key, lists)
+		}
+	}
+}
+
+func TestGuardCollectionClassifiesWrappedTimeouts(t *testing.T) {
+	limiter := flowcontrol.NewTokenBucketRateLimiter(0.01, 1)
+	if !limiter.TryAccept() {
+		t.Fatal("limiter did not start with one token")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), guardListTimeout)
+	defer cancel()
+	waitErr := limiter.Wait(ctx)
+	if waitErr == nil || ctx.Err() != nil {
+		t.Fatal("expected an immediate limiter wait failure before the deadline", waitErr, ctx.Err())
+	}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		timeout bool
+	}{
+		{"limiter deadline", fmt.Errorf("client rate limiter Wait returned an error: %w", waitErr), true},
+		{"wrapped network timeout", fmt.Errorf("request: %w", &net.DNSError{Err: "timeout", IsTimeout: true}), true},
+		{"API timeout", apierrors.NewTimeoutError("API overloaded", 1), true},
+		{"limiter burst error", errors.New("client rate limiter Wait returned an error: rate: Wait(n=1) exceeds limiter's burst 0"), false},
+		{"canceled", context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := atomic.Int32{}
+			live := newIPv4Server(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			defer live.Close()
+			lister := guardReplicaFixture(t, live)
+			lister.isolation = ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithInterceptorFuncs(interceptor.Funcs{List: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectList, ...ctrlclient.ListOption) error {
+				return tc.err
+			}}).Build()
+			result, err := lister.ListClients(context.Background())
+			if err != nil || len(result.Proxies) != 1 || !result.Proxies[0].IsolationCheckFailed || result.Proxies[0].IsolationCheckTimedOut != tc.timeout || calls.Load() != 0 {
+				t.Fatal("wrong timeout classification or token forwarding", result, err, calls.Load())
+			}
+		})
+	}
+	if guardIsolationTimedOut(nil) {
+		t.Fatal("nil is not a timeout")
+	}
+}
+
+func TestGuardRBACListCanUseCollectionBudget(t *testing.T) {
+	group := metav1.APIGroup{Name: rbacv1.GroupName, Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: rbacv1.SchemeGroupVersion.String(), Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: rbacv1.SchemeGroupVersion.String(), Version: "v1"}}
+	api := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body any
+		switch r.URL.Path {
+		case "/api":
+			body = &metav1.APIVersions{TypeMeta: metav1.TypeMeta{Kind: "APIVersions", APIVersion: "v1"}, Versions: []string{"v1"}}
+		case "/api/v1":
+			body = &metav1.APIResourceList{GroupVersion: "v1"}
+		case "/apis":
+			body = &metav1.APIGroupList{TypeMeta: metav1.TypeMeta{Kind: "APIGroupList", APIVersion: "v1"}, Groups: []metav1.APIGroup{group}}
+		case "/apis/" + rbacv1.GroupName:
+			body = &group
+		case "/apis/" + rbacv1.SchemeGroupVersion.String():
+			body = &metav1.APIResourceList{GroupVersion: rbacv1.SchemeGroupVersion.String(), APIResources: []metav1.APIResource{{Name: "clusterroles", Kind: "ClusterRole", Verbs: metav1.Verbs{"get", "list"}}}}
+		case "/apis/" + rbacv1.SchemeGroupVersion.String() + "/clusterroles":
+			select {
+			case <-time.After(guardReplicaTimeout + 150*time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			body = &rbacv1.ClusterRoleList{TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRoleList"}, Items: []rbacv1.ClusterRole{{ObjectMeta: metav1.ObjectMeta{Name: "large-list-entry"}}}}
+		case "/apis/apps/v1/namespaces/px/deployments/slow":
+			select {
+			case <-time.After(guardReplicaTimeout + 150*time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			body = &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{Name: "slow", Namespace: "px"}}
+		default:
+			t.Errorf("unexpected API request %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	defer api.Close()
+	loaded, err := NewKubeGuardClientLister(&rest.Config{Host: api.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lister := loaded.(*kubeGuardClientLister)
+	ctx, cancel := context.WithTimeout(context.Background(), guardListTimeout)
+	defer cancel()
+	var roles rbacv1.ClusterRoleList
+	if err := lister.isolation.List(ctx, &roles); err != nil || len(roles.Items) != 1 {
+		t.Fatal("a valid RBAC list was cut off by the replica timeout", roles, err)
+	}
+	if _, err := lister.client.AppsV1().Deployments("px").Get(ctx, "slow", metav1.GetOptions{}); err == nil || !guardIsolationTimedOut(err) {
+		t.Fatal("proxy discovery must retain its short request timeout", err)
 	}
 }

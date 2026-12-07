@@ -1271,7 +1271,7 @@ let guardClientsData = null;
 let guardClientsRequest = 0;
 
 function guardProxyModeText(proxy) {
-  const mode = proxy.namespace_unverified ? 'Namespace isolation not verified' : proxy.template_unverified ? 'Owned Pod template not verified' : !proxy.available ? 'Runtime unavailable' : proxy.rejecting ? 'Rejecting clients without ML-KEM-1024' : 'Logging only';
+  const mode = proxy.isolation_check_timed_out ? 'Namespace isolation check timed out' : proxy.isolation_check_failed ? 'Namespace isolation check unavailable' : proxy.namespace_unverified ? 'Namespace isolation not verified' : proxy.template_unverified ? 'Owned Pod template not verified' : !proxy.available ? 'Runtime unavailable' : proxy.rejecting ? 'Rejecting clients without ML-KEM-1024' : 'Logging only';
   return `${proxy.proxy}: ${mode}`;
 }
 
