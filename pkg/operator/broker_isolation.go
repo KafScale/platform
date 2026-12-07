@@ -211,7 +211,7 @@ func rotationMessage(cluster *kafscalev1.KafscaleCluster, missing bool) string {
 
 func (r *ClusterReconciler) brokerNamespaceState(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (metav1.Condition, error) {
 	condition := metav1.Condition{Type: brokerNamespaceCondition, Status: metav1.ConditionFalse}
-	exposures, policies, err := brokerNamespaceRisks(ctx, r.Client, cluster)
+	exposures, policies, err := brokerNamespaceRisks(ctx, r.isolationReader(), cluster)
 	if err != nil {
 		return condition, err
 	}

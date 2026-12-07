@@ -18,17 +18,24 @@ package operator
 import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// SecretClientOptions prevents typed Secret reads from creating a second,
-// namespace-wide cache alongside the metadata-only event watch. Namespace and
-// EndpointSlice reads of the proxy guard go straight to the API server, so no
-// cluster-wide watch is opened for them.
 func SecretClientOptions() client.Options {
-	return client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.Namespace{}, &discoveryv1.EndpointSlice{}, &metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: floorCRDGVK.GroupVersion().String(), Kind: floorCRDGVK.Kind}}}}}
+	return client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{
+		&corev1.Secret{},
+		&corev1.Namespace{},
+		&discoveryv1.EndpointSlice{},
+		&metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{APIVersion: floorCRDGVK.GroupVersion().String(), Kind: floorCRDGVK.Kind}},
+		&corev1.ServiceAccount{},
+		&rbacv1.RoleBinding{},
+		&rbacv1.ClusterRoleBinding{},
+		&rbacv1.Role{},
+		&rbacv1.ClusterRole{},
+	}}}
 }
 
 // SecretWatchTransform keeps names and resource versions for ACL event routing.

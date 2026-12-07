@@ -17,8 +17,11 @@ package operator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/KafScale/platform/v2/pkg/authn"
@@ -261,6 +264,58 @@ func TestGuardAccountFallbackDoesNotAdoptForeignOrMissingAccount(t *testing.T) {
 		}
 		if got := r.guardProxyServiceAccount(context.Background(), cluster, proxyGuardAccount(cluster)); got != "" {
 			t.Fatal(existing, got)
+		}
+	}
+}
+
+func TestGuardAccessCreationRaceVerifiesOwnership(t *testing.T) {
+	t.Setenv(authn.GuardConsoleUserEnv, "system:serviceaccount:release:console")
+	t.Setenv("KAFSCALE_GUARD_READER_ROLE", "console-reader")
+	t.Setenv("KAFSCALE_GUARD_REVIEW_ROLE", "proxy-reviewer")
+	for _, target := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.RoleBinding{}, &rbacv1.ClusterRoleBinding{}} {
+		for _, foreign := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%T/foreign=%v", target, foreign), func(t *testing.T) {
+				cluster := dedicated("demo", "tenant", "px")
+				raced := false
+				_, _, r := plainReconciler(t, cluster, &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if reflect.TypeOf(obj) != reflect.TypeOf(target) {
+						return c.Get(ctx, key, obj, opts...)
+					}
+					fresh := target.DeepCopyObject().(client.Object)
+					if err := c.Get(ctx, key, fresh, opts...); err != nil {
+						return err
+					}
+					data, err := json.Marshal(fresh)
+					if err != nil {
+						return err
+					}
+					return json.Unmarshal(data, obj)
+				}, Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if !raced && reflect.TypeOf(obj) == reflect.TypeOf(target) {
+						raced = true
+						other := obj.DeepCopyObject().(client.Object)
+						if foreign {
+							other.SetLabels(nil)
+						}
+						if err := c.Create(ctx, other, opts...); err != nil {
+							return err
+						}
+					}
+					return c.Create(ctx, obj, opts...)
+				}})
+				r.syncGuardClientAccess(context.Background(), cluster)
+				condition := meta.FindStatusCondition(cluster.Status.Conditions, guardClientAccessCondition)
+				if !raced || condition == nil {
+					t.Fatal("race did not run", condition)
+				}
+				if foreign {
+					if condition.Status != metav1.ConditionFalse || condition.Reason != "ProvisioningFailed" || !strings.Contains(condition.Message, "refuses to adopt") {
+						t.Fatal("foreign object was accepted after a creation race", condition)
+					}
+				} else if condition.Status != metav1.ConditionTrue || condition.Reason != "AccessConfigured" {
+					t.Fatal("an owned object creation race must recover in the same reconcile", condition)
+				}
+			})
 		}
 	}
 }
