@@ -1287,7 +1287,7 @@ function renderGuardClients(data) {
     container.appendChild(guardElement('p', 'guard-detail', guardProxyModeText(proxy)));
   });
   const filter = document.getElementById('guard-client-reason')?.value || 'strict';
-  const clients = data.clients.filter(client => filter === 'all' || (filter === 'strict' ? ['not_strict_ready', 'classical_fallback', 'profile_mismatch'].includes(client.reason) : client.reason === filter));
+  const clients = data.clients.filter(client => filter === 'all' || (filter === 'strict' ? client.rejected || ['not_strict_ready', 'classical_fallback', 'profile_mismatch'].includes(client.reason) : client.reason === filter));
   if (!clients.length) container.appendChild(guardElement('p', '', 'No recent entries for this filter. Exercise every client before switching policies.'));
   const table = guardElement('table', 'guard-clients');
   const head = guardElement('tr', '');

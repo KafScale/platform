@@ -121,6 +121,7 @@ func (m *lfsModule) configureHTTPTLSObserver() error {
 	if err != nil {
 		return err
 	}
+	m.httpTLSConfig.Certificates = []tls.Certificate{cert}
 	m.tlsObserver.CheckServerCertificates([]tls.Certificate{cert}, authn.ListenerLFSHTTP)
 	m.tlsObserver.Configure(m.httpTLSConfig, authn.ListenerLFSHTTP)
 	return nil

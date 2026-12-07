@@ -253,7 +253,7 @@ The proxy health port serves these counters on `/metrics` when the Kafka listene
 | --- | --- | --- |
 | `kafscale_proxy_tls_handshakes_total` | `group` | Handshakes by negotiated key exchange group, counted when the group is negotiated and before the client Finished message is read |
 | `kafscale_proxy_tls_weak_total` | `reason` | Accepted sessions or certificates with weaker cryptography |
-| `kafscale_proxy_tls_rejected_total` | `reason` | Handshakes rejected with guard on and `pq-strict` |
+| `kafscale_proxy_tls_rejected_total` | `reason` | Handshakes rejected by the listener TLS version requirement in every mode, or by guard-on `pq-strict` key exchange requirements |
 
 `kafscale_proxy_tls_weak_total` reasons. Each one also logs a WARN:
 
@@ -263,9 +263,9 @@ The proxy health port serves these counters on `/metrics` when the Kafka listene
 - `old_tls`: the session uses TLS 1.2. The LFS HTTPS listener allows TLS 1.2 while logging only; Kafka mTLS already requires TLS 1.3.
 - `weak_suite`: the cipher suite is not AES-256, with or without a profile. Go clients often negotiate TLS_AES_128_GCM_SHA256, so `hybrid-cnsa` also counts this reason.
 
-`kafscale_proxy_tls_rejected_total` reasons are `classical_fallback` (no ML-KEM group was offered or negotiated) and `profile_mismatch` (the client offered ML-KEM groups, but not the one the profile requires).
+`kafscale_proxy_tls_rejected_total` reasons are `old_tls` (the client does not offer TLS 1.3 and the listener requires it), `classical_fallback` (no ML-KEM group was offered or negotiated) and `profile_mismatch` (the client offered ML-KEM groups, but not the one the profile requires). Kafka rejects TLS 1.2 in every mode, including guard off and observe mode, and lists those clients as rejected with `reason=old_tls`. LFS HTTPS accepts and observes TLS 1.2 unless its configured minimum requires TLS 1.3, as with guard-on `pq-strict`. Accepted TLS 1.2 sessions count toward the weak counter; refused sessions count toward the rejected counter.
 
-A rejected handshake logs one WARN, `proxy TLS handshake rejected by the post-quantum policy`, with `listener`, `reason`, `remote_addr`, `client_groups`, `profile` and `require_pq`. The Kafka listener does not log `client authentication failed` for it, and the LFS HTTPS listener drops the matching `http: TLS handshake error` line. Other LFS HTTP server errors are logged as `lfs http connection error` with `reason` (`tls_handshake` or `other`) and, for a handshake error, the parsed `remote_addr`. The raw error text is never logged.
+A rejected handshake logs one WARN, `proxy TLS handshake rejected by the post-quantum policy` for key exchange or `proxy TLS handshake rejected by the listener TLS version requirement` for `old_tls`, with `listener`, `reason`, `remote_addr`, `client_groups`, `profile` and `require_pq`. The Kafka listener does not log `client authentication failed` for it, and the LFS HTTPS listener drops the matching `http: TLS handshake error` line. Other LFS HTTP server errors are logged as `lfs http connection error` with `reason` (`tls_handshake` or `other`) and, for a handshake error, the parsed `remote_addr`. The raw error text is never logged.
 
 Each handshake also logs `negotiated_group` and `pq=true` or `pq=false` at info level.
 

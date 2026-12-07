@@ -49,6 +49,7 @@ const (
 )
 
 var ErrKeyExchangeRejected = errors.New("key exchange rejected by the post-quantum policy")
+var ErrTLSVersionRejected = errors.New("TLS version rejected by the listener")
 
 var pqGroups = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024}
 
@@ -160,7 +161,7 @@ type TLSObserver struct {
 	limiter      *logLimiter
 	mu           sync.Mutex
 	serverCerts  map[[sha256.Size]byte]struct{}
-	pending      map[string]time.Time
+	pending      map[string]tlsRejection
 	clients      map[string]WeakTLSClient
 	clientOrder  *list.List
 	clientIndex  map[string]*list.Element
@@ -169,6 +170,11 @@ type TLSObserver struct {
 	pendingOrder *list.List
 	pendingIndex map[string]*list.Element
 	now          func() time.Time
+}
+
+type tlsRejection struct {
+	seen time.Time
+	err  error
 }
 
 func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration, guardEnabled ...bool) *TLSObserver {
@@ -180,10 +186,10 @@ func NewTLSObserver(policy PQPolicy, logger *slog.Logger, interval time.Duration
 		logger:      logger,
 		handshakes:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_handshakes_total", Help: "Proxy TLS handshakes by negotiated key exchange group."}, []string{"group"}),
 		weak:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_weak_total", Help: "Accepted proxy TLS sessions or certificates with weaker cryptography, by reason."}, []string{"reason"}),
-		rejected:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_rejected_total", Help: "Proxy TLS handshakes rejected by the post-quantum policy, by reason."}, []string{"reason"}),
+		rejected:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "kafscale_proxy_tls_rejected_total", Help: "Proxy TLS handshakes rejected by the listener TLS version requirement or post-quantum policy, by reason."}, []string{"reason"}),
 		limiter:     &logLimiter{interval: interval, now: time.Now, last: map[string]time.Time{}, suppressed: map[string]int{}},
 		serverCerts: map[[sha256.Size]byte]struct{}{},
-		pending:     map[string]time.Time{},
+		pending:     map[string]tlsRejection{},
 		now:         time.Now,
 	}
 }
@@ -234,10 +240,6 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 	configure(config, "", "", true, verify)
 	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 		remote, groups := remoteAddr(hello.Conn), clientGroupSummary(hello.SupportedCurves)
-		if o.rejecting && (!slices.Contains(hello.SupportedVersions, tls.VersionTLS13) || !slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts)) {
-			_ = o.reject(listener, remote, slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), groups)
-			return nil, nil
-		}
 		base, connectionVerify := config, verify
 		if getConfig != nil {
 			selected, err := getConfig(hello)
@@ -252,6 +254,14 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 		if o.rejecting {
 			o.policy.Apply(c)
 		}
+		if c.MinVersion >= tls.VersionTLS13 && !slices.Contains(hello.SupportedVersions, tls.VersionTLS13) {
+			o.recordRejectedClient(listener, remote, "old_tls", groups, ErrTLSVersionRejected, "proxy TLS handshake rejected by the listener TLS version requirement")
+			return c, nil
+		}
+		if o.rejecting && !slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts) {
+			_ = o.reject(listener, remote, slices.ContainsFunc(hello.SupportedCurves, IsPQGroup), groups)
+			return c, nil
+		}
 		configure(c, remote, groups, slices.Contains(hello.SupportedVersions, tls.VersionTLS13) && slices.Contains(hello.SupportedCurves, tls.MLKEM1024), connectionVerify)
 		return c, nil
 	}
@@ -262,20 +272,24 @@ func (o *TLSObserver) reject(listener, remote string, pq bool, groups string) er
 	if pq {
 		reason = "profile_mismatch"
 	}
+	o.recordRejectedClient(listener, remote, reason, groups, ErrKeyExchangeRejected, "proxy TLS handshake rejected by the post-quantum policy")
+	return fmt.Errorf("%w (%s)", ErrKeyExchangeRejected, reason)
+}
+
+func (o *TLSObserver) recordRejectedClient(listener, remote, reason, groups string, rejection error, message string) {
 	o.rejected.WithLabelValues(reason).Inc()
 	o.recordClient(remote, "", listener, reason, groups, true)
 	if remote != "" {
 		o.mu.Lock()
-		o.recordRejection(remote)
+		o.recordRejection(remote, rejection)
 		o.mu.Unlock()
 	}
-	o.log(slog.LevelWarn, "reject:"+listener+":"+clientIP(remote)+":"+reason, "proxy TLS handshake rejected by the post-quantum policy", "listener", listener, "reason", reason, "remote_addr", remote, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)
-	return fmt.Errorf("%w (%s)", ErrKeyExchangeRejected, reason)
+	o.log(slog.LevelWarn, "reject:"+listener+":"+clientIP(remote)+":"+reason, message, "listener", listener, "reason", reason, "remote_addr", remote, "client_groups", groups, "profile", o.policy.Profile, "require_pq", o.policy.RequirePQ)
 }
 
-func (o *TLSObserver) recordRejection(remote string) {
+func (o *TLSObserver) recordRejection(remote string, rejection error) {
 	now := o.now()
-	for e := o.pendingOrder.Front(); e != nil && now.Sub(o.pending[e.Value.(string)]) >= pendingRejectionTTL; e = o.pendingOrder.Front() {
+	for e := o.pendingOrder.Front(); e != nil && now.Sub(o.pending[e.Value.(string)].seen) >= pendingRejectionTTL; e = o.pendingOrder.Front() {
 		o.removePending(e.Value.(string))
 	}
 	if e := o.pendingIndex[remote]; e != nil {
@@ -286,7 +300,7 @@ func (o *TLSObserver) recordRejection(remote string) {
 		}
 		o.pendingIndex[remote] = o.pendingOrder.PushBack(remote)
 	}
-	o.pending[remote] = now
+	o.pending[remote] = tlsRejection{seen: now, err: rejection}
 }
 
 func (o *TLSObserver) removePending(remote string) {
@@ -298,11 +312,18 @@ func (o *TLSObserver) removePending(remote string) {
 }
 
 func (o *TLSObserver) ConsumeRejection(remote string) bool {
+	return o.consumeRejection(remote) != nil
+}
+
+func (o *TLSObserver) consumeRejection(remote string) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	seen, ok := o.pending[remote]
 	o.removePending(remote)
-	return ok && o.now().Sub(seen) < pendingRejectionTTL
+	if ok && o.now().Sub(seen.seen) < pendingRejectionTTL {
+		return seen.err
+	}
+	return nil
 }
 
 func clientGroupSummary(groups []tls.CurveID) string {

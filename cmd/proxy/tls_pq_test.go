@@ -20,6 +20,8 @@ import (
 	"crypto/tls"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -137,6 +139,106 @@ func TestLFSHTTPTLSObserver(t *testing.T) {
 	tlsObserverMetricsHandler(observer).ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
 	if !strings.Contains(recorder.Body.String(), `kafscale_proxy_tls_weak_total{reason="classical_cert"} 1`) {
 		t.Fatal("LFS certificate not checked", recorder.Body.String())
+	}
+}
+
+func TestLFSHTTPSPresentsCertificateWithObserver(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy authn.PQPolicy
+		guard  bool
+		group  tls.CurveID
+	}{
+		{"off", authn.PQPolicy{}, false, tls.X25519},
+		{"hybrid", authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}, true, tls.SecP384r1MLKEM1024},
+		{"require-pq", authn.PQPolicy{RequirePQ: true}, true, tls.X25519MLKEM768},
+		{"strict-guard-off", authn.PQPolicy{Profile: authn.TLSProfileStrict}, false, tls.X25519},
+		{"strict", authn.PQPolicy{Profile: authn.TLSProfileStrict}, true, tls.MLKEM1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPKI(t)
+			logs := &lockedBuffer{}
+			logger := slog.New(slog.NewTextHandler(logs, nil))
+			o := authn.NewTLSObserver(tc.policy, logger, tlsLogInterval, tc.guard)
+			m := &lfsModule{tlsObserver: o, httpTLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, httpTLSCertFile: p.options.CertFile, httpTLSKeyFile: p.options.KeyFile}
+			if err := m.configureHTTPTLSObserver(); err != nil {
+				t.Fatal(err)
+			}
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := make(chan struct{}, 2)
+			server := &http.Server{TLSConfig: m.httpTLSConfig, ErrorLog: lfsHTTPErrorLog(o, logger), ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }), ConnState: func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					closed <- struct{}{}
+				}
+			}}
+			done := make(chan error, 1)
+			go func() { done <- server.ServeTLS(listener, m.httpTLSCertFile, m.httpTLSKeyFile) }()
+			t.Cleanup(func() {
+				_ = server.Close()
+				if err := <-done; err != http.ErrServerClosed {
+					t.Error(err)
+				}
+			})
+			transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: p.roots, ServerName: "localhost", MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tc.group}}, DisableKeepAlives: true}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+			response, err := client.Get("https://" + listener.Addr().String())
+			if err != nil {
+				t.Fatal("HTTPS must present its certificate", err)
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != http.StatusNoContent || response.TLS == nil || response.TLS.CurveID != tc.group || len(response.TLS.PeerCertificates) != 1 {
+				t.Fatal("HTTPS did not serve with the requested key exchange and certificate", response)
+			}
+			if tc.group == tls.X25519 {
+				clients := o.RecentClients()
+				if len(clients) == 0 {
+					t.Fatal("accepted weak HTTPS client was not observed")
+				}
+			}
+			oldClient, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", listener.Addr().String(), &tls.Config{RootCAs: p.roots, ServerName: "localhost", MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12})
+			strict := tc.guard && tc.policy.Profile == authn.TLSProfileStrict
+			if strict {
+				if err == nil {
+					_ = oldClient.Close()
+					t.Fatal("strict HTTPS accepted TLS 1.2")
+				}
+				if !strings.Contains(err.Error(), "protocol version") {
+					t.Fatal("expected protocol_version", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal("observing HTTPS must still accept TLS 1.2", err)
+				}
+				_ = oldClient.Close()
+			}
+			found := false
+			for _, row := range o.RecentClients() {
+				if row.Reason == "old_tls" {
+					found = true
+					if row.Rejected != strict || row.Listener != authn.ListenerLFSHTTP || row.Count != 1 {
+						t.Fatal("HTTPS TLS 1.2 classification", row)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("HTTPS TLS 1.2 client missing")
+			}
+			_ = server.Close()
+			for range 2 {
+				select {
+				case <-closed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("HTTPS connection did not close")
+				}
+			}
+			if text := logs.snapshot().String(); strings.Count(text, "reason=old_tls") != 1 || strings.Contains(text, "lfs http connection error") {
+				t.Fatal("HTTPS version outcome must be logged once", text)
+			}
+		})
 	}
 }
 
