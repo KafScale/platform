@@ -326,6 +326,14 @@ func (f *fakeCatalog) fsF(context.Context) (io.IO, error) { return f.fs, nil }
 
 func (f *fakeCatalog) CatalogType() catalog.Type { return catalog.REST }
 
+func (f *fakeCatalog) Close() error { return nil }
+
+func (f *fakeCatalog) Name() string { return "test" }
+
+func (f *fakeCatalog) PurgeTable(ctx context.Context, identifier table.Identifier) error {
+	return errors.New("not implemented")
+}
+
 func (f *fakeCatalog) CreateTable(ctx context.Context, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) (*table.Table, error) {
 	cfg := catalog.NewCreateTableCfg()
 	for _, opt := range opts {

@@ -20,7 +20,7 @@ import (
 	"encoding/hex"
 	"strconv"
 
-	"github.com/hamba/avro/v2"
+	"github.com/iskorotkov/avro/v2"
 )
 
 const schemaTypeAvro = "AVRO"

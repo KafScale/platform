@@ -84,7 +84,7 @@ func (h *handler) watchTopicDeletes(ctx context.Context, cli topicDeleteClient) 
 			for _, kv := range resp.Kvs {
 				h.dropTopicLogs(strings.TrimPrefix(string(kv.Key), metadata.TopicGenerationPrefix))
 			}
-			revision = resp.Header.Revision
+			revision = resp.Header.GetRevision()
 		}
 		for resp := range cli.Watch(ctx, metadata.TopicGenerationPrefix, clientv3.WithPrefix(), clientv3.WithRev(revision+1)) {
 			if resp.Err() != nil {
@@ -96,7 +96,7 @@ func (h *handler) watchTopicDeletes(ctx context.Context, cli topicDeleteClient) 
 			for _, ev := range resp.Events {
 				h.dropTopicLogs(strings.TrimPrefix(string(ev.Kv.Key), metadata.TopicGenerationPrefix))
 			}
-			revision = resp.Header.Revision
+			revision = resp.Header.GetRevision()
 		}
 		if !waitTopicWatchRetry(ctx) {
 			return

@@ -37,7 +37,7 @@ import (
 	"time"
 
 	"github.com/KafScale/platform/v2/pkg/storage"
-	"github.com/hamba/avro/v2"
+	"github.com/iskorotkov/avro/v2"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sr"
 )
@@ -735,6 +735,7 @@ func decodeFranz(t *testing.T, url string, frames [][]byte) string {
 	}
 	var b strings.Builder
 	var serde sr.Serde
+	avroDecoder := avro.Config{MaxMapAllocSize: 8 << 20, MaxSliceAllocSize: 8 << 20}.Freeze()
 	known := map[int]bool{}
 	for _, f := range frames {
 		id := int(binary.BigEndian.Uint32(f[1:5]))
@@ -748,7 +749,7 @@ func decodeFranz(t *testing.T, url string, frames [][]byte) string {
 			if err != nil {
 				t.Fatal(err)
 			}
-			serde.Register(id, srUser{}, sr.DecodeFn(func(b []byte, v any) error { return avro.Unmarshal(schema, b, v) }))
+			serde.Register(id, srUser{}, sr.DecodeFn(func(b []byte, v any) error { return avroDecoder.Unmarshal(schema, b, v) }))
 		}
 		var u srUser
 		if err := serde.Decode(f, &u); err != nil {

@@ -99,7 +99,7 @@ func TestWatchResetsOnBackwardsRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	ch := fakeWatch(t, h)
-	ch <- clientv3.WatchResponse{Header: etcdserverpb.ResponseHeader{Revision: 50}}
+	ch <- clientv3.WatchResponse{Header: &etcdserverpb.ResponseHeader{Revision: 50}}
 	close(ch)
 	base := h.reg.CacheResets()
 	next, received, err := h.reg.watchOnce(ctx, 100)
@@ -114,7 +114,7 @@ func TestWatchResetsOnBackwardsRevision(t *testing.T) {
 func TestWatchReportsClosedChannel(t *testing.T) {
 	h := newHarness(t, nil, Config{})
 	ch := fakeWatch(t, h)
-	ch <- clientv3.WatchResponse{Header: etcdserverpb.ResponseHeader{Revision: 120}}
+	ch <- clientv3.WatchResponse{Header: &etcdserverpb.ResponseHeader{Revision: 120}}
 	close(ch)
 	next, received, err := h.reg.watchOnce(context.Background(), 100)
 	if !errors.Is(err, errWatchClosed) || next != 120 || !received {

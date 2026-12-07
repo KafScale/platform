@@ -79,15 +79,15 @@ func (r *Registry) watchOnce(ctx context.Context, from int64) (int64, bool, erro
 		}
 		r.mu.Lock()
 		r.resetLocked()
-		r.revision = max(r.revision, resp.Header.Revision)
+		r.revision = max(r.revision, resp.Header.GetRevision())
 		r.mu.Unlock()
-		from = resp.Header.Revision
+		from = resp.Header.GetRevision()
 	}
 	wctx, cancel := context.WithCancel(clientv3.WithRequireLeader(ctx))
 	defer cancel()
 	ch := r.cli.Watch(wctx, keyPrefix, clientv3.WithPrefix(), clientv3.WithRev(from+1), clientv3.WithProgressNotify())
 	for resp := range ch {
-		if resp.CompactRevision > 0 || (resp.Header.Revision > 0 && resp.Header.Revision < from) {
+		if resp.CompactRevision > 0 || (resp.Header.GetRevision() > 0 && resp.Header.GetRevision() < from) {
 			r.restored(ctx)
 			return 0, true, nil
 		}
@@ -95,7 +95,7 @@ func (r *Registry) watchOnce(ctx context.Context, from int64) (int64, bool, erro
 			return from, received, err
 		}
 		received = true
-		from = max(from, resp.Header.Revision)
+		from = max(from, resp.Header.GetRevision())
 	}
 	if ctx.Err() != nil {
 		return from, received, ctx.Err()

@@ -237,7 +237,7 @@ func (w *icebergWriter) appendWithRetry(ctx context.Context, topic string, tbl *
 }
 
 func (w *icebergWriter) Close(ctx context.Context) error {
-	return nil
+	return w.catalog.Close()
 }
 
 func (w *icebergWriter) loadTable(ctx context.Context, topic string) (*table.Table, *topicSchema, error) {
