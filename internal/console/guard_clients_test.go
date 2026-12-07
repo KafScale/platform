@@ -36,6 +36,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -45,6 +46,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -690,5 +692,100 @@ func TestGuardIsolationBatchesAcrossNamespacesWithoutSharingLocalRoles(t *testin
 		if lists[key] != 1 {
 			t.Fatal("RBAC list was repeated or skipped", key, lists)
 		}
+	}
+}
+
+func TestGuardCollectionClassifiesWrappedTimeouts(t *testing.T) {
+	limiter := flowcontrol.NewTokenBucketRateLimiter(0.01, 1)
+	if !limiter.TryAccept() {
+		t.Fatal("limiter did not start with one token")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), guardListTimeout)
+	defer cancel()
+	waitErr := limiter.Wait(ctx)
+	if waitErr == nil || ctx.Err() != nil {
+		t.Fatal("expected an immediate limiter wait failure before the deadline", waitErr, ctx.Err())
+	}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		timeout bool
+	}{
+		{"limiter deadline", fmt.Errorf("client rate limiter Wait returned an error: %w", waitErr), true},
+		{"wrapped network timeout", fmt.Errorf("request: %w", &net.DNSError{Err: "timeout", IsTimeout: true}), true},
+		{"API timeout", apierrors.NewTimeoutError("API overloaded", 1), true},
+		{"limiter burst error", errors.New("client rate limiter Wait returned an error: rate: Wait(n=1) exceeds limiter's burst 0"), false},
+		{"canceled", context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := atomic.Int32{}
+			live := newIPv4Server(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			defer live.Close()
+			lister := guardReplicaFixture(t, live)
+			lister.isolation = ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithInterceptorFuncs(interceptor.Funcs{List: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectList, ...ctrlclient.ListOption) error {
+				return tc.err
+			}}).Build()
+			result, err := lister.ListClients(context.Background())
+			if err != nil || len(result.Proxies) != 1 || !result.Proxies[0].IsolationCheckFailed || result.Proxies[0].IsolationCheckTimedOut != tc.timeout || calls.Load() != 0 {
+				t.Fatal("wrong timeout classification or token forwarding", result, err, calls.Load())
+			}
+		})
+	}
+	if guardIsolationTimedOut(nil) {
+		t.Fatal("nil is not a timeout")
+	}
+}
+
+func TestGuardRBACListCanUseCollectionBudget(t *testing.T) {
+	group := metav1.APIGroup{Name: rbacv1.GroupName, Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: rbacv1.SchemeGroupVersion.String(), Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: rbacv1.SchemeGroupVersion.String(), Version: "v1"}}
+	api := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body any
+		switch r.URL.Path {
+		case "/api":
+			body = &metav1.APIVersions{TypeMeta: metav1.TypeMeta{Kind: "APIVersions", APIVersion: "v1"}, Versions: []string{"v1"}}
+		case "/api/v1":
+			body = &metav1.APIResourceList{GroupVersion: "v1"}
+		case "/apis":
+			body = &metav1.APIGroupList{TypeMeta: metav1.TypeMeta{Kind: "APIGroupList", APIVersion: "v1"}, Groups: []metav1.APIGroup{group}}
+		case "/apis/" + rbacv1.GroupName:
+			body = &group
+		case "/apis/" + rbacv1.SchemeGroupVersion.String():
+			body = &metav1.APIResourceList{GroupVersion: rbacv1.SchemeGroupVersion.String(), APIResources: []metav1.APIResource{{Name: "clusterroles", Kind: "ClusterRole", Verbs: metav1.Verbs{"get", "list"}}}}
+		case "/apis/" + rbacv1.SchemeGroupVersion.String() + "/clusterroles":
+			select {
+			case <-time.After(guardReplicaTimeout + 150*time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			body = &rbacv1.ClusterRoleList{TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRoleList"}, Items: []rbacv1.ClusterRole{{ObjectMeta: metav1.ObjectMeta{Name: "large-list-entry"}}}}
+		case "/apis/apps/v1/namespaces/px/deployments/slow":
+			select {
+			case <-time.After(guardReplicaTimeout + 150*time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			body = &appsv1.Deployment{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}, ObjectMeta: metav1.ObjectMeta{Name: "slow", Namespace: "px"}}
+		default:
+			t.Errorf("unexpected API request %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	defer api.Close()
+	loaded, err := NewKubeGuardClientLister(&rest.Config{Host: api.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lister := loaded.(*kubeGuardClientLister)
+	ctx, cancel := context.WithTimeout(context.Background(), guardListTimeout)
+	defer cancel()
+	var roles rbacv1.ClusterRoleList
+	if err := lister.isolation.List(ctx, &roles); err != nil || len(roles.Items) != 1 {
+		t.Fatal("a valid RBAC list was cut off by the replica timeout", roles, err)
+	}
+	if _, err := lister.client.AppsV1().Deployments("px").Get(ctx, "slow", metav1.GetOptions{}); err == nil || !guardIsolationTimedOut(err) {
+		t.Fatal("proxy discovery must retain its short request timeout", err)
 	}
 }

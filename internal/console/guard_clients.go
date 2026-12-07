@@ -35,7 +35,6 @@ import (
 	"github.com/KafScale/platform/v2/pkg/operator"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
@@ -113,6 +112,7 @@ func NewKubeGuardClientLister(config *rest.Config, options ...GuardClientOptions
 	if err != nil {
 		return nil, err
 	}
+	copied.Timeout = guardListTimeout
 	reader, err := client.New(copied, client.Options{})
 	if err != nil {
 		return nil, err
@@ -380,7 +380,7 @@ func (l *kubeGuardClientLister) collectClients(ctx context.Context) (GuardClient
 			mu.Lock()
 			result.UnavailableProxies = append(result.UnavailableProxies, target.namespace+"/"+target.deployment)
 			failedCheck := errors.Is(err, errGuardIsolationCheck)
-			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster, NamespaceUnverified: errors.Is(err, errGuardIsolation), IsolationCheckFailed: failedCheck, IsolationCheckTimedOut: failedCheck && (errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || apierrors.IsTimeout(err))})
+			result.Proxies = append(result.Proxies, GuardProxy{Proxy: target.namespace + "/" + target.deployment, Cluster: target.cluster, NamespaceUnverified: errors.Is(err, errGuardIsolation), IsolationCheckFailed: failedCheck, IsolationCheckTimedOut: failedCheck && guardIsolationTimedOut(err)})
 			mu.Unlock()
 			continue
 		}

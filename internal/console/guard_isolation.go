@@ -17,7 +17,9 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/KafScale/platform/v2/pkg/operator"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -25,6 +27,17 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+func guardIsolationTimedOut(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || apierrors.IsTimeout(err) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return true
+	}
+	return err != nil && strings.Contains(err.Error(), "client rate limiter Wait returned an error:") && strings.Contains(err.Error(), "would exceed context deadline")
+}
 
 type guardIsolationReader struct {
 	client.Reader
