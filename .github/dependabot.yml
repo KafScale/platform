@@ -13,20 +13,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Nudge 2026-07-11: trivial edit to resume Dependabot after auto-pause (no PR interaction since 2026-02).
-
 version: 2
 updates:
+  # The Iceberg processor replaces the root module locally, so dependency
+  # updates must resolve and test all Go module graphs together.
   - package-ecosystem: "gomod"
-    directory: "/"
+    directories:
+      - "/"
+      - "/addons/processors/skeleton"
+      - "/addons/processors/iceberg-processor"
+      - "/addons/processors/sql-processor"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 1
     groups:
-      kubernetes:
-        patterns:
-          - "k8s.io/*"
-          - "sigs.k8s.io/controller-runtime"
+      go-dependencies:
+        patterns: ["*"]
+      go-security:
+        applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "github-actions"
     directories:
@@ -34,40 +39,42 @@ updates:
       - "/.github/actions/*"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ["*"]
 
   - package-ecosystem: "docker"
     directory: "/deploy/docker"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
-
-  - package-ecosystem: "gomod"
-    directory: "/addons/processors/iceberg-processor"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-
-  - package-ecosystem: "gomod"
-    directory: "/addons/processors/sql-processor"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
+    groups:
+      docker:
+        patterns: ["*"]
 
   - package-ecosystem: "npm"
-    directory: "/lfs-client-sdk/js"
+    directories:
+      - "/lfs-client-sdk/js"
+      - "/lfs-client-sdk/js-browser"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
-
-  - package-ecosystem: "npm"
-    directory: "/lfs-client-sdk/js-browser"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
+    groups:
+      npm:
+        patterns: ["*"]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "maven"
     directory: "/lfs-client-sdk/java"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
+    groups:
+      java:
+        patterns: ["*"]
+      java-security:
+        applies-to: security-updates
+        patterns: ["*"]

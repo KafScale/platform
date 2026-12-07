@@ -229,7 +229,7 @@ func TestLFSOldLockCannotSaveOrDeleteSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unlock()
-	leaseKey, err := a.uploadSessionClient.Get(context.Background(), string(old.storeGuard.Key))
+	leaseKey, err := a.uploadSessionClient.Get(context.Background(), string(old.storeGuard.KeyBytes()))
 	if err != nil || len(leaseKey.Kvs) != 1 {
 		t.Fatalf("read lock lease: %v", err)
 	}

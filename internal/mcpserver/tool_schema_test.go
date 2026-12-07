@@ -100,12 +100,21 @@ func TestDescribeGroupMissingGroupIDError(t *testing.T) {
 	client := connectMCPClient(t, ctx, Options{Store: testStore()})
 	defer func() { _ = client.Close() }()
 	result, err := client.CallTool(ctx, &mcp.CallToolParams{Name: toolDescribeGroup, Arguments: map[string]any{}})
-	if err == nil {
+	if err != nil {
+		t.Fatalf("describe_group protocol error: %v", err)
+	}
+	if result == nil || !result.IsError {
 		t.Fatalf("describe_group without group_id succeeded: %+v", result)
 	}
-	want := `invalid params: validating "arguments": validating root: required: missing properties: ["group_id"]`
-	if !strings.Contains(err.Error(), want) {
-		t.Fatalf("describe_group without group_id error %q does not contain %q", err, want)
+	want := `required: missing properties: ["group_id"]`
+	var message strings.Builder
+	for _, content := range result.Content {
+		if text, ok := content.(*mcp.TextContent); ok {
+			message.WriteString(text.Text)
+		}
+	}
+	if !strings.Contains(message.String(), want) {
+		t.Fatalf("describe_group error %q does not contain %q", message.String(), want)
 	}
 }
 

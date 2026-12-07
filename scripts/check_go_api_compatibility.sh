@@ -42,6 +42,13 @@ for path in root.rglob("*"):
     if new != text:
         path.write_text(new)
 PY
+# Compile both versions against the current dependency graph. Otherwise apidiff
+# recursively compares dependency-owned types exposed by our API and reports
+# changes such as additions to controller-runtime's option structs as changed
+# Reader/Writer methods, even when their signatures are identical. A baseline
+# that cannot compile with the upgraded dependencies still fails this gate.
+cp go.mod go.sum "$scratch/baseline/"
+(cd "$scratch/baseline" && go mod tidy)
 (cd "$scratch/baseline" && "$api_diff" -m -w "$scratch/old.export" "$module")
 "$api_diff" -m -w "$scratch/new.export" "$module"
 "$api_diff" -m -incompatible "$scratch/old.export" "$scratch/new.export" > "$scratch/incompatible.txt"

@@ -57,7 +57,7 @@ func (f *resumeTopicWatch) Watch(ctx context.Context, key string, opts ...client
 		if f.compact {
 			ch <- clientv3.WatchResponse{Canceled: true, CompactRevision: 12}
 		} else {
-			ch <- clientv3.WatchResponse{Header: etcdserverpb.ResponseHeader{Revision: 12}, Events: []*clientv3.Event{{Kv: &mvccpb.KeyValue{Key: []byte(metadata.TopicGenerationKey("payments"))}}}}
+			ch <- clientv3.WatchResponse{Header: &etcdserverpb.ResponseHeader{Revision: 12}, Events: []*clientv3.Event{{Kv: &mvccpb.KeyValue{Key: []byte(metadata.TopicGenerationKey("payments"))}}}}
 		}
 	} else {
 		f.cancel()
