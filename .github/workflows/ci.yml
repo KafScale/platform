@@ -178,7 +178,7 @@ jobs:
         run: go vet ./...
 
       - name: Install Helm
-        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
       - name: Run go test -race ./...
         run: go test -race -coverprofile=coverage-auth.out ./...
@@ -217,7 +217,7 @@ jobs:
         run: mkdir -p "$GOCACHE"
       - name: Install Helm
         if: matrix.suite == 'operator-api'
-        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
       - name: Kafka proxy end-to-end tests
         if: matrix.suite == 'kafka'
@@ -448,7 +448,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Helm
-        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -478,7 +478,7 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Install Helm
-        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Install kind
         run: go install sigs.k8s.io/kind@v0.31.0
       - name: Run operator snapshot, restore, durability and HA e2e
