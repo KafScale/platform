@@ -512,7 +512,7 @@ func (r *ClusterReconciler) isolationCondition(ctx context.Context, cluster *kaf
 	case len(external) > 0:
 		return metav1.Condition{Status: metav1.ConditionFalse, Reason: proxyExternalIPReason, Message: strings.Join(external, "; ") + "; remove spec.externalIPs, or label the Namespace " + allowExternalIPsLabel + "=true"}, true, false
 	}
-	risks, err := NamespaceRisks(ctx, r.Client, trustedProxyScope(cluster))
+	risks, err := NamespaceRisks(ctx, r.isolationReader(), trustedProxyScope(cluster))
 	switch {
 	case err != nil:
 		return metav1.Condition{Status: metav1.ConditionUnknown, Reason: proxyCheckFailedReason, Message: err.Error()}, true, false

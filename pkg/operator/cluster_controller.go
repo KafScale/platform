@@ -62,8 +62,9 @@ type ClusterReconciler struct {
 	Publisher *SnapshotPublisher
 	Recorder  events.EventRecorder
 
-	snapshotAccess *snapshotAccessCache
-	crdSchema      *crdSchemaCache
+	snapshotAccess    *snapshotAccessCache
+	crdSchema         *crdSchemaCache
+	isolationBindings *isolationBindingCache
 }
 
 func NewClusterReconciler(mgr ctrl.Manager, publisher *SnapshotPublisher) *ClusterReconciler {

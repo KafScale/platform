@@ -154,6 +154,9 @@ func TestKafkaSecurityAPI(t *testing.T) {
 	if _, err := manager.GetCache().GetInformer(ctx, &appsv1.Deployment{}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := manager.GetCache().GetInformer(ctx, &corev1.Service{}); err != nil {
+		t.Fatal(err)
+	}
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	managerDone := make(chan error, 1)
 	go func() { managerDone <- manager.Start(watchCtx) }()
@@ -276,6 +279,35 @@ func TestKafkaSecurityAPI(t *testing.T) {
 		return condition != nil && condition.Status == metav1.ConditionTrue, nil
 	}); err != nil {
 		t.Fatal("restoring read access to pre-provisioned objects did not recover Guard visibility", err)
+	}
+	role.Rules = append(role.Rules,
+		rbacv1.PolicyRule{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, Verbs: []string{"list"}},
+		rbacv1.PolicyRule{APIGroups: []string{"apiextensions.k8s.io"}, Resources: []string{"customresourcedefinitions"}, Verbs: []string{"get"}},
+	)
+	if err := c.Update(ctx, role); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(proxyTLSGuardEnv, "true")
+	for _, kind := range []string{"Role", "ClusterRole"} {
+		t.Run("isolation-denied-"+kind, func(t *testing.T) {
+			namespace := "guard-denied-" + strings.ToLower(kind)
+			if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}); err != nil {
+				t.Fatal(err)
+			}
+			binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: namespace}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: kind, Name: "probe"}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "tenant"}}}
+			if err := c.Create(ctx, binding); err != nil {
+				t.Fatal(err)
+			}
+			isolated := stored.DeepCopy()
+			isolated.Spec.LfsProxy.Namespace = namespace
+			isolated.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileStrict
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			condition, checked, allowed := guard.isolationCondition(ctx, isolated)
+			if !checked || allowed || condition.Status != metav1.ConditionUnknown || condition.Reason != proxyCheckFailedReason || !strings.Contains(condition.Message, "forbidden") || !strings.Contains(condition.Message, strings.ToLower(kind)+"s.rbac.authorization.k8s.io") {
+				t.Fatal("denied role reads must fail closed with ProxyCheckFailed", condition, checked, allowed)
+			}
+		})
 	}
 
 }

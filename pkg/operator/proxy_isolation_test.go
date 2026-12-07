@@ -334,3 +334,110 @@ func typeName(v any) string {
 }
 
 func fmtType(v any) string { return fmt.Sprintf("%T", v) }
+
+func TestIsolationReaderReusesOnlyUnchangedBindings(t *testing.T) {
+	ctx := context.Background()
+	role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "writer"}, Rules: []rbacv1.PolicyRule{{Resources: []string{"pods"}, Verbs: []string{"create"}}}}
+	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "grant", UID: "first"}, RoleRef: rbacv1.RoleRef{Kind: "ClusterRole", Name: role.Name}, Subjects: []rbacv1.Subject{{Kind: "User", Name: "ops"}}}
+	gets, inventories, fullLists := 0, 0, 0
+	fail, noVersion := "", false
+	boom := errors.New("RBAC read denied")
+	c := isoClient(t, &interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*rbacv1.ClusterRoleBinding); ok {
+				gets++
+				if fail == "get" {
+					return boom
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*rbacv1.ClusterRoleBindingList); ok {
+				fullLists++
+				if fail == "list" {
+					return boom
+				}
+			}
+			if metadata, ok := list.(*metav1.PartialObjectMetadataList); ok {
+				inventories++
+				if fail == "list" {
+					return boom
+				}
+				if err := c.List(ctx, metadata, opts...); err != nil {
+					return err
+				}
+				if noVersion {
+					for i := range metadata.Items {
+						metadata.Items[i].ResourceVersion = ""
+					}
+				}
+				return nil
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}, role, binding)
+	r := &ClusterReconciler{Client: c}
+	read := r.isolationReader()
+	scope := IsolationScope{Namespace: "px", TrustedSubjects: []string{"ops"}}
+	check := func(want int) {
+		t.Helper()
+		risks, err := NamespaceRisks(ctx, read, scope)
+		if err != nil || len(risks) != want {
+			t.Fatal("wrong live isolation result", risks, err)
+		}
+	}
+	fail = "list"
+	if _, err := NamespaceRisks(ctx, read, scope); !errors.Is(err, boom) {
+		t.Fatal("an initial binding read failure was ignored", err)
+	}
+	fail = ""
+	check(0)
+	var detached rbacv1.ClusterRoleBindingList
+	if err := read.List(ctx, &detached); err != nil {
+		t.Fatal(err)
+	}
+	detached.Items[0].Subjects[0].Name = "mallory"
+	check(0)
+	if gets != 0 || inventories != 2 || fullLists != 2 {
+		t.Fatal("unchanged bindings were downloaded again", gets, inventories, fullLists)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(binding), binding); err != nil {
+		t.Fatal(err)
+	}
+	binding.Subjects[0].Name = "mallory"
+	if err := c.Update(ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	fail = "get"
+	if _, err := NamespaceRisks(ctx, read, scope); !errors.Is(err, boom) {
+		t.Fatal("a failed changed-binding read reused old permissions", err)
+	}
+	fail = ""
+	check(1)
+	before := gets
+	role.Rules = nil
+	if err := c.Update(ctx, role); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	if gets != before {
+		t.Fatal("a role update redownloaded an unchanged binding")
+	}
+	fail = "list"
+	if _, err := NamespaceRisks(ctx, read, scope); !errors.Is(err, boom) {
+		t.Fatal("a failed inventory reused cached permissions", err)
+	}
+	fail, noVersion = "", true
+	check(0)
+	if gets != before+1 {
+		t.Fatal("unversioned metadata reused a binding", gets)
+	}
+	if err := c.Delete(ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	if len(r.isolationBindings.objects) != 0 {
+		t.Fatal("deleted binding was retained")
+	}
+}

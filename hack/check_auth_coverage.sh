@@ -32,6 +32,7 @@ required = {
     'pkg/operator/kafka_security.go',
     'pkg/operator/proxy_tls_pq.go',
     'pkg/operator/proxy_isolation.go',
+    'pkg/operator/isolation_reader.go',
     'pkg/operator/proxy_addresses.go',
     'pkg/operator/proxy_namespace.go',
     'pkg/operator/guard_client_access.go',

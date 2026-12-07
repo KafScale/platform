@@ -17,6 +17,7 @@ package operator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -276,7 +277,20 @@ func TestGuardAccessCreationRaceVerifiesOwnership(t *testing.T) {
 			t.Run(fmt.Sprintf("%T/foreign=%v", target, foreign), func(t *testing.T) {
 				cluster := dedicated("demo", "tenant", "px")
 				raced := false
-				_, _, r := plainReconciler(t, cluster, &interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				_, _, r := plainReconciler(t, cluster, &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if reflect.TypeOf(obj) != reflect.TypeOf(target) {
+						return c.Get(ctx, key, obj, opts...)
+					}
+					fresh := target.DeepCopyObject().(client.Object)
+					if err := c.Get(ctx, key, fresh, opts...); err != nil {
+						return err
+					}
+					data, err := json.Marshal(fresh)
+					if err != nil {
+						return err
+					}
+					return json.Unmarshal(data, obj)
+				}, Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					if !raced && reflect.TypeOf(obj) == reflect.TypeOf(target) {
 						raced = true
 						other := obj.DeepCopyObject().(client.Object)

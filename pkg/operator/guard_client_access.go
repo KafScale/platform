@@ -105,8 +105,9 @@ func (r *ClusterReconciler) reconcileGuardClientAccess(ctx context.Context, clus
 		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name + "-reader", Namespace: ns}},
 		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: ns + "." + name}},
 	}
-	for _, obj := range objects {
+	for _, template := range objects {
 		err := retry.OnError(retry.DefaultRetry, apierrors.IsAlreadyExists, func() error {
+			obj := template.DeepCopyObject().(client.Object)
 			_, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
 				if err := r.adoptable(cluster, obj); err != nil {
 					return err
