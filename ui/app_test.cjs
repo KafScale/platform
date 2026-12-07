@@ -584,6 +584,24 @@ test('Guard client filter separates strict readiness from classical certificates
   assert.ok(texts(page.get('guard-clients')).includes('192.0.2.2'));
 });
 
+test('Guard default filter shows rejected TLS 1.2 clients', () => {
+  const page = app(() => status(false));
+  const data = { available: true, unavailable_proxies: [], clients: [
+    { proxy: 'px/proxy-a', ip: '192.0.2.3', reason: 'old_tls', listener: 'kafka', rejected: true, count: 1 },
+    { proxy: 'px/proxy-a', ip: '192.0.2.4', reason: 'old_tls', listener: 'lfs_http', rejected: false, count: 1 },
+  ] };
+  page.context.renderGuardClients(data);
+  const shown = texts(page.get('guard-clients'));
+  for (const text of ['192.0.2.3', 'old_tls', 'Rejected']) assert.ok(shown.includes(text), text);
+  assert.ok(!shown.includes('192.0.2.4'));
+  page.get('guard-client-reason').value = 'old_tls';
+  page.context.renderGuardClients(data);
+  for (const ip of ['192.0.2.3', '192.0.2.4']) assert.ok(texts(page.get('guard-clients')).includes(ip));
+  page.get('guard-client-reason').value = 'classical_cert';
+  page.context.renderGuardClients(data);
+  assert.ok(!texts(page.get('guard-clients')).includes('192.0.2.3'));
+});
+
 test('Desired strict profile alone cannot claim runtime rejection', () => {
   const page = app(() => status(false));
   assert.ok(page.context.guardPolicyText({ profile: 'pq-strict' }).includes('Replica runtime mode has not been verified.'));

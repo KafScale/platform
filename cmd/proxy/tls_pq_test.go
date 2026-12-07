@@ -175,7 +175,6 @@ func TestLFSHTTPSPresentsCertificateWithObserver(t *testing.T) {
 				}
 			}}
 			done := make(chan error, 1)
-			// ServeTLS loads certificates into a clone, just as ListenAndServeTLS does.
 			go func() { done <- server.ServeTLS(listener, m.httpTLSCertFile, m.httpTLSKeyFile) }()
 			t.Cleanup(func() {
 				_ = server.Close()
@@ -229,8 +228,6 @@ func TestLFSHTTPSPresentsCertificateWithObserver(t *testing.T) {
 				t.Fatal("HTTPS TLS 1.2 client missing")
 			}
 			_ = server.Close()
-			// StateClosed follows handshake error logging, so inspect logs only
-			// after both the HTTP request and the TLS 1.2 attempt have finished.
 			for range 2 {
 				select {
 				case <-closed:

@@ -256,8 +256,6 @@ func (o *TLSObserver) Configure(config *tls.Config, listener string) {
 		}
 		if c.MinVersion >= tls.VersionTLS13 && !slices.Contains(hello.SupportedVersions, tls.VersionTLS13) {
 			o.recordRejectedClient(listener, remote, "old_tls", groups, ErrTLSVersionRejected, "proxy TLS handshake rejected by the listener TLS version requirement")
-			// Let crypto/tls send protocol_version rather than the internal_error
-			// alert that returning a callback error would produce.
 			return c, nil
 		}
 		if o.rejecting && !slices.ContainsFunc(hello.SupportedCurves, o.policy.Accepts) {
