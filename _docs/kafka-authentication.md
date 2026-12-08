@@ -291,7 +291,7 @@ The proxy refuses to start when:
 - Either one is set, but not every enabled listener uses TLS. The Kafka listener must have a TLS certificate. If the LFS HTTP listener is enabled, it must have TLS as well.
 - A startup self test cannot complete a handshake that meets the policy, for example `GODEBUG=tlsmlkem=0` with `requirePQ` set.
 
-For an operator-managed proxy, setting a profile or `requirePQ` automatically enables TLS on an enabled LFS HTTP listener using `spec.security.tlsSecretRef`. Existing LFS HTTP clients must switch from `http://` to `https://` and trust the CA that signed that server certificate; the existing API key is still required. For a standalone proxy, configure HTTP TLS explicitly. See [Stage B](/upgrade-v2.2.0-to-v2.3.0/#stage-b-enable-the-guard-optional-one-way) for the address and NodePort changes during a move.
+For an operator-managed proxy, setting a profile or `requirePQ` automatically enables TLS on an enabled LFS HTTP listener using `spec.security.tlsSecretRef`. Existing LFS HTTP clients must switch from `http://` to `https://` and trust the CA that signed that server certificate; the existing API key is still required. For a standalone proxy, configure HTTP TLS explicitly. See [Stage B](/upgrade/v2.2.0-to-v2.3.0/#stage-b-enable-the-guard-optional-one-way) for the address and NodePort changes during a move.
 
 ### Operator-managed proxy
 
@@ -315,7 +315,7 @@ spec:
 - The guard is off by default. Without `operator.proxyTLSFloorGuard.enabled=true` the chart installs no policy, no floor and no hook Job, and the operator starts no extra check. A plain `helm upgrade` or operator upgrade from 2.2.0 with default values behaves as before. A `spec.proxy.tls.pq` policy without the guard works from the spec and the Deployment annotation and never fails on a missing CRD, but the floor that survives deleting and recreating the cluster resource exists only when the CRD is installed, which the guard does. See [Upgrading to 2.3.0](#upgrading-to-230).
 #### Enabling the guard
 
-- Enabling the guard is a one-way move to 2.3.0 with quantum resistant proxy key exchange. Only the key exchange of the Kafka listener and the LFS HTTPS listener is post-quantum. Certificates and signatures stay classical unless you install ML-DSA certificates. Turning the flag off later leaves the cluster on 2.3.0 with the extra security in place, and KafScale does not offer a rollback to 2.2 after it. See [Upgrading from v2.2.0 to v2.3.0](/upgrade-v2.2.0-to-v2.3.0/).
+- Enabling the guard is a one-way move to 2.3.0 with quantum resistant proxy key exchange. Only the key exchange of the Kafka listener and the LFS HTTPS listener is post-quantum. Certificates and signatures stay classical unless you install ML-DSA certificates. Turning the flag off later leaves the cluster on 2.3.0 with the extra security in place, and KafScale does not offer a rollback to 2.2 after it. See [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/).
 - Enabling the guard (`operator.proxyTLSFloorGuard.enabled=true`, Kubernetes 1.30 or later) sets `KAFSCALE_PROXY_TLS_GUARD=true` on the operator. The operator then needs the `ClusterProxyTLSFloor` CRD. The chart installs and upgrades that CRD with a Helm hook Job (pre-install, pre-upgrade, post-install and post-upgrade), which runs `kafscale-operator proxy-tls-floor` with a ClusterRole that can only get, create and update `customresourcedefinitions` and `clusterproxytlsfloors` and get named floors. Nothing has to be applied by hand.
 #### Admission policies
 
@@ -414,7 +414,7 @@ With the guard on, the proxy namespace is the security boundary, because Kuberne
 - The operations console shows the guard in a "Quantum guard" card in Cluster Health and in a read-only "Guard overview" tab. Neither changes anything. The console reads KafscaleCluster conditions and merges recent weak-client lists from verified proxy replicas. Its cluster-wide role reads KafscaleClusters and ClusterRole/ClusterRoleBinding metadata. Namespaced RoleBindings allow Pod listing, Deployment/ReplicaSet reads and Role/RoleBinding metadata reads only in proxy namespaces; it has no `pods/proxy` permission and never reads Secrets or key material. The chart binds the reader role in the standalone proxy namespace, and the operator binds it in each managed proxy namespace and removes the binding when the proxy moves or is deleted.
 - Each cluster in the Guard tab shows its configured proxy namespace and explicitly labels sharing with the cluster namespace. The shared-namespace exception is highlighted from `spec.lfsProxy.allowSharedNamespace`, even when the last operator condition still reports an isolated namespace or the guard is off. This makes an accepted exception visible before the next reconcile.
 - The card has one of six states. The worst cluster decides it when there are several.
-  - Guard setting off (grey): the guard setting is off; retained admission policies and TLS floors may still apply. This is not an error. See [Upgrading from v2.2.0 to v2.3.0](/upgrade-v2.2.0-to-v2.3.0/#stage-b-enable-the-guard-optional-one-way).
+  - Guard setting off (grey): the guard setting is off; retained admission policies and TLS floors may still apply. This is not an error. See [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/#stage-b-enable-the-guard-optional-one-way).
   - TLS policy retained (blue): the guard setting is off, but verified replicas still reject weak key exchanges. Forwarding-key protection is not verified. A cluster with Guard off takes priority over this state in the overview.
   - On, no policy (blue): the guard is on and the proxy is observing clients rather than rejecting them. This includes `hybrid-cnsa`, `requirePQ` alone, and no policy. This is the normal middle step of Stage B. A cluster whose proxy is not enabled also shows this, because no policy is in force. The Guard view reports the configured policy; investigate held-back or downgrade-blocked conditions before relying on it.
   - Protected (green): operator checks pass for the current generation and every discovered replica reports that its running process rejects weak key exchanges. A mixed rollout or an unavailable replica shows amber; the desired CRD profile alone cannot make the card green.
@@ -457,7 +457,7 @@ kubectl patch kafscalecluster CLUSTER --type merge -p '{"spec":{"proxy":{"tls":{
 kubectl delete kafscalecluster CLUSTER
 ```
 
-- Turn the guard flag off. This is not an undo. The policies, bindings and floors stay, so the cluster stays on 2.3.0 with the extra security in place, and nothing else changes. Enabling the guard is a one-way move, see [Upgrading from v2.2.0 to v2.3.0](/upgrade-v2.2.0-to-v2.3.0/). KafScale support may ask you to remove the guard objects. The steps are in the [support appendix](/upgrade-v2.2.0-to-v2.3.0/#appendix-removing-the-guard-objects-support-only).
+- Turn the guard flag off. This is not an undo. The policies, bindings and floors stay, so the cluster stays on 2.3.0 with the extra security in place, and nothing else changes. Enabling the guard is a one-way move, see [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/). KafScale support may ask you to remove the guard objects. The steps are in the [support appendix](/upgrade/v2.2.0-to-v2.3.0/#appendix-removing-the-guard-objects-support-only).
 
 ```sh
 helm upgrade RELEASE CHART --namespace NAMESPACE --reset-then-reuse-values --set operator.proxyTLSFloorGuard.enabled=false
@@ -491,7 +491,7 @@ This is a consented downgrade of the TLS requirement, not a removal of the guard
 
 To lower the TLS requirement, upgrade once with `proxy.tls.pq.allowDowngrade=true` and no profile. The Job annotates and empties the floor and the Deployment loses the pq environment. Then run a normal `helm upgrade` without `allowDowngrade`, which clears the annotation. The policies and the floor stay.
 
-If you need to delete the objects, that is a support procedure. See the [support appendix](/upgrade-v2.2.0-to-v2.3.0/#appendix-removing-the-guard-objects-support-only).
+If you need to delete the objects, that is a support procedure. See the [support appendix](/upgrade/v2.2.0-to-v2.3.0/#appendix-removing-the-guard-objects-support-only).
 
 #### Uninstall
 
@@ -507,11 +507,11 @@ kubectl delete validatingadmissionpolicy -l app.kubernetes.io/instance=RELEASE
 kubectl delete clusterproxytlsfloors -l app.kubernetes.io/instance=RELEASE,app.kubernetes.io/component=proxy-tls-floor
 ```
 
-The same commands are in the [support appendix](/upgrade-v2.2.0-to-v2.3.0/#standalone-helm-proxy).
+The same commands are in the [support appendix](/upgrade/v2.2.0-to-v2.3.0/#standalone-helm-proxy).
 
 ### Upgrading to 2.3.0
 
-v2.3.0 does not enable security automatically. A plain `helm upgrade` of a 2.2.0 install with default values makes the cluster 2.3.0, does not enable the guard and cannot fail on it. Enabling the guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs. Until then, or until you apply the CRDs by hand, the operator reports `KafscaleClusterCRDCurrent=False` on every cluster, which is expected. See [Upgrading from v2.2.0 to v2.3.0](/upgrade-v2.2.0-to-v2.3.0/).
+v2.3.0 does not enable security automatically. A plain `helm upgrade` of a 2.2.0 install with default values makes the cluster 2.3.0, does not enable the guard and cannot fail on it. Enabling the guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs. Until then, or until you apply the CRDs by hand, the operator reports `KafscaleClusterCRDCurrent=False` on every cluster, which is expected. See [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/).
 
 #### Upgrade with default values
 
@@ -519,7 +519,7 @@ v2.3.0 does not enable security automatically. A plain `helm upgrade` of a 2.2.0
 - Helm does not upgrade the `crds/` directory, so the cluster keeps serving the 2.2.0 KafscaleCluster schema and the API server drops `spec.proxy.tls.pq` and `spec.lfsProxy.namespace`. The operator compares the served CRD with the schema it was built with and sets the condition `KafscaleClusterCRDCurrent` on every cluster. It is False with the reason `KafscaleClusterCRDOutdated`, names the missing fields and the `kubectl apply` command, and the operator emits a Warning Event and logs an INFO line prefixed with `WARNING:`, also at start. `Ready` does not change. While it is False or Unknown the operator rechecks every minute, so it turns True without a change to the cluster once the CRDs are current.
 #### Opting in
 
-- Opt in with `operator.proxyTLSFloorGuard.enabled=true` (operator) or a `proxy.tls.pq` policy (Helm). The `ClusterProxyTLSFloor` CRD is applied by the hook Job (pre and post install and upgrade) and by nothing you run. With the operator guard the hook Job also applies the KafscaleCluster and KafscaleTopic CRDs of this release with server-side apply and the field manager `kafscale-crd-upgrade`, waits until they are established, and keeps a served CRD that is newer. If a served CRD has extra fields or versions and also lacks fields this release needs, the hook Job fails with the names of both and does not change the CRD. Remove the extras or add the missing fields, then run `helm upgrade` again. For those two CRDs it may only get and patch them by name. The `serviceAccount` check, the dedicated namespace check and the `spec.ports` requirement apply only then. On a 2.2.0 cluster, enable the guard first so the hook Job upgrades the CRDs, then move the proxy to a dedicated namespace, then set the policy. See Stage B of [Upgrading from v2.2.0 to v2.3.0](/upgrade-v2.2.0-to-v2.3.0/).
+- Opt in with `operator.proxyTLSFloorGuard.enabled=true` (operator) or a `proxy.tls.pq` policy (Helm). The `ClusterProxyTLSFloor` CRD is applied by the hook Job (pre and post install and upgrade) and by nothing you run. With the operator guard the hook Job also applies the KafscaleCluster and KafscaleTopic CRDs of this release with server-side apply and the field manager `kafscale-crd-upgrade`, waits until they are established, and keeps a served CRD that is newer. If a served CRD has extra fields or versions and also lacks fields this release needs, the hook Job fails with the names of both and does not change the CRD. Remove the extras or add the missing fields, then run `helm upgrade` again. For those two CRDs it may only get and patch them by name. The `serviceAccount` check, the dedicated namespace check and the `spec.ports` requirement apply only then. On a 2.2.0 cluster, enable the guard first so the hook Job upgrades the CRDs, then move the proxy to a dedicated namespace, then set the policy. See Stage B of [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/).
 - The guard needs the hook Job. A guard upgrade with `helm upgrade --no-hooks` installs admission policies that refer to the `ClusterProxyTLSFloor` kind before the cluster serves it, so they check nothing. The next `helm upgrade` stops with an error that lists the commands to delete those policies. Delete them, then run `helm upgrade` again with hooks.
 #### Hook Job
 

@@ -1,9 +1,11 @@
 ---
 layout: doc
-title: "Upgrade v2.2.0 to v2.3.0"
-permalink: /upgrade-v2.2.0-to-v2.3.0/
-nav_title: "Upgrade v2.2.0 to v2.3.0"
-nav_order: 8
+title: "Upgrading from KafScale 2.2.0 to 2.3.0"
+description: "Upgrade from v2.2.0 to v2.3.0, including the optional one-way proxy TLS floor guard."
+permalink: /upgrade/v2.2.0-to-v2.3.0/
+nav_title: "2.2 to 2.3"
+nav_order: 615
+nav_group: Releases
 ---
 
 <!--
@@ -25,7 +27,7 @@ limitations under the License.
 
 # Upgrading from v2.2.0 to v2.3.0
 
-This guide moves a v2.2.0 cluster to v2.3.0. Back to the [upgrade guide](https://github.com/KafScale/platform/blob/main/docs/upgrade/README.md).
+This guide moves a v2.2.0 cluster to v2.3.0. Back to the [upgrade guide](/upgrade/).
 
 **v2.3.0 does not enable security automatically.**
 
@@ -33,7 +35,7 @@ This guide moves a v2.2.0 cluster to v2.3.0. Back to the [upgrade guide](https:/
 - Step 2 is optional: enable the quantum guard (Stage B). Its hook Job upgrades the KafScale CRDs, and the proxy TLS policy is enforced. This step is one way.
 - After step 1 the operator reports the condition `KafscaleClusterCRDCurrent=False` with a Warning Event and a log line on every cluster. That is expected. It stays until you enable the guard or apply the CRDs by hand.
 
-**S3 layout: no change.** v2.3.0 does not move segments, LFS objects, schemas or snapshots. The [storage layout promise](https://github.com/KafScale/platform/blob/main/docs/upgrade/storage-layout.md) starts with this release.
+**S3 layout: no change.** v2.3.0 does not move segments, LFS objects, schemas or snapshots. The [storage layout promise](/upgrade/storage-layout/) starts with this release.
 
 The upgrade has two stages:
 
@@ -58,7 +60,7 @@ Stage A:
   - Topic names that contain a hyphen or keep their case must be double quoted, for example `FROM "Orders"` or `FROM "c-zstd"`. Unquoted names are lowercased, so `FROM Orders` looks for `orders` and fails with `unknown topic` when only `Orders` exists. Qualified columns and aliases follow the same rule.
   - A query on a topic that has no current data and is not known to the metadata fails with `unknown topic`. Old segments of a deleted topic do not count. A known topic without data returns zero rows. The metadata is a cached snapshot, so a topic created in the last few seconds can report `unknown topic` until the snapshot refreshes.
 - **Iceberg processor:** a record with no usable value for a `required: true` column is skipped and counted as `missing_required`. Only topics named in `mappings` are listed. A verified segment footer is remembered while the segment stays in the listing. See the [Iceberg processor user guide](https://github.com/KafScale/platform/blob/main/addons/processors/iceberg-processor/user-guide.md).
-- **etcd snapshot fallback:** the fallback to the old snapshot bucket from the 2.2 upgrade is still in v2.3.0. v2.4 removes it. If you skipped the snapshot copy in the [2.1 to 2.2 guide](https://github.com/KafScale/platform/blob/main/docs/upgrade/v2.1.0-to-v2.2.0.md#before-you-start), do it now.
+- **etcd snapshot fallback:** the fallback to the old snapshot bucket from the 2.2 upgrade is still in v2.3.0. v2.4 removes it. If you skipped the snapshot copy in the [2.1 to 2.2 guide](/upgrade/v2.1.0-to-v2.2.0/#before-you-start), do it now.
 
 Stage B (optional):
 
