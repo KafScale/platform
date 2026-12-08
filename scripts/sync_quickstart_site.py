@@ -30,17 +30,58 @@ PAGES = {
     "docs/kafka-authentication.md": ("kafka-authentication", "Kafka client authentication", 7),
     "docs/upgrade/v2.2.0-to-v2.3.0.md": ("upgrade-v2.2.0-to-v2.3.0", "Upgrade v2.2.0 to v2.3.0", 8),
 }
+SITE_FILES = {
+    **{rel: "_docs/" + info[0] + ".md" for rel, info in PAGES.items()},
+    "docs/metrics.md": "_docs/metrics.md",
+    "docs/ops-api.md": "_docs/ops-api.md",
+    "docs/protocol.md": "_docs/protocol.md",
+    "docs/supported.md": "supported.md",
+    "docs/upgrade-compatibility.md": "_docs/upgrade-compatibility.md",
+    "docs/upgrade/README.md": "_docs/upgrade.md",
+    "docs/upgrade/compatibility-reference.md": "_docs/upgrade-compatibility-reference.md",
+    "docs/upgrade/storage-layout.md": "_docs/upgrade-storage-layout.md",
+    "docs/upgrade/v1-to-v2.0.1.md": "_docs/upgrade-v1-to-v2.0.1.md",
+    "docs/upgrade/v2.0.1-to-v2.1.0.md": "_docs/upgrade-v2.0.1-to-v2.1.0.md",
+    "docs/upgrade/v2.1.0-to-v2.2.0.md": "_docs/upgrade-v2.1.0-to-v2.2.0.md",
+    "docs/quantum-resistance.md": "_docs/quantum-resistant.md",
+}
+PERMALINK = re.compile(r"^permalink:\s*[\"']?([^\"'\s]+)", re.MULTILINE)
 LINK = re.compile(r"(\]\()([^\s)]+)(\))")
 
 
-def rewrite_links(source, text):
+def front_matter(text):
+    if not text.startswith("---\n"):
+        return ""
+    end = text.find("\n---\n", 4)
+    return "" if end == -1 else text[4:end + 1]
+
+
+def site_links(site, destinations):
+    links = {}
+    for rel, site_file in SITE_FILES.items():
+        destination = destinations.get(rel) or checked_destination(site, site_file)
+        if not destination.is_file():
+            continue
+        front = front_matter(destination.read_text())
+        permalink = PERMALINK.search(front)
+        if permalink:
+            links[rel] = permalink[1]
+    for rel, (slug, _, _) in PAGES.items():
+        links.setdefault(rel, "/" + slug + "/")
+    return links
+
+
+def rewrite_links(source, text, links=None):
+    if links is None:
+        links = {rel: "/" + info[0] + "/" for rel, info in PAGES.items()}
+
     def replace(match):
         target = urllib.parse.urlsplit(match[2])
         if target.scheme or target.netloc or not target.path or target.path.startswith("/"):
             return match[0]
         path = posixpath.normpath(posixpath.join(posixpath.dirname(source), target.path))
-        if path in PAGES:
-            url = "/" + PAGES[path][0] + "/"
+        if path in links:
+            url = links[path]
         else:
             url = "https://github.com/KafScale/platform/blob/main/" + path
         if target.query:
@@ -83,6 +124,7 @@ def sync(source, site):
         raise ValueError("homepage Get started link was not found")
     destinations = {rel: checked_destination(site, "_docs/" + info[0] + ".md")
                     for rel, info in PAGES.items()}
+    links = site_links(site, destinations)
     for rel, (slug, title, order) in PAGES.items():
         destination = destinations[rel]
         front = ("---\nlayout: doc\ntitle: " + json.dumps(title) + "\npermalink: /" + slug
@@ -95,7 +137,7 @@ def sync(source, site):
                     raise ValueError(f"invalid front matter: {destination}")
                 front = previous[:end + 5]
         destination.parent.mkdir(parents=True, exist_ok=True)
-        body = rewrite_links(rel, (source / rel).read_text())
+        body = rewrite_links(rel, (source / rel).read_text(), links)
         destination.write_text(front + "\n" + body.rstrip("\n") + "\n")
     index.write_text(homepage.replace(old, new))
 

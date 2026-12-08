@@ -19,7 +19,7 @@ limitations under the License.
 
 Upgrade one release at a time, in order. Each page tells you what changes, what to do before you start, the commands, how to verify, and whether you can go back.
 
-**S3 storage layout is stable from KafScale 2.3.** From v2.3.0 (to be tagged), KafScale does not change the S3 layout of a running cluster, except when a serious issue forces a change. Then the release ships a clear migration and calls it out in its upgrade notes. Read the [storage layout promise](storage-layout.md).
+**S3 storage layout is stable from KafScale 2.3.** From v2.3.0, KafScale does not change the S3 layout of a running cluster, except when a serious issue forces a change. Then the release ships a clear migration and calls it out in its upgrade notes. Read the [storage layout promise](storage-layout.md).
 
 **2.2.0 to 2.3.0: a plain upgrade is the migration, security is a separate opt-in.** v2.3.0 does not enable security automatically. Step 1 is the plain `helm upgrade`, which makes the cluster 2.3.0 with its data, offsets and storage layout. Step 2 is optional and one way: enable the quantum guard, whose hook Job upgrades the KafScale CRDs and enforces the proxy TLS policy. Until you do that, or apply the CRDs by hand, the operator reports `KafscaleClusterCRDCurrent=False` on every cluster, which is expected. See [2.2 to 2.3](v2.2.0-to-v2.3.0.md).
 
@@ -30,7 +30,7 @@ Upgrade one release at a time, in order. Each page tells you what changes, what 
 | v1.6.3 | v2.0.1 | [1.x to 2.0.1](v1-to-v2.0.1.md)[^v200] | No for segments. New LFS prefix, dual-read. | No |
 | v2.0.1 | v2.1.0 | [2.0.1 to 2.1.0](v2.0.1-to-v2.1.0.md) | No | Not supported |
 | v2.1.0 | v2.2.0 | [2.1 to 2.2](v2.1.0-to-v2.2.0.md) | etcd snapshots only | Not supported |
-| v2.2.0 | v2.3.0 (to be tagged) | [2.2 to 2.3](v2.2.0-to-v2.3.0.md) | No | Not supported. The optional guard step is one way. |
+| v2.2.0 | v2.3.0 | [2.2 to 2.3](v2.2.0-to-v2.3.0.md) | No | Not supported. The optional guard step is one way. |
 
 ## Before every hop
 

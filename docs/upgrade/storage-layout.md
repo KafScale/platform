@@ -17,7 +17,7 @@ limitations under the License.
 
 # S3 storage layout promise
 
-**From KafScale 2.3, the S3 storage layout is stable.** From v2.3.0 (to be tagged), KafScale does not change the S3 layout of a running cluster, except when a serious issue forces a change. If that ever happens, the release ships a clear migration and calls it out in that release's upgrade notes.
+**From KafScale 2.3, the S3 storage layout is stable.** From v2.3.0, KafScale does not change the S3 layout of a running cluster, except when a serious issue forces a change. If that ever happens, the release ships a clear migration and calls it out in that release's upgrade notes.
 
 Back to the [upgrade guide](README.md).
 
