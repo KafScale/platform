@@ -147,7 +147,7 @@ On 3 December 2026 we tested KafScale v2.2.0 with a Go 1.27.3 client and OpenSSL
 | Broker, console | not applicable | no TLS listener |
 | Outbound to the Cloudflare R2 S3 endpoint | default Go client | X25519MLKEM768 (seen again from the broker pods on 4 December 2026) |
 
-On 8 December 2026 we tested the v2.3.0 release candidate on kind, with the guard on and three clients with the same CA and certificates, using OpenSSL 3.5.9 for the clients and a Go 1.27 client for the group checks:
+On 8 December 2026 we tested the v2.3.0 on kind, with the guard on and three clients with the same CA and certificates, using OpenSSL 3.5.9 for the clients and a Go 1.27 client for the group checks:
 
 | Policy | Client | Result |
 | --- | --- | --- |
@@ -241,7 +241,7 @@ Dates are not promised. "Proposed" means we have not committed to it.
 
 ## Try it yourself
 
-These steps need KafScale v2.3.0, a proxy with server TLS (see [the how-to](/howto/quantum-ready-encryption/) for certificates and Secrets) and OpenSSL 3.5 or newer. Output marked *expected output* shows what a v2.3.0 proxy prints. It comes from the code and from the v2.3.0 release candidate tests on kind.
+These steps need KafScale v2.3.0, a proxy with server TLS (see [the how-to](/howto/quantum-ready-encryption/) for certificates and Secrets) and OpenSSL 3.5 or newer. Output marked *expected output* shows what a v2.3.0 proxy prints. It comes from the code and from the v2.3.0 tests on kind.
 
 ### Check the group yourself
 

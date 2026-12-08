@@ -211,7 +211,7 @@ This architecture is ideal for AI/ML pipelines where you need to replay large vo
 
 ### Can I build custom processors?
 
-Yes. The `.kfs` segment format is documented, and processors coordinate via etcd for offset tracking. See [Building Processors](https://github.com/KafScale/platform/tree/main/addons/processors/skeleton) for the SDK and examples.
+Yes. The `.kfs` segment format is documented, and processors coordinate via etcd for offset tracking. See [Building Processors](https://github.com/KafScale/platform/tree/v2.3.0/addons/processors/skeleton) for the SDK and examples.
 
 ---
 

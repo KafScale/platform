@@ -18,7 +18,7 @@ What you get, and what you do not:
 - **Classical certificates.** This guide uses ECDSA P-384, the curve CNSA 2.0 style setups use for classical certificates. They are not post-quantum, so the proxy logs a `classical_cert` warning. That is expected. KafScale does not issue ML-DSA certificates, Java clients cannot verify them until JDK 28, and cert-manager can only issue them in a pre-release behind a feature gate.
 - **No encryption inside the cluster yet.** Proxy to broker, etcd and the console stay plaintext. See [the roadmap](/quantum-resistant/#the-path-to-quantum-resistance).
 
-Output marked *expected output* is what a v2.3.0 proxy prints. The group names, alert numbers and reasons were checked on the v2.3.0 release candidate on kind with OpenSSL 3.5.9. Log layout and counts depend on your setup.
+Output marked *expected output* is what a v2.3.0 proxy prints. The group names, alert numbers and reasons were checked on the v2.3.0 on kind with OpenSSL 3.5.9. Log layout and counts depend on your setup.
 
 ## Before you start
 
@@ -398,7 +398,7 @@ SSL alert number 40
 Negotiated TLS1.3 group: <NULL>
 ```
 
-We saw this on the KafScale v2.3.0 release candidate on kind with OpenSSL 3.5.9 and P-384 certificates made as in step 1: under `pq-strict` only MLKEM1024 connected, and every other group got `SSL alert number 40` (`handshake_failure`). Right after a rollout, the first connection can fail with `connection refused` until the new proxy Pods are ready. Wait and retry.
+We saw this on the KafScale v2.3.0 on kind with OpenSSL 3.5.9 and P-384 certificates made as in step 1: under `pq-strict` only MLKEM1024 connected, and every other group got `SSL alert number 40` (`handshake_failure`). Right after a rollout, the first connection can fail with `connection refused` until the new proxy Pods are ready. Wait and retry.
 
 ### kcat
 
