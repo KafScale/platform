@@ -10,15 +10,15 @@ permalink: /howto/quantum-ready-encryption/index.md
 Canonical page: https://kafscale.io/howto/quantum-ready-encryption/
 # How to run KafScale with quantum-ready encryption
 
-This guide turns on what KafScale v2.3.0 offers today: hybrid post-quantum key exchange on the proxy, a policy that refuses classical clients, and metrics and warnings that show what every client negotiated. It takes about 30 minutes. For the background and the limits, read [Is KafScale quantum resistant?](/quantum-resistant/) first.
+This guide turns on what KafScale v2.3.0 offers today: hybrid post-quantum key exchange on the proxy, an optional guard that first observes weak clients and then refuses them, and metrics and warnings that show what every client negotiated. It takes about 30 minutes. For the background and the limits, read [Is KafScale quantum resistant?](/quantum-resistant/) first.
 
 What you get, and what you do not:
 
-- **Quantum-ready key exchange.** The proxy accepts only ML-KEM key exchange: hybrid SecP384r1MLKEM1024 (`hybrid-cnsa`) or pure ML-KEM-1024 (`pq-strict`).
+- **Quantum-ready key exchange.** With the guard on, `hybrid-cnsa` observes: the proxy accepts every client and warns with its address. `pq-strict` then accepts only pure ML-KEM-1024 on TLS 1.3. Only guard on together with `pq-strict` rejects clients. With the guard off, every profile only logs.
 - **Classical certificates.** This guide uses ECDSA P-384, the curve CNSA 2.0 style setups use for classical certificates. They are not post-quantum, so the proxy logs a `classical_cert` warning. That is expected. KafScale does not issue ML-DSA certificates, Java clients cannot verify them until JDK 28, and cert-manager can only issue them in a pre-release behind a feature gate.
 - **No encryption inside the cluster yet.** Proxy to broker, etcd and the console stay plaintext. See [the roadmap](/quantum-resistant/#the-path-to-quantum-resistance).
 
-Output marked *expected output* is what a v2.3.0 proxy should print. It comes from the code and from a Go 1.27 test server with the certificates from step 1, not from a published v2.3.0 run. We will replace it with real output after the v2.3.0 QA run.
+Output marked *expected output* is what a v2.3.0 proxy prints. The group names, alert numbers and reasons were checked on the v2.3.0 release candidate on kind with OpenSSL 3.5.9. Log layout and counts depend on your setup.
 
 ## Before you start
 
@@ -273,35 +273,33 @@ spec:
       app.kubernetes.io/instance: kafscale
 ```
 
-Raise the policy in steps. Each step can be applied without `allowDowngrade`, because it is stricter than the one before. These steps are not the Stage A and Stage B of the [2.2 to 2.3 upgrade guide](/upgrade/v2.2.0-to-v2.3.0/).
+Raise the policy in steps. Each step is stricter than the one before, so none of them needs `allowDowngrade`. Enabling the guard is a one-way move. These steps are not the Stage A and Stage B of the [2.2 to 2.3 upgrade guide](/upgrade/v2.2.0-to-v2.3.0/), but Stage B is where the guard is enabled for an operator-managed proxy.
 
-**Watch first, no policy.**
+**Watch first, guard on, no policy.** Enable the guard so the later steps can reject clients:
 
 ```bash
-helm upgrade --install kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml
+helm upgrade --install kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml \
+  --set operator.proxyTLSFloorGuard.enabled=true
 ```
 
 Let your real clients connect for a while, then look at the handshake counters and the weak-TLS warnings in [step 5](#5-check-the-metrics-and-the-warnings). If a classical group such as `X25519` shows up, or `kafscale_proxy_tls_weak_total{reason="classical_kex"}` is still climbing, find that client and upgrade it before you go on.
 
-**Require an ML-KEM group.**
+**hybrid-cnsa, observe.** Prefers SecP384r1MLKEM1024, accepts every client and warns with the client address. Go 1.26 and later clients offer SecP384r1MLKEM1024 by default. OpenSSL and Java clients need it set explicitly.
 
 ```bash
 helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml \
-  --set proxy.tls.pq.requirePQ=true
-```
-
-**hybrid-cnsa.** Accepts only SecP384r1MLKEM1024 on TLS 1.3. Go 1.26 and later clients offer it by default. OpenSSL and Java clients need it set explicitly.
-
-```bash
-helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml \
+  --set operator.proxyTLSFloorGuard.enabled=true \
   --set proxy.tls.pq.requirePQ=true \
   --set proxy.tls.pq.profile=hybrid-cnsa
 ```
 
-**pq-strict.** Accepts only pure ML-KEM-1024 on TLS 1.3. Clients must offer it by itself. Java clients cannot yet.
+Read the weak-client list (the Guard tab in the console shows IP, certificate subject, listener, reason, offered groups, count and proxy) and the warnings, and fix every client whose reason is `not_strict_ready`. Include clients that connect rarely.
+
+**pq-strict, reject.** Accepts only pure ML-KEM-1024 on TLS 1.3. Clients must offer it by itself. Java clients cannot yet. Only with the guard on does this reject weak clients.
 
 ```bash
 helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yaml \
+  --set operator.proxyTLSFloorGuard.enabled=true \
   --set proxy.tls.pq.requirePQ=true \
   --set proxy.tls.pq.profile=pq-strict
 ```
@@ -309,14 +307,17 @@ helm upgrade kafscale kafscale/deploy/helm/kafscale -n kafscale -f values-pq.yam
 Put the final values in `values-pq.yaml` afterwards, so the next `helm upgrade` does not reset them:
 
 ```yaml
+operator:
+  proxyTLSFloorGuard:
+    enabled: true
 proxy:
   tls:
     pq:
       requirePQ: true
-      profile: hybrid-cnsa
+      profile: pq-strict
 ```
 
-**Operator-managed proxy.** If the operator runs your proxy, set the same fields on the cluster instead. They need `spec.security.tlsSecretRef`:
+**Operator-managed proxy.** If the operator runs your proxy, set the same fields on the cluster instead, and enable the guard in the Helm values of the operator. The proxy must run in its own namespace. They need `spec.security.tlsSecretRef`:
 
 ```yaml
 spec:
@@ -330,6 +331,8 @@ spec:
         requirePQ: true
         profile: hybrid-cnsa
 ```
+
+Setting a profile also turns on TLS for an enabled LFS HTTP listener. LFS clients must switch to `https://` and trust the CA of your server certificate.
 
 Last, create the topic the client will use:
 
@@ -351,7 +354,7 @@ If the proxy does not start, see [Troubleshooting](#troubleshooting). It refuses
 
 ### OpenSSL 3.5
 
-For `hybrid-cnsa`, offer SecP384r1MLKEM1024. Use the client certificate so the mTLS handshake can finish:
+Use the client certificate so the mTLS handshake can finish. Under `hybrid-cnsa`, offer SecP384r1MLKEM1024:
 
 ```bash
 openssl s_client -connect kafka.example.org:9092 -servername kafka.example.org \
@@ -368,10 +371,12 @@ Negotiated TLS1.3 group: SecP384r1MLKEM1024
 Verification: OK
 ```
 
-Then try the groups the policy must refuse. Each should fail with a handshake alert:
+Under `hybrid-cnsa` a classical TLS 1.3 client such as `-groups X25519` is accepted too. The proxy warns with its address (`classical_kex`, `not_strict_ready`). A TLS 1.2 client (`-tls1_2`) is refused with `SSL alert number 70` (`protocol_version`) and listed with the reason `old_tls`.
+
+With guard-on `pq-strict`, only `-groups MLKEM1024` succeeds and prints `Negotiated TLS1.3 group: MLKEM1024`. Try the groups the policy must refuse. Each should fail with a handshake alert:
 
 ```bash
-for g in X25519 X25519MLKEM768 MLKEM1024; do
+for g in X25519 X25519MLKEM768 SecP384r1MLKEM1024; do
   echo "== $g"
   openssl s_client -connect kafka.example.org:9092 -servername kafka.example.org \
     -CAfile ca.crt -cert client.crt -key client.key \
@@ -379,7 +384,7 @@ for g in X25519 X25519MLKEM768 MLKEM1024; do
 done
 ```
 
-Expected output with `hybrid-cnsa`:
+Expected output with `pq-strict`:
 
 ```text
 == X25519
@@ -388,12 +393,12 @@ Negotiated TLS1.3 group: <NULL>
 == X25519MLKEM768
 SSL alert number 40
 Negotiated TLS1.3 group: <NULL>
-== MLKEM1024
+== SecP384r1MLKEM1024
 SSL alert number 40
 Negotiated TLS1.3 group: <NULL>
 ```
 
-For `pq-strict`, only `-groups MLKEM1024` succeeds and prints `Negotiated TLS1.3 group: MLKEM1024`. We saw exactly this output from the KafScale v2.3.0 proxy on kind with OpenSSL 3.5.9, with P-384 certificates made as in step 1: under `hybrid-cnsa` only SecP384r1MLKEM1024 connected, under `pq-strict` only MLKEM1024, and every other group, including X25519 and X25519MLKEM768, got `SSL alert number 40` (`handshake_failure`). A client limited to TLS 1.2 gets `SSL alert number 70` (`protocol_version`).
+We saw this on the KafScale v2.3.0 release candidate on kind with OpenSSL 3.5.9 and P-384 certificates made as in step 1: under `pq-strict` only MLKEM1024 connected, and every other group got `SSL alert number 40` (`handshake_failure`). Right after a rollout, the first connection can fail with `connection refused` until the new proxy Pods are ready. Wait and retry.
 
 ### kcat
 
@@ -407,7 +412,7 @@ security.protocol=ssl
 ssl.ca.location=ca.crt
 ssl.certificate.location=client.crt
 ssl.key.location=client.key
-ssl.curves.list=SecP384r1MLKEM1024
+ssl.curves.list=MLKEM1024
 CONF
 ```
 
@@ -431,13 +436,13 @@ Metadata for pq-demo (from broker -1: ssl://kafka.example.org:9092/bootstrap):
 0 0 k1 quantum-ready
 ```
 
-Now change `ssl.curves.list` to `X25519` and run `kcat -F kcat-pq.conf -L` again. It must fail:
+This config is for `pq-strict`. Under `hybrid-cnsa`, use `SecP384r1MLKEM1024`. Now change `ssl.curves.list` to `X25519` and run `kcat -F kcat-pq.conf -L` again. Under `pq-strict` it must fail:
 
 ```text
 % ERROR: Failed to acquire metadata: Local: Broker transport failure
 ```
 
-With `-X debug=broker`, kcat shows `SSL handshake failed: ... alert handshake failure`. We saw exactly this failure, and a successful TLS handshake for `SecP384r1MLKEM1024`, with kcat on librdkafka 2.8.0 and OpenSSL 3.5.9 against a Go 1.27 test server that accepts only SecP384r1MLKEM1024. For `pq-strict`, set `ssl.curves.list=MLKEM1024`. If your kcat uses an OpenSSL older than 3.5, it rejects these group names.
+With `-X debug=broker`, kcat shows `SSL handshake failed: ... alert handshake failure`. Under `hybrid-cnsa` the `X25519` client is accepted. If your kcat uses an OpenSSL older than 3.5, it rejects these group names.
 
 ## 5. Check the metrics and the warnings
 
@@ -449,20 +454,22 @@ kubectl -n kafscale port-forward \
 curl -s localhost:9094/metrics | grep kafscale_proxy_tls
 ```
 
-Expected output, with your own numbers:
+Expected output under `pq-strict`, with your own numbers:
 
 ```text
-kafscale_proxy_tls_handshakes_total{group="SecP384r1MLKEM1024"} 5
+kafscale_proxy_tls_handshakes_total{group="MLKEM1024"} 5
 kafscale_proxy_tls_rejected_total{reason="classical_fallback"} 3
 kafscale_proxy_tls_rejected_total{reason="profile_mismatch"} 2
+kafscale_proxy_tls_rejected_total{reason="old_tls"} 1
 kafscale_proxy_tls_weak_total{reason="classical_cert"} 5
 kafscale_proxy_tls_weak_total{reason="weak_suite"} 5
 ```
 
 What each line tells you:
 
-- `handshakes_total` by `group` is the inventory. After hybrid-cnsa, only `SecP384r1MLKEM1024` should appear.
-- `rejected_total{reason="classical_fallback"}` counts clients that offered no ML-KEM group. `profile_mismatch` counts clients that offered ML-KEM groups, but not the one the profile requires. A steady count means a client still needs an upgrade.
+- `handshakes_total` by `group` is the inventory. Under `pq-strict`, only `MLKEM1024` should appear.
+- `rejected_total{reason="classical_fallback"}` counts clients that offered no ML-KEM group. `profile_mismatch` counts clients that offered ML-KEM groups, but not ML-KEM-1024. `old_tls` counts TLS 1.2 clients. A steady count means a client still needs an upgrade. Under `hybrid-cnsa`, only `old_tls` is counted here. The other clients are accepted and show up in `weak_total`.
+- `weak_total{reason="classical_kex"}` and `weak_total{reason="not_strict_ready"}` count accepted clients that `pq-strict` would reject. Fix those clients before you switch.
 - `weak_total{reason="classical_cert"}` rises because the certificates are classical. Expect it until post-quantum certificates exist.
 - `weak_total{reason="weak_suite"}` counts sessions that used `TLS_AES_128_GCM_SHA256`. Go cannot make the proxy refuse AES-128, so the proxy counts it instead.
 
@@ -470,25 +477,26 @@ The logs show the same events:
 
 ```bash
 kubectl -n kafscale logs -l app.kubernetes.io/component=proxy --tail=200 \
-  | grep -E "negotiated_group|weak proxy TLS|rejected by the post-quantum policy"
+  | grep -E "key exchange policy|negotiated_group|weak proxy TLS|rejected by"
 ```
 
 Expected output. The exact layout depends on your log format. The field names come from the code:
 
 ```text
-msg="proxy TLS handshake" listener=kafka negotiated_group=SecP384r1MLKEM1024 pq=true tls_version="TLS 1.3" cipher_suite=TLS_AES_128_GCM_SHA256
+msg="proxy TLS key exchange policy" profile=pq-strict require_pq=true rejecting=true groups=[MLKEM1024]
+msg="proxy TLS handshake" listener=kafka negotiated_group=MLKEM1024 pq=true tls_version="TLS 1.3" cipher_suite=TLS_AES_128_GCM_SHA256
 msg="weak proxy TLS cryptography" listener=kafka reason=weak_suite
 msg="weak proxy TLS cryptography" listener=kafka reason=classical_cert role=server detail="the leaf certificate key is not ML-DSA"
-msg="proxy TLS handshake rejected by the post-quantum policy" listener=kafka reason=classical_fallback remote_addr=172.18.0.2:43642 client_groups=[X25519] profile=hybrid-cnsa require_pq=true
+msg="proxy TLS handshake rejected by the post-quantum policy" listener=kafka reason=classical_fallback remote_addr=172.18.0.2:43642 client_groups=[X25519] profile=pq-strict require_pq=true
 ```
 
-A rejected handshake logs only that one line. There is no separate `client authentication failed` line for it.
+A rejected handshake logs only that one line. There is no separate `client authentication failed` line for it. A client refused for TLS 1.2 logs `proxy TLS handshake rejected by the listener TLS version requirement` with `reason=old_tls`.
 
-Handshake, rejection and most warning lines are rate limited to one per minute for each listener and reason, with a `suppressed` count. Use the counters for numbers, not the logs.
+Under `hybrid-cnsa`, an accepted weak client logs `weak proxy TLS cryptography` with its `remote_addr`. Handshake, rejection and most warning lines are rate limited to one per minute for each listener and reason, and accepted weak sessions are also limited to 64 per reason per minute, with a `suppressed` count. Use the counters for numbers, not the logs.
 
 ## 6. Rotate the CA and renew safely
 
-With a policy set there is no fallback. A certificate or key that is invalid, expired or replaced without an overlap stops new handshakes for every client on that listener. Your data in S3 stays safe and clients reconnect once it is fixed, but it is an outage you can avoid.
+With guard-on `pq-strict` there is no fallback. A certificate or key that is invalid, expired or replaced without an overlap stops new handshakes for every client on that listener. Your data in S3 stays safe and clients reconnect once it is fixed, but it is an outage you can avoid.
 
 ### Rotate the CA with an overlap
 
@@ -564,9 +572,9 @@ spec:
 
 ## 7. Lower the policy on purpose
 
-A policy is a floor, and lowering it takes a deliberate step. Use this to move from `pq-strict` to `hybrid-cnsa`, or to drop `requirePQ`, as a consented downgrade of the TLS requirement. This is not a removal of the guard and not a rollback to 2.2. Enabling the guard is a one-way move. Turning `operator.proxyTLSFloorGuard.enabled` off leaves the cluster on 2.3.0 with the extra security in place. KafScale does not offer a way to turn the policy off completely as a normal step. If support asks you to remove the objects, use the [support appendix](/upgrade/v2.2.0-to-v2.3.0/#appendix-removing-the-guard-objects-support-only).
+A policy is a floor, and lowering it takes a deliberate step. With the guard on, only a cluster administrator may lower the policy of a KafscaleCluster or set `allowDowngrade`. The same rule holds after you turn the guard setting off, as long as a strict policy is retained. Use this to move from `pq-strict` to `hybrid-cnsa`, or to drop `requirePQ`, as a consented downgrade of the TLS requirement. This is not a removal of the guard and not a rollback to 2.2. Enabling the guard is a one-way move. Turning `operator.proxyTLSFloorGuard.enabled` off leaves the cluster on 2.3.0, and the admission policies and TLS floors of an operator-managed proxy stay. KafScale does not offer a way to turn the policy off completely as a normal step. If support asks you to remove the objects, use the [support appendix](/upgrade/v2.2.0-to-v2.3.0/#appendix-removing-the-guard-objects-support-only).
 
-**Operator-managed proxy.** Change the policy and set `allowDowngrade` in the same update, then set it back:
+**Operator-managed proxy.** The operator must first have seen `allowDowngrade: false`. Then, as a cluster administrator, change the policy and set `allowDowngrade` in the same update, then set it back:
 
 ```bash
 kubectl -n kafscale patch kafscalecluster kafscale --type merge \
@@ -617,13 +625,16 @@ Things to know before you rely on this:
 
 | Symptom | Check |
 | --- | --- |
+| `pq-strict` is set but weak clients still connect | The guard is off. Only guard on together with `pq-strict` rejects. Set `operator.proxyTLSFloorGuard.enabled=true` and check the log line `proxy TLS key exchange policy` for `rejecting=true` |
+| A TLS 1.2 client cannot connect | The Kafka listener requires TLS 1.3 in every mode. The client is listed with the reason `old_tls` |
 | The proxy pod exits at startup | Read its log. It refuses to start for an unknown profile (`cnsa2` is reserved and not accepted), for `requirePQ` or a profile with no `tlsSecretRef` certificate, and when the startup self-test cannot meet the policy, for example with `GODEBUG=tlsmlkem=0` |
 | `helm upgrade` fails when a policy is set | Apply the `KafscaleCluster` CRD first. The `ClusterProxyTLSFloor` CRD is installed by the hook Job, on Kubernetes 1.30 or later |
 | Every client is rejected after a stage | A client offers no accepted group. Read `rejected_total` and the `client_groups` field in the log. Go back one step, upgrade the client, then try again |
 | OpenSSL or kcat rejects the group name | The client's OpenSSL is older than 3.5. Check `openssl version` and `ldd "$(command -v kcat)"` |
-| Java clients cannot connect with `pq-strict` | JEP 527 lists hybrid groups only. Use `hybrid-cnsa` and set `jdk.tls.namedGroups` to `SecP384r1MLKEM1024` on a JDK with JEP 527, or use another client |
+| Java clients cannot connect with `pq-strict` | JEP 527 lists hybrid groups only. Stay on `hybrid-cnsa`, which accepts them and warns, or use another client |
 | `classical_cert` warnings | Expected. The certificates are classical |
 | A Helm downgrade is denied | The floor was not annotated first. See step 7 |
+| A KafscaleCluster downgrade is denied | Only a cluster administrator may lower the policy or set `allowDowngrade`, and the operator must have seen `allowDowngrade: false` first. See step 7 |
 
 ## Clean up
 
