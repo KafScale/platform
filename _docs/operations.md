@@ -94,7 +94,7 @@ the override returns that cluster to the operator default.
 | `operator.leaderKey` | Kubernetes leader election lock name. Use a DNS-1123 compatible name. |
 | `console.service.*` | Type/port used to expose the UI. Combine with `.console.ingress` to publish via an ingress controller. |
 | `console.auth.*` | Console login credentials. Set `console.auth.existingSecret` to a Secret with `username` and `password` keys, or set both `console.auth.username` and `console.auth.password`, to enable the UI. |
-| `console.enabled` | The console runs as its own service account with cluster-wide `get`/`list` on `kafscaleclusters.kafscale.io`, ClusterRoles and ClusterRoleBindings. Namespaced RoleBindings allow Pod listing, Deployment/ReplicaSet reads and Role/RoleBinding metadata reads in managed proxy namespaces; no Pod proxy access is granted (unless `rbac.create=false`, when an administrator must provision access). It uses them for the read-only Guard overview and never reads Secrets. See [Guard overview in the console](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md#guard-overview-in-the-console). |
+| `console.enabled` | The console runs as its own service account with cluster-wide `get`/`list` on `kafscaleclusters.kafscale.io`, ClusterRoles and ClusterRoleBindings. Namespaced RoleBindings allow Pod listing, Deployment/ReplicaSet reads and Role/RoleBinding metadata reads in managed proxy namespaces; no Pod proxy access is granted (unless `rbac.create=false`, when an administrator must provision access). It uses them for the read-only Guard overview and never reads Secrets. See [Guard overview in the console](/kafka-authentication/#guard-overview-in-the-console). |
 | `imagePullSecrets` | Provide if your container registry (e.g., GHCR) is private. |
 
 ## Post-install steps
@@ -161,7 +161,7 @@ add a persistent manifest. Requests for the restoring partition wait for complet
 
 ## Security & hardening
 
-- **RBAC**: The Helm chart gives the operator cluster-wide resource permissions to manage clusters across namespaces. With the console enabled it also grants cluster-wide account/binding provisioning and cleanup; see [Guard client access and custom RBAC](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md#guard-client-access-and-custom-rbac) for the exact scope, risks and administrator setup when `rbac.create=false`.
+- **RBAC**: The Helm chart gives the operator cluster-wide resource permissions to manage clusters across namespaces. With the console enabled it also grants cluster-wide account/binding provisioning and cleanup; see [Guard client access and custom RBAC](/kafka-authentication/#guard-client-access-and-custom-rbac) for the exact scope, risks and administrator setup when `rbac.create=false`.
 - **S3 credentials**: Credentials live in user-managed Kubernetes secrets. The operator never writes them to etcd. Snapshot jobs map `KAFSCALE_S3_ACCESS_KEY`/`KAFSCALE_S3_SECRET_KEY` into the AWS CLI env vars (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) automatically.
 - **Console auth**: The UI requires `KAFSCALE_UI_USERNAME` and `KAFSCALE_UI_PASSWORD`. There are no defaults; if unset, the login screen shows a warning and the API blocks access. In Helm, point `console.auth.existingSecret` at a Secret whose keys are `username` and `password`, or set `console.auth.username` and `console.auth.password` directly. For example:
 
@@ -180,7 +180,7 @@ helm upgrade --install kafscale deploy/helm/kafscale \
 
 Keep the other `--set` flags your install already uses, because an upgrade with only this flag resets them.
 
-- **TLS**: For Kafka clients, use the proxy mTLS listener (see [Kafka proxy authentication](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md)) or terminate TLS at a LoadBalancer (see [Proxy TLS via LoadBalancer](#proxy-tls-via-loadbalancer)). Brokers and the console have no TLS listener of their own; terminate TLS at your ingress or service mesh.
+- **TLS**: For Kafka clients, use the proxy mTLS listener (see [Kafka proxy authentication](/kafka-authentication/)) or terminate TLS at a LoadBalancer (see [Proxy TLS via LoadBalancer](#proxy-tls-via-loadbalancer)). Brokers and the console have no TLS listener of their own; terminate TLS at your ingress or service mesh.
 - **Admin APIs**: Create/Delete Topics are enabled by default. Set `KAFSCALE_ALLOW_ADMIN_APIS=false` on broker pods to disable them, and gate external access via mTLS, ingress auth, or network policies.
 - **Topic deletion**: DeleteTopics keeps the topic's data in S3.
   - Each broker drops its cached partition logs for the topic. A topic re-created with the same name starts empty at offset 0 under a new prefix.
@@ -202,7 +202,7 @@ Keep the other `--set` flags your install already uses, because an upgrade with 
   - Use `KAFSCALE_ACL_FAIL_OPEN=true` to allow traffic when the ACL config is missing/invalid (default is fail-closed).
   - **Authenticated proxy**: With `KAFSCALE_PROXY_IDENTITY_KEY_FILE` configured,
     the broker requires the proxy identity handshake and ignores legacy principal
-    sources. See [Kafka proxy authentication](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md).
+    sources. See [Kafka proxy authentication](/kafka-authentication/).
   - **Principal source**: Set `KAFSCALE_PRINCIPAL_SOURCE` to `client_id` (default), `remote_addr`, or `proxy_addr`. Use `proxy_addr` with `KAFSCALE_PROXY_PROTOCOL=true` to derive principals from a trusted TCP proxy (PROXY protocol v1/v2).
   - **Auth denials**: Broker logs emit a rate-limited `authorization denied` entry with principal/action/resource context.
   - **Trust boundary**: Only enable `proxy_addr`/PROXY protocol when brokers are reachable *only* through a trusted LB or sidecar that injects the header. Do not expose brokers directly, or clients can spoof identity.
@@ -231,7 +231,7 @@ The chart passes `configJson` and `configFile` to the operator as quoted strings
 ### Proxy TLS via LoadBalancer
 
 For per-client authentication and broker ACLs, use the native proxy mTLS listener
-with TLS passthrough. See [Kafka proxy authentication](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md).
+with TLS passthrough. See [Kafka proxy authentication](/kafka-authentication/).
 The external termination configuration below provides transport security but does
 not forward certificate identities.
 
@@ -650,7 +650,7 @@ When the KafScale operator manages etcd, each cluster pod runs ```restore init c
 
 - The snapshot download container pulls the latest `.db` snapshot from the configured bucket/prefix.
 - The restore container runs `etcdutl snapshot restore --bump-revision 1000000000 --mark-compacted` if the data directory is empty and a snapshot file is present. The bump keeps etcd revisions moving forward after the restore, and marking them compacted ends every watch that started before it.
-- If no snapshot is available, etcd starts with a clean data directory.
+- If a successful snapshot listing is empty, the init container checks the configured legacy location once, then starts etcd with a clean data directory when no snapshot is available. It does not sleep or repeat an empty listing. Failed listing commands retry up to 15 times with two seconds between attempts; malformed successful responses fail the init container instead of being treated as an empty bucket.
 
 The schema registry keeps its state in the same etcd.
 
@@ -1514,7 +1514,7 @@ spec:
 
 ## Upgrades & rollbacks
 
-- v2.3.0 does not enable security automatically. A plain `helm upgrade` from 2.2.0 makes the cluster 2.3.0 with its data, offsets and storage layout, and the guard stays off. Enabling the quantum guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs and the proxy TLS policy is enforced. Until then, or until you apply the CRDs by hand, the operator sets `KafscaleClusterCRDCurrent=False` with the reason `KafscaleClusterCRDOutdated` on every cluster, emits a Warning Event and logs a WARNING. That is expected. See [Upgrading from v2.2.0 to v2.3.0](https://github.com/KafScale/platform/blob/main/docs/upgrade/v2.2.0-to-v2.3.0.md).
+- v2.3.0 does not enable security automatically. A plain `helm upgrade` from 2.2.0 makes the cluster 2.3.0 with its data, offsets and storage layout, and the guard stays off. Enabling the quantum guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs and the proxy TLS policy is enforced. Until then, or until you apply the CRDs by hand, the operator sets `KafscaleClusterCRDCurrent=False` with the reason `KafscaleClusterCRDOutdated` on every cluster, emits a Warning Event and logs a WARNING. That is expected. See [Upgrading from v2.2.0 to v2.3.0](/upgrade-v2.2.0-to-v2.3.0/).
 
 - Use `helm upgrade --install` with the desired image tags. Each restarted broker releases its partition and group leases on shutdown and the other brokers take them over. The BrokerControl `DrainPartitions` RPC is not implemented.
 - Helm installs CRDs on the first installation but does not upgrade CRDs from
@@ -1531,7 +1531,7 @@ spec:
   Then run `helm upgrade --install` and reapply the cluster manifest with
   `kubectl apply --validate=strict -f cluster.yaml`. Fields submitted against an
   old schema may already have been pruned; upgrading the CRD does not restore
-  them. See [Kafka proxy authentication](https://github.com/KafScale/platform/blob/main/docs/kafka-authentication.md) for the full
+  them. See [Kafka proxy authentication](/kafka-authentication/) for the full
   configuration and rotation procedure.
 - Upgrading to a version with the consumer group index needs no manual step. Brokers on the old and new versions can run side by side: a group created or deleted by an old broker is fixed up by the next full scan, at most an hour later, and until then it is only swept late. Rolling back leaves the `/kafscale/consumer-groups/` keys in place, and older brokers ignore them.
 - Rollbacks can be performed with `helm rollback kafscale <REVISION>` which restores the previous deployment and service versions.  Brokers are stateless so the recovery window is short.
