@@ -226,7 +226,7 @@ What this does not cover:
 - Proxy-to-broker traffic stays plaintext inside the cluster, as described in [Trust boundary](#trust-boundary-and-what-is-not-covered).
 - The settings do not apply to SQL processor pgwire or kafsql-proxy TLS, the LFS backend TLS client, the console, the broker, etcd, the S3 clients or the iceberg processor. Those endpoints keep the Go default, which already prefers hybrid X25519MLKEM768, but `requirePQ` and the profiles do not apply to them.
 
-For the rollout sequence, see [Quantum resistance at the proxy](https://github.com/KafScale/platform/blob/main/docs/quantum-resistance.md).
+For the rollout sequence, see [Quantum resistance at the proxy](/quantum-resistant/).
 
 ### Settings
 
