@@ -372,7 +372,7 @@ Release date: 2026-11-20
 
 ## Upgrade notes
 
-The full guide is [upgrade and compatibility guide](/upgrade-compatibility/).
+The full guide is [upgrade guide](/upgrade/).
 It covers Go API migration, the deprecation policy, CRD rollout, persisted data,
 rollback limits and the tested compatibility scope. The points below are the
 ones most likely to affect you.
@@ -444,11 +444,11 @@ The main Helm chart is version `2.0.0`; processor charts are version `0.2.0`. Al
   CRDs with `kubectl apply` before upgrading the chart, because Helm does not
   upgrade `crds/`. Go code should import `api/v1`; `api/v1alpha1` still compiles
   and is deprecated. See
-  [CRD API version v1](/upgrade-compatibility/#crd-api-version-v1).
+  [CRD API version v1](/upgrade/v1-to-v2.0.1/#crd-api-version-v1).
 - `broker.CoordinatorConfig` and `broker.NewGroupCoordinator` are deprecated.
   Use `CoordinatorOptions` with `NewGroupCoordinatorWithOptions`. Both old APIs
   still work in this release and no removal version is set. See
-  [Go API migration](/upgrade-compatibility/#go-api-migration).
+  [Go API migration](/upgrade/compatibility-reference/#go-api-migration).
 - `KAFSCALE_OPERATOR_ETCD_DEFRAG_SCHEDULE` and
   `KAFSCALE_OPERATOR_ETCD_DEFRAG_ENABLED` remain deprecated aliases of
   `KAFSCALE_OPERATOR_ETCD_MAINTENANCE_SCHEDULE` and
