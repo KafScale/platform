@@ -80,6 +80,10 @@ spec:
               value: "{{ ternary "Always" "IfNotPresent" .Values.operator.brokerImage.useLatest }}"
             - name: LFS_PROXY_IMAGE
               value: "{{ .Values.operator.lfsProxyImage.repository }}:{{ ternary "latest" (default .Chart.AppVersion .Values.operator.lfsProxyImage.tag) .Values.operator.lfsProxyImage.useLatest }}"
+            - name: KAFSCALE_OPERATOR_PROXY_POD_POLICY
+              value: {{ include "kafscale.operatorProxyPodPolicyName" . | quote }}
+            - name: KAFSCALE_OPERATOR_RELEASE
+              value: {{ include "kafscale.operatorRelease" . | quote }}
 {{- if dig "proxyTLSFloorGuard" "enabled" false .Values.operator }}
             - name: KAFSCALE_PROXY_TLS_GUARD
               value: "true"
@@ -87,10 +91,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.serviceAccountName
-            - name: KAFSCALE_OPERATOR_PROXY_POD_POLICY
-              value: {{ include "kafscale.operatorProxyPodPolicyName" . | quote }}
-            - name: KAFSCALE_OPERATOR_RELEASE
-              value: {{ include "kafscale.operatorRelease" . | quote }}
             - name: KAFSCALE_PROXY_TRUSTED_SUBJECTS
               value: {{ join "," (append (dig "guard" "trustedSubjects" (list) .Values.proxy) (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.proxyFloorJobName" .))) | quote }}
             - name: KAFSCALE_PROXY_TLS_ALLOWED_IMAGES

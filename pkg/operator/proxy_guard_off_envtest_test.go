@@ -151,6 +151,21 @@ func TestProxyGuardOffRolloutAPI(t *testing.T) {
 	}
 	r.Client = operatorClient
 	t.Setenv(proxyTLSGuardEnv, "false")
+	t.Setenv(proxyOperatorReleaseEnv, "")
+	t.Setenv(proxyTLSPodPolicyEnv, "")
+	offOutput, err := exec.Command("helm", "template", "qa", chart, "--namespace", "default", "--set", "operator.proxyTLSFloorGuard.enabled=false", "--show-only", "templates/operator-deployment.yaml").CombinedOutput()
+	if err != nil {
+		t.Fatal(err, string(offOutput))
+	}
+	var offOperator appsv1.Deployment
+	if err := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(offOutput), 4096).Decode(&offOperator); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range offOperator.Spec.Template.Spec.Containers[0].Env {
+		if entry.Name == proxyOperatorReleaseEnv || entry.Name == proxyTLSPodPolicyEnv {
+			t.Setenv(entry.Name, entry.Value)
+		}
+	}
 	image := "ghcr.io/kafscale/kafscale-proxy:v2.3.1"
 	t.Setenv(proxyTLSAllowedImagesEnv, image)
 	cluster.Spec.LfsProxy.Image = image
