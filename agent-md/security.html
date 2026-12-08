@@ -259,6 +259,23 @@ analysis as quickly as possible after validation.
 We aim to resolve known vulnerabilities quickly. If a runtime vulnerability is
 fixed in a release, the associated CVE is documented in [`docs/releases/`](/releases/).
 
+## JavaScript LFS SDK `tar` dependency
+
+The JavaScript LFS SDK (`lfs-client-sdk/js`) depends on Confluent's
+`@confluentinc/kafka-javascript` client.
+
+- The client's installer, `@mapbox/node-pre-gyp`, uses `tar` only at install
+  time, to unpack Confluent's prebuilt native binary. KafScale does not use
+  `tar` at runtime.
+- `tar` 8 includes fixes for 15 advisories, but neither `@mapbox/node-pre-gyp`
+  (2.0.3 and 2.0.4-pre.0) nor the current Confluent client (1.11.1) supports
+  `tar` 8 yet.
+- KafScale pins `tar` to 7.5.24, the latest 7.x release, and will move to
+  `tar` 8 as soon as Confluent's client supports it.
+- `fast-xml-parser` is no longer a dependency: the `@aws-sdk/xml-builder`
+  pins were dropped, and xml-builder 3.972.43 no longer depends on it.
+- This is tracked in [#509](https://github.com/KafScale/platform/issues/509).
+
 ## Operator-managed workload security
 
 The operator runs broker, optional LFS proxy, and managed etcd containers, snapshot download/restore
