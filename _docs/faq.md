@@ -211,7 +211,7 @@ This architecture is ideal for AI/ML pipelines where you need to replay large vo
 
 ### Can I build custom processors?
 
-Yes. The `.kfs` segment format is documented, and processors coordinate via etcd for offset tracking. See [Building Processors](https://github.com/KafScale/platform/tree/main/addons/processors/skeleton) for the SDK and examples.
+Yes. The `.kfs` segment format is documented, and processors coordinate via etcd for offset tracking. See [Building Processors](https://github.com/KafScale/platform/tree/v2.3.0/addons/processors/skeleton) for the SDK and examples.
 
 ---
 
@@ -351,6 +351,10 @@ Yes, at the proxy. Clients present a certificate with a URI SAN, and `principals
 ### Does KafScale support authentication?
 
 Yes, with mTLS at the proxy. SASL is not supported, so set Kafka clients to `security.protocol=SSL` with a keystore and truststore. Without proxy mTLS, ACLs use `client.id` or network identity, which is not authentication.
+
+### Is KafScale quantum resistant?
+
+Not fully yet. Since v2.3.0 the proxy negotiates hybrid post-quantum key exchange with Go's crypto/tls, logs and counts what every client negotiated, and with the optional guard on and the `pq-strict` profile it rejects clients that do not offer ML-KEM-1024. This protects Kafka and LFS traffic from harvest now, decrypt later attacks. Certificates are still classical, and traffic inside the cluster is not encrypted yet. See [Is KafScale quantum resistant?](/quantum-resistant/) and the [how-to](/howto/quantum-ready-encryption/).
 
 ### Is data encrypted at rest?
 

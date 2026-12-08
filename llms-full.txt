@@ -104,6 +104,18 @@ Credentials and immutable data on R2: no long-lived R2 token can write without a
 
 Guide: https://kafscale.io/howto/cloudflare-r2/
 
+## Is KafScale quantum resistant?
+
+Not fully yet. Available in v2.3.0: the KafScale proxy negotiates hybrid post-quantum key exchange for Kafka and LFS HTTPS clients, using Go's crypto/tls, logs and counts what every client negotiated, and can require it. Only the operator guard on (KAFSCALE_PROXY_TLS_GUARD, from operator.proxyTLSFloorGuard.enabled) together with KAFSCALE_PROXY_TLS_PROFILE=pq-strict rejects clients, and pq-strict accepts only pure MLKEM1024 on TLS 1.3. KAFSCALE_PROXY_TLS_PROFILE=hybrid-cnsa (SecP384r1MLKEM1024, hybrid P-384 and ML-KEM-1024) is the observation stage: it accepts every client and warns with the client address. Without the guard, every profile and KAFSCALE_PROXY_TLS_REQUIRE_PQ only log. The value cnsa2 is reserved and rejected at startup, because Go fixes the TLS 1.3 cipher suites and cannot enforce AES-256. Helm values are proxy.tls.pq.requirePQ, profile and allowDowngrade, and the cluster resource uses spec.proxy.tls.pq. The proxy logs weak crypto (not_strict_ready, classical_kex, classical_cert, old_tls, weak_suite) and exports handshake, weak and rejected counters on the health port 9094 at /metrics. Policies are a floor: lowering one needs allowDowngrade, only a cluster administrator may do it on a KafscaleCluster with the guard on, and on standalone Helm installs a ClusterProxyTLSFloor object (kafscale.io/v1) annotated kafscale.io/pq-allow-downgrade first. The ClusterProxyTLSFloor CRD is installed by a Helm hook Job. The operator guard (operator.proxyTLSFloorGuard.enabled) is off by default; enabling it is a one-way move and needs Kubernetes 1.30 or later. Turning it off keeps the admission policies and TLS floors of an operator-managed proxy. Apply the KafscaleCluster CRD before helm upgrade on existing installs so spec.proxy.tls.pq is not dropped. It cannot stop a cluster administrator, and it fails closed. Not covered yet: certificates are classical (ECDSA or RSA), because Java clients cannot verify ML-DSA until JDK 28, and cert-manager ML-DSA is a pre-release behind a feature gate. Traffic from the proxy to brokers, etcd and the console is not encrypted yet. With the guard on and pq-strict, an invalid, expired or replaced-without-overlap certificate stops handshakes with no fallback, while data in S3 stays safe. Data at rest in S3 is encrypted with the S3 options you choose, and S3 and R2 accept hybrid ML-KEM but not SecP384r1MLKEM1024. Go 1.27 does support ML-DSA, so full post-quantum certificates are on the roadmap.
+
+Details: https://kafscale.io/quantum-resistant/
+
+## How do I run KafScale with quantum-ready encryption?
+
+Follow the how-to: create an ECDSA P-384 CA and server and client certificates with openssl (or a cert-manager self-signed Issuer), store them as Kubernetes Secrets, apply the KafscaleCluster CRD (the ClusterProxyTLSFloor CRD is installed by the hook Job), check weak-TLS logs and metrics on health port 9094 before raising a policy, install with the guard and proxy.tls.pq values in steps (watch first, hybrid-cnsa to observe, pq-strict to reject; Go 1.26+ clients offer hybrid-cnsa by default), verify with OpenSSL 3.5 s_client -groups MLKEM1024 and kcat ssl.curves.list, read the kafscale_proxy_tls_* metrics, rotate the CA with an overlap and renew early, and lower the TLS requirement with the two-step annotated downgrade. Enabling the guard is one way; turning it off leaves the extra security in place. Outputs in the guide were checked on the v2.3.0.
+
+Guide: https://kafscale.io/howto/quantum-ready-encryption/
+
 ## Commercial support
 
 Commercial support and an enterprise version of KafScale are available from Scalytics as Lascaris: https://www.scalytics.io/lascaris
@@ -119,12 +131,14 @@ Commercial support and an enterprise version of KafScale are available from Scal
 - Operations: https://kafscale.io/operations/
 - Schema Registry: https://kafscale.io/schema-registry/
 - mTLS authentication: https://kafscale.io/kafka-authentication/
+- Is KafScale quantum resistant?: https://kafscale.io/quantum-resistant/
 - Protocol compatibility: https://kafscale.io/protocol/
 - FAQ: https://kafscale.io/faq/
 - Release notes: https://kafscale.io/releases/ (latest: v2.2.0, https://kafscale.io/releases/v2.2.0/)
 - Local quick start: https://kafscale.io/local-quickstart/
 - Install the CLI: https://kafscale.io/cli-install/
 - Run KafScale on Cloudflare R2 (how-to): https://kafscale.io/howto/cloudflare-r2/
+- Run KafScale with quantum-ready encryption (how-to): https://kafscale.io/howto/quantum-ready-encryption/
 - Kafka tools (Kafka CLI, kcat, Kpow): https://kafscale.io/kafka-tools/
 - Kafka CLI with KafScale: https://kafscale.io/kafka-tools/kafka-cli/
 - kcat with KafScale: https://kafscale.io/kafka-tools/kcat/

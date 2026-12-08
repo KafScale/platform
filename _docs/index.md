@@ -35,6 +35,7 @@ KafScale keeps brokers stateless and moves processing into add-on services, so y
 - [Operations](/operations/)
 - [Security](/security/)
 - [mTLS authentication](/kafka-authentication/)
+- [Is KafScale quantum resistant?](/quantum-resistant/)
 - [Latency and batching](/latency/)
 - [Metrics](/metrics/)
 - [Grafana](/grafana/)
@@ -44,6 +45,7 @@ KafScale keeps brokers stateless and moves processing into add-on services, so y
 ## How-to
 
 - [Cloudflare R2](/howto/cloudflare-r2/): 10 GB of storage free each month and no egress fees
+- [Quantum-ready encryption](/howto/quantum-ready-encryption/): hybrid post-quantum TLS on the proxy, step by step
 - [Migrate from WarpStream](/migrate-from-warpstream/)
 - [Bento](/bento/)
 
