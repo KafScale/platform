@@ -56,7 +56,7 @@ class SiteSyncTest(unittest.TestCase):
         actual = MODULE.rewrite_links('docs/local-quickstart.md', text)
         self.assertIn('[S3](/s3-connection/#native-cli)', actual)
         self.assertIn('```md\n[S3](s3-connection.md)\n```', actual)
-        self.assertIn('[API](https://github.com/KafScale/platform/blob/main/api/README.md)', actual)
+        self.assertIn('[API](https://github.com/KafScale/platform/blob/v2.3.0/api/README.md)', actual)
 
     def test_links_follow_site_permalinks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -95,10 +95,10 @@ class SiteSyncTest(unittest.TestCase):
             MODULE.sync(ROOT, site)
             authentication = (site / "_docs/kafka-authentication.md").read_text()
             self.assertIn('](/upgrade-v2.2.0-to-v2.3.0/#stage-b-enable-the-guard-optional-one-way)', authentication)
-            self.assertIn('](https://github.com/KafScale/platform/blob/main/docs/quantum-resistance.md)', authentication)
+            self.assertIn('](https://github.com/KafScale/platform/blob/v2.3.0/docs/quantum-resistance.md)', authentication)
             upgrade = (site / "_docs/upgrade-v2.2.0-to-v2.3.0.md").read_text()
-            self.assertIn('](https://github.com/KafScale/platform/blob/main/docs/upgrade/README.md)', upgrade)
-            self.assertIn('](https://github.com/KafScale/platform/blob/main/docs/upgrade/storage-layout.md)', upgrade)
+            self.assertIn('](https://github.com/KafScale/platform/blob/v2.3.0/docs/upgrade/README.md)', upgrade)
+            self.assertIn('](https://github.com/KafScale/platform/blob/v2.3.0/docs/upgrade/storage-layout.md)', upgrade)
 
     def test_symlink_destination_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

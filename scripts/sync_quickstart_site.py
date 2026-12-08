@@ -83,7 +83,7 @@ def rewrite_links(source, text, links=None):
         if path in links:
             url = links[path]
         else:
-            url = "https://github.com/KafScale/platform/blob/main/" + path
+            url = "https://github.com/KafScale/platform/blob/v2.3.0/" + path
         if target.query:
             url += "?" + target.query
         if target.fragment:
