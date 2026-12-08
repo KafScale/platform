@@ -63,7 +63,7 @@ kcat -C -b 127.0.0.1:9093 -t quickstart -o beginning -c 1 -e
 
 Open the console at [http://127.0.0.1:3080/ui/](http://127.0.0.1:3080/ui/), user
 `kafscaleadmin`, password `kafscale`. The first start builds the local MinIO test
-fixture inside Docker and can take several minutes. Default images are `v2.2.0`. `v2.1.0` is the first release with idempotent producer support (#28).
+fixture inside Docker and can take several minutes. Default images are `v2.3.0`. `v2.1.0` is the first release with idempotent producer support (#28).
 
 [Local guide](docs/local-quickstart.md) · [Connect your S3](docs/s3-connection.md) ·
 [Install the CLI](docs/cli-install.md) · [Kubernetes and Helm](docs/quickstart.md)
