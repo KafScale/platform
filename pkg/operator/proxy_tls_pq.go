@@ -503,20 +503,61 @@ func operatorReleaseFloor(floor *unstructured.Unstructured) bool {
 	return floor.GetLabels()[proxyOperatorReleaseLabel] == release
 }
 
-func (r *ClusterReconciler) downgradeState(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (armed, pending bool, err error) {
+func (r *ClusterReconciler) downgradeState(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (armed, pending, guarded bool, err error) {
+	guarded = proxyTLSGuardEnabled()
 	floors, err := r.proxyTLSConsentFloors(ctx, cluster)
 	if err != nil {
-		return false, false, err
+		return false, false, guarded, err
+	}
+	guarded, err = r.proxyTLSConsentGuarded(ctx, cluster, floors)
+	if err != nil {
+		return false, false, guarded, err
 	}
 	for _, floor := range floors {
 		armed = armed || floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] == "true"
 		pending = pending || floor.GetAnnotations()[proxyTLSDowngradePendingAnnotation] == "true"
 	}
-	return armed, pending, nil
+	return armed, pending, guarded, nil
+}
+
+func (r *ClusterReconciler) proxyTLSConsentGuarded(ctx context.Context, cluster *kafscalev1.KafscaleCluster, floors []*unstructured.Unstructured) (bool, error) {
+	if proxyTLSGuardEnabled() {
+		return true, nil
+	}
+	strict := false
+	for _, floor := range floors {
+		if strictProxyTLSFloor(floor) {
+			strict = true
+			if floor.GetAnnotations()[proxyTLSGuardAnnotation] != "false" {
+				return true, nil
+			}
+		}
+	}
+	all, err := r.clusterFloors(ctx, cluster)
+	if err != nil {
+		return false, err
+	}
+	for _, floor := range all {
+		if operatorReleaseFloor(floor) && strictProxyTLSFloor(floor) {
+			strict = true
+			if floor.GetAnnotations()[proxyTLSGuardAnnotation] != "false" {
+				return true, nil
+			}
+		}
+	}
+	if strict {
+		return r.retainedProxyTLSPodPolicy(ctx)
+	}
+	return false, nil
+}
+
+func strictProxyTLSFloor(floor *unstructured.Unstructured) bool {
+	profile, _, _ := unstructured.NestedString(floor.Object, "spec", "profile")
+	return profile == authn.TLSProfileStrict
 }
 
 func (r *ClusterReconciler) downgradeArmed(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (bool, error) {
-	armed, _, err := r.downgradeState(ctx, cluster)
+	armed, _, _, err := r.downgradeState(ctx, cluster)
 	return armed, err
 }
 
@@ -525,11 +566,15 @@ func (r *ClusterReconciler) prepareProxyTLSConsent(ctx context.Context, cluster 
 	if err != nil {
 		return err
 	}
+	guarded, err := r.proxyTLSConsentGuarded(ctx, cluster, floors)
+	if err != nil {
+		return err
+	}
 	for _, floor := range floors {
 		armed := floor.GetAnnotations()[proxyTLSDowngradeArmedAnnotation] == "true"
-		_, distrusted := downgradeDistrust(cluster)
-		armNext := proxyTLSGuardEnabled() && (!cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || armed && !distrusted)
-		pending := downgradeTrustedWith(cluster, armed) && proxyTLSGuardEnabled()
+		_, distrusted := downgradeDistrust(cluster, guarded)
+		armNext := guarded && (!cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || armed && !distrusted)
+		pending := downgradeTrustedWith(cluster, armed, guarded) && guarded
 		desired := floor.DeepCopy()
 		markDowngradeState(desired, armNext, pending)
 		if !equality.Semantic.DeepEqual(floor.Object, desired.Object) {
@@ -586,17 +631,20 @@ func (r *ClusterReconciler) finishProxyTLSDowngrade(ctx context.Context, cluster
 	return nil
 }
 
-func downgradeTrustedWith(cluster *kafscalev1.KafscaleCluster, armed bool) bool {
-	_, distrusted := downgradeDistrust(cluster)
-	return cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && (!proxyTLSGuardEnabled() || !distrusted && armed)
+func downgradeTrustedWith(cluster *kafscalev1.KafscaleCluster, armed, guarded bool) bool {
+	_, distrusted := downgradeDistrust(cluster, guarded)
+	return cluster.Spec.Proxy.TLS.PQ.AllowDowngrade && (!guarded || !distrusted && armed)
 }
 
 func (r *ClusterReconciler) downgradeTrusted(ctx context.Context, cluster *kafscalev1.KafscaleCluster) (bool, error) {
 	if !cluster.Spec.Proxy.TLS.PQ.AllowDowngrade {
 		return false, nil
 	}
-	armed, err := r.downgradeArmed(ctx, cluster)
-	return downgradeTrustedWith(cluster, armed || cluster.DeletionTimestamp != nil), err
+	armed, _, guarded, err := r.downgradeState(ctx, cluster)
+	if err != nil {
+		return false, err
+	}
+	return downgradeTrustedWith(cluster, armed || cluster.DeletionTimestamp != nil, guarded), nil
 }
 
 func (r *ClusterReconciler) resolveProxyTLSPolicy(ctx context.Context, cluster *kafscalev1.KafscaleCluster, liveEnv []corev1.EnvVar, liveAnn string, trusted bool) (authn.PQPolicy, bool, bool, error) {
@@ -682,7 +730,7 @@ func (r *ClusterReconciler) setProxyTLSDowngradeCondition(cluster *kafscalev1.Ka
 
 func heldDowngradeMessage(cluster *kafscalev1.KafscaleCluster, applied authn.PQPolicy, appliedImage string) string {
 	head := heldProxyTLSChanges(cluster, applied, appliedImage)
-	if reason, distrusted := downgradeDistrust(cluster); distrusted {
+	if reason, distrusted := downgradeDistrust(cluster, true); distrusted {
 		return fmt.Sprintf("%s: %s is not True (%s). Set allowDowngrade to false, then set it to true again", head, brokerNamespaceCondition, reason)
 	}
 	return fmt.Sprintf("%s: allowDowngrade has not been seen false since this was held. Set allowDowngrade to false, then set it to true again", head)
@@ -747,11 +795,11 @@ func (r *ClusterReconciler) loadLiveProxyTLS(ctx context.Context, deploy *appsv1
 }
 
 func (r *ClusterReconciler) settleProxyTLS(ctx context.Context, cluster *kafscalev1.KafscaleCluster, liveEnv []corev1.EnvVar, liveAnn string) (proxyTLSDecision, error) {
-	armed, _, err := r.downgradeState(ctx, cluster)
+	armed, _, guarded, err := r.downgradeState(ctx, cluster)
 	if err != nil {
 		return proxyTLSDecision{}, err
 	}
-	trusted := downgradeTrustedWith(cluster, armed)
+	trusted := downgradeTrustedWith(cluster, armed, guarded)
 	applied, blocked, _, err := r.resolveProxyTLSPolicy(ctx, cluster, liveEnv, liveAnn, trusted)
 	if err != nil {
 		return proxyTLSDecision{}, err
@@ -776,9 +824,10 @@ func (r *ClusterReconciler) settleProxyTLS(ctx context.Context, cluster *kafscal
 			decision.imageBlocked = true
 		}
 	}
-	_, distrusted := downgradeDistrust(cluster)
-	armNext := proxyTLSGuardEnabled() && (!cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || armed && !distrusted)
-	pending := trusted && proxyTLSGuardEnabled()
+	guarded = guarded || decision.guard
+	_, distrusted := downgradeDistrust(cluster, guarded)
+	armNext := guarded && (!cluster.Spec.Proxy.TLS.PQ.AllowDowngrade || armed && !distrusted)
+	pending := trusted && guarded
 	if err := r.applyProxyTLSFloorState(ctx, cluster, applied, decision.image, armNext, pending, decision.guard); err != nil {
 		return proxyTLSDecision{}, err
 	}
@@ -802,6 +851,10 @@ func (r *ClusterReconciler) retainedProxyTLSGuard(ctx context.Context, cluster *
 			return true, nil
 		}
 	}
+	return r.retainedProxyTLSPodPolicy(ctx)
+}
+
+func (r *ClusterReconciler) retainedProxyTLSPodPolicy(ctx context.Context) (bool, error) {
 	name := strings.TrimSpace(os.Getenv(proxyTLSPodPolicyEnv))
 	if name == "" {
 		return false, nil
@@ -809,7 +862,7 @@ func (r *ClusterReconciler) retainedProxyTLSGuard(ctx context.Context, cluster *
 	policy := &unstructured.Unstructured{}
 	policy.SetAPIVersion("admissionregistration.k8s.io/v1")
 	policy.SetKind("ValidatingAdmissionPolicy")
-	err = r.Client.Get(ctx, client.ObjectKey{Name: name}, policy)
+	err := r.Client.Get(ctx, client.ObjectKey{Name: name}, policy)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return false, nil
 	}

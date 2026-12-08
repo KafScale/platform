@@ -234,7 +234,7 @@ func TestRetainedGuardReadFailuresPreventUnsafeWrites(t *testing.T) {
 	c, _, r := plainReconciler(t, cluster, &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 		if list.GetObjectKind().GroupVersionKind() == proxyTLSFloorListGVK {
 			calls++
-			if calls == 3 {
+			if calls == 4 {
 				return boom
 			}
 		}

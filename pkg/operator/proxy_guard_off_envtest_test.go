@@ -31,6 +31,7 @@ import (
 	"github.com/KafScale/platform/v2/pkg/authn"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -193,6 +194,38 @@ func TestProxyGuardOffRolloutAPI(t *testing.T) {
 	freshPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: "fresh-px", Labels: freshDeployment.Spec.Template.Labels}, Spec: *freshDeployment.Spec.Template.Spec.DeepCopy()}
 	if err := c.Create(ctx, freshPod); err != nil {
 		t.Fatal("retained policy denied the first Pod of a new strict cluster", err)
+	}
+
+	for _, obj := range []client.Object{
+		&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "cluster-owner", Namespace: "tenant"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"kafscale.io"}, Resources: []string{"kafscaleclusters"}, Verbs: []string{"get", "update"}}}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "cluster-owner", Namespace: "tenant"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "cluster-owner"}, Subjects: []rbacv1.Subject{{Kind: "User", APIGroup: rbacv1.GroupName, Name: "tenant-owner"}}},
+	} {
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tenantConfig := rest.CopyConfig(cfg)
+	tenantConfig.Impersonate = rest.ImpersonationConfig{UserName: "tenant-owner", Groups: []string{"system:authenticated"}}
+	tenant, err := client.New(tenantConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		err := tenant.Get(ctx, client.ObjectKeyFromObject(fresh), fresh)
+		if apierrors.IsForbidden(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fresh.Spec.Proxy.TLS.PQ.Profile = "hybrid-cnsa"
+	fresh.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	if err := tenant.Update(ctx, fresh); err == nil || !strings.Contains(err.Error(), "only a cluster admin may lower spec.proxy.tls.pq") {
+		t.Fatal("tenant could lower a retained strict policy with Guard off", err)
+	}
+	if floorPolicy(t, c, fresh).Profile != authn.TLSProfileStrict {
+		t.Fatal("tenant downgrade changed the retained floor")
 	}
 
 }
