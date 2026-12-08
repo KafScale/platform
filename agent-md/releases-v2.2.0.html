@@ -136,8 +136,6 @@ Read the [upgrade notes](#upgrading-from-v210-to-v220) before you install. The i
 
 ## Upgrading from v2.1.0 to v2.2.0
 
-Checked against the `v2.2.0` tag (`main` at `fc9ed22`): `pkg/operator/etcd_resources.go`, the Helm charts, and the [upgrade and compatibility guide](/upgrade-compatibility/).
-
 Upgrade the operator, then every broker and every proxy, before you rely on the new admin APIs through the proxy. CreateTopics v7 and IncrementalAlterConfigs are advertised by the proxy only when every backend supports them. A mixed cluster stays on the older version.
 
 Take a manual etcd snapshot on v2.1.0 before you start, and copy it to the new location as described below. The upgrade changes the snapshot settings, so operator-managed etcd pods restart. With persistent etcd storage they keep their data. With in-memory etcd (`operator.etcdStorageMemory`) they restore from S3.
@@ -176,11 +174,11 @@ The same applies to any other prefix you had set.
 
 #### The restore fallback, and when it does not run
 
-For this release only, when `operator.etcdSnapshot.bucket` is not set and the new prefix has no `YYYYmmddHHMMSS.db` key, the etcd restore init container falls back to the old default bucket `kafscale-etcd-<namespace>-<cluster>`. That path is `legacySnapshotLocation` in `pkg/operator/etcd_resources.go`, called from the restore init container at line 273.
+In this release and in v2.3.0, when `operator.etcdSnapshot.bucket` is not set and the new prefix has no `YYYYmmddHHMMSS.db` key, the etcd restore init container falls back to the old default bucket `kafscale-etcd-<namespace>-<cluster>`.
 
 The fallback prefix is `etcd-snapshots`, or the value of `KAFSCALE_OPERATOR_ETCD_SNAPSHOT_PREFIX` if that env is still set. It does not append `<namespace>/<cluster>`. It only takes keys named `YYYYmmddHHMMSS.db` directly under that prefix whose last modified time is within the last 7 days. The credentials in `spec.s3.credentialsSecretRef` need `s3:ListBucket` and `s3:GetObject` on that old bucket. If the old location cannot be read, the pod starts without a restore, as before.
 
-There is no fallback when `operator.etcdSnapshot.bucket` is set, because that bucket can be shared and a flat prefix does not say which cluster a snapshot belongs to. The next release drops the fallback. Do not rely on it.
+There is no fallback when `operator.etcdSnapshot.bucket` is set, because that bucket can be shared and a flat prefix does not say which cluster a snapshot belongs to. The fallback is not permanent. Do not rely on it. It is still in v2.3.0 and v2.4 removes it.
 
 #### Steps: default v2.1.0 location, move to the new default
 
