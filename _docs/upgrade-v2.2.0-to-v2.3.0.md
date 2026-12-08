@@ -25,7 +25,7 @@ limitations under the License.
 
 # Upgrading from v2.2.0 to v2.3.0
 
-This guide moves a v2.2.0 cluster to v2.3.0. v2.3.0 is to be tagged, so the commands below name the tag you will check out once it exists. Back to the [upgrade guide](https://github.com/KafScale/platform/blob/main/docs/upgrade/README.md).
+This guide moves a v2.2.0 cluster to v2.3.0. Back to the [upgrade guide](https://github.com/KafScale/platform/blob/main/docs/upgrade/README.md).
 
 **v2.3.0 does not enable security automatically.**
 
@@ -46,7 +46,7 @@ The upgrade has two stages:
 
 Stage A:
 
-- **Broker shutdown:** brokers flush buffered records, including an acks=0 tail, on `KAFSCALE_FLUSH_INTERVAL_MS` and before a handover, then release their leases on shutdown. The operator sets the broker termination grace period to 60 seconds (`operator.brokerTerminationGracePeriodSeconds`). The upgrade restarts brokers once, one at a time. See [Produce and Fetch responses](https://github.com/KafScale/platform/blob/main/docs/protocol.md#produce-and-fetch-responses).
+- **Broker shutdown:** brokers flush buffered records, including an acks=0 tail, on `KAFSCALE_FLUSH_INTERVAL_MS` and before a handover, then release their leases on shutdown. The operator sets the broker termination grace period to 60 seconds (`operator.brokerTerminationGracePeriodSeconds`). The upgrade restarts brokers once, one at a time. See [Produce and Fetch responses](/protocol/#produce-and-fetch-responses).
 - **CRD:** the `KafscaleCluster` CRD gains `spec.proxy.tls.pq` and `spec.lfsProxy.namespace`. Helm does not upgrade the `crds/` directory, so after Stage A the cluster still serves the 2.2.0 schema and the API server drops these fields. Nothing uses them while the guard is off. The guard hook in Stage B applies the new CRDs. To set the fields without the guard, apply the CRDs by hand (Stage A step 3).
 - **Operator CRD condition:** the operator compares the served `KafscaleCluster` CRD with the schema it was built with and sets the condition `KafscaleClusterCRDCurrent` on every cluster. With the 2.2.0 CRD it is False with the reason `KafscaleClusterCRDOutdated` and names the missing fields, and the operator emits a Warning Event and logs an INFO line prefixed with `WARNING:`, also at start. This is expected after Stage A. `Ready` does not change. The operator ClusterRole gains `get` on the `kafscaleclusters.kafscale.io` CRD.
 - **Chart defaults:** the chart installs no admission policy, no floor and no hook Job. The operator ClusterRole gains access to `clusterproxytlsfloors`, which is harmless while the guard is off.
