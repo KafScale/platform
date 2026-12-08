@@ -40,6 +40,12 @@ class SiteSyncTest(unittest.TestCase):
             self.assertIn('permalink: /local-quickstart/', local)
             self.assertIn('](/quickstart/)', local)
             self.assertIn('](/s3-connection/)', local)
+            authentication = (site / "_docs/kafka-authentication.md").read_text()
+            self.assertIn('TLS policy retained (blue)', authentication)
+            self.assertIn('](/upgrade-v2.2.0-to-v2.3.0/#stage-b-enable-the-guard-optional-one-way)', authentication)
+            upgrade = (site / "_docs/upgrade-v2.2.0-to-v2.3.0.md").read_text()
+            self.assertIn('For operator-managed proxies', upgrade)
+            self.assertIn('](/kafka-authentication/#post-quantum-key-exchange)', upgrade)
             before = {str(p.relative_to(site)): p.read_bytes() for p in site.rglob('*.md')}
             MODULE.sync(ROOT, site)
             after = {str(p.relative_to(site)): p.read_bytes() for p in site.rglob('*.md')}

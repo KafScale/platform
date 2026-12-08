@@ -343,9 +343,9 @@ function links(node) {
 }
 
 function guardState(state, overrides = {}) {
-  const headlines = { off: 'Not quantum protected', protected: 'Protected', on_no_policy: 'On, no policy', degraded: 'Degraded', at_risk: 'At risk', no_cluster: 'No cluster found' };
+  const headlines = { off: 'Guard setting off', retained_policy: 'TLS policy retained', protected: 'Protected', on_no_policy: 'On, no policy', degraded: 'Degraded', at_risk: 'At risk', no_cluster: 'No cluster found' };
   return {
-    available: true, guard_enabled: state !== 'off', state, headline: headlines[state], summary: `summary of ${state}`,
+    available: true, guard_enabled: state !== 'off' && state !== 'retained_policy', state, headline: headlines[state], summary: `summary of ${state}`,
     since: hoursAgo(3), docs_url: 'https://github.com/KafScale/platform/blob/main/docs/x.md#fix', clusters: [], ...overrides,
   };
 }
@@ -362,7 +362,7 @@ test('the guard duration reads in plain words', () => {
   assert.match(context.formatGuardDuration(new Date(Date.now() - 7200 * 1000).toISOString()), /^2 hours$/);
 });
 
-for (const [state, fix] of [['off', 'Upgrade guide'], ['on_no_policy', 'Upgrade guide'], ['degraded', 'How to fix'], ['at_risk', 'How to fix'], ['protected', null], ['no_cluster', null]]) {
+for (const [state, fix] of [['off', 'Upgrade guide'], ['retained_policy', 'Upgrade guide'], ['on_no_policy', 'Upgrade guide'], ['degraded', 'How to fix'], ['at_risk', 'How to fix'], ['protected', null], ['no_cluster', null]]) {
   test(`the ${state} card shows its headline, how long it lasted and the right links`, () => {
     const page = app(() => status(false));
     const card = page.get('card');
@@ -472,18 +472,18 @@ test('the Guard tab lists every cluster with its checks', () => {
 test('the Guard tab says when the guard is off, empty, loading or unavailable', () => {
   const page = app(() => status(false));
   const overview = page.get('guard-overview');
-  const off = { namespace: 'tenant', name: 'demo', state: 'off', headline: 'Not quantum protected', summary: 'not enabled', docs_url: 'https://github.com/KafScale/platform/blob/main/docs/upgrade.md', policy: {}, checks: [] };
+  const off = { namespace: 'tenant', name: 'demo', state: 'off', headline: 'Guard setting off', summary: 'not enabled', docs_url: 'https://github.com/KafScale/platform/blob/main/docs/upgrade.md', policy: {}, checks: [] };
   page.context.renderGuardOverview(guardState('off', { clusters: [off] }));
-  assert.ok(texts(overview).includes('Guard is not enabled.'));
+  assert.ok(texts(overview).includes('Guard setting is off. Retained policies may still apply.'));
   assert.ok(texts(overview).includes('tenant/demo'));
   assert.deepEqual(links(overview).map(link => link.textContent), ['Upgrade guide', 'Upgrade guide']);
   assert.ok(!texts(overview).includes('Check'));
   page.context.renderGuardOverview(guardState('off', { clusters: [], docs_url: '' }));
-  assert.ok(texts(overview).includes('Guard is not enabled.'));
+  assert.ok(texts(overview).includes('Guard setting is off. Retained policies may still apply.'));
   assert.ok(texts(overview).includes('No KafscaleCluster was found.'));
   assert.equal(links(overview).length, 0);
   page.context.renderGuardOverview(guardState('no_cluster', { clusters: [], docs_url: '', summary: 'No KafscaleCluster was found.' }));
-  assert.ok(!texts(overview).includes('Guard is not enabled.'));
+  assert.ok(!texts(overview).includes('Guard setting is off. Retained policies may still apply.'));
   assert.ok(texts(overview).includes('No KafscaleCluster was found.'));
   assert.equal(links(overview).length, 0);
   page.context.renderGuardOverview(null);
@@ -673,4 +673,12 @@ test('Guard exposes shared placement and its exception before operator condition
     page.context.renderGuardOverview(guardState(state, { clusters: [cluster] }));
     assert.ok(!texts(page.get('guard-overview')).some(value => value.includes('allowSharedNamespace=true')));
   }
+});
+
+test('retained TLS clusters omit an empty check table', () => {
+  const page = app(() => status(false));
+  const cluster = { namespace: 'tenant', name: 'demo', state: 'retained_policy', headline: 'TLS policy retained', summary: 'Retained enforcement', policy: {}, checks: [] };
+  page.context.renderGuardOverview(guardState('retained_policy', { clusters: [cluster] }));
+  assert.ok(texts(page.get('guard-overview')).includes('TLS policy retained'));
+  assert.ok(!texts(page.get('guard-overview')).includes('Check'));
 });

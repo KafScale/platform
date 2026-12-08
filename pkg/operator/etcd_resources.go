@@ -339,6 +339,7 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				"LATEST=\"\"\n" +
 				"attempt=0\n" +
 				"while [ $attempt -lt 15 ]; do\n" +
+				"  attempt=$((attempt+1))\n" +
 				"  LATEST=\"\"\n" +
 				"  if LISTING=$(timeout 120 aws $ENDPOINT_OPT $AWS_TIMEOUT_OPT s3api list-objects-v2 --bucket \"$SNAPSHOT_BUCKET\" --prefix \"$PREFIX\" --delimiter / --query 'Contents[].[Key, LastModified]' --output json); then\n" +
 				"    if LATEST=$(printf '%s' \"$LISTING\" | python -c '" + snapshotPickScript + "' \"$PREFIX\" 0); then\n" +
@@ -349,15 +350,11 @@ func reconcileEtcdStatefulSet(ctx context.Context, c client.Client, scheme *runt
 				"      LATEST=\"\"\n" +
 				"      echo \"invalid snapshot listing in $BASE\" >&2\n" +
 				"    fi\n" +
-				"  else\n" +
-				"    echo \"snapshot listing failed in $BASE; retrying\" >&2\n" +
-				"  fi\n" +
-				"  if [ -n \"$LATEST\" ]; then\n" +
 				"    break\n" +
+				"  else\n" +
+				"    echo \"snapshot listing failed in $BASE (attempt $attempt/15)\" >&2\n" +
 				"  fi\n" +
-				"  attempt=$((attempt+1))\n" +
-				"  echo \"no snapshot found in $BASE (attempt $attempt)\"\n" +
-				"  sleep 2\n" +
+				"  if [ $attempt -lt 15 ]; then sleep 2; fi\n" +
 				"done\n" +
 				"if [ $DECODE_FAILED -ne 0 ]; then\n" +
 				"  echo \"could not decode snapshot listing in $BASE\" >&2\n" +

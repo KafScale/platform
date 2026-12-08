@@ -195,7 +195,7 @@ func TestProxyTLSConsentReadErrorsPreserveAuthorization(t *testing.T) {
 				cluster, ns := gateCluster("px")
 				cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
 				c, _, r := plainReconciler(t, cluster, nil, ns)
-				if err := r.applyProxyTLSFloorState(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, true, true); err != nil {
+				if err := r.applyProxyTLSFloorState(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, true, true, true); err != nil {
 					t.Fatal(err)
 				}
 				floor, err := r.loadProxyTLSFloor(ctx, cluster)

@@ -303,15 +303,15 @@ func TestDowngradeDistrustAndKeyHistoryKept(t *testing.T) {
 	cluster := dedicated("demo", "tenant", "px")
 	cluster.Status.Conditions = []metav1.Condition{{Type: brokerNamespaceCondition, Status: metav1.ConditionFalse, Reason: brokerKeyRotationReason}}
 	t.Setenv(proxyTLSGuardEnv, "false")
-	if _, distrusted := downgradeDistrust(cluster); distrusted {
+	if _, distrusted := downgradeDistrust(cluster, proxyTLSGuardEnabled()); distrusted {
 		t.Fatal("without the guard nothing is held")
 	}
 	t.Setenv(proxyTLSGuardEnv, "true")
-	if reason, distrusted := downgradeDistrust(cluster); !distrusted || reason != brokerKeyRotationReason {
+	if reason, distrusted := downgradeDistrust(cluster, proxyTLSGuardEnabled()); !distrusted || reason != brokerKeyRotationReason {
 		t.Fatal(reason)
 	}
 	cluster.Status.Conditions[0].Status = metav1.ConditionTrue
-	if _, distrusted := downgradeDistrust(cluster); distrusted {
+	if _, distrusted := downgradeDistrust(cluster, proxyTLSGuardEnabled()); distrusted {
 		t.Fatal("an isolated cluster is trusted")
 	}
 	c, _, _ := plainReconciler(t, cluster, failOn(errors.New("boom"), "get", "Secret"))
@@ -440,8 +440,8 @@ func TestDowngradeTrustNeedsAnArmedFloor(t *testing.T) {
 		t.Fatal("an admitted delete of the cluster removes its floors")
 	}
 	t.Setenv(proxyTLSGuardEnv, "false")
-	if !downgradeTrustedWith(cluster, false) {
-		t.Fatal("with the guard off allowDowngrade alone decides")
+	if !downgradeTrustedWith(cluster, false, false) {
+		t.Fatal("without a guarded floor allowDowngrade alone decides")
 	}
 	t.Setenv(proxyTLSGuardEnv, "true")
 	other := newProxyTLSFloorIn("old", cluster)
@@ -679,5 +679,139 @@ func TestHeldProxyTLSMessagesStayShort(t *testing.T) {
 	}
 	if shortenHeldValue("short") != "short" {
 		t.Fatal("a short value is left alone")
+	}
+}
+
+func TestRetainedStrictFloorRequiresArmedConsentWithGuardOff(t *testing.T) {
+	ctx := context.Background()
+	for _, marker := range []string{"true", ""} {
+		t.Run("guard-marker="+marker, func(t *testing.T) {
+			t.Setenv(proxyTLSGuardEnv, "true")
+			cluster := dedicated("retained", "tenant", "px")
+			c, _, r := plainReconciler(t, cluster, nil)
+			if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage, false); err != nil {
+				t.Fatal(err)
+			}
+			floor := liveFloor(t, c, cluster)
+			if marker == "" {
+				annotations := floor.GetAnnotations()
+				delete(annotations, proxyTLSGuardAnnotation)
+				floor.SetAnnotations(annotations)
+				if err := c.Update(ctx, floor); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv(proxyTLSGuardEnv, "false")
+			cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileHybridCNSA
+			cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+			for range 2 {
+				if err := r.prepareProxyTLSConsent(ctx, cluster); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+					t.Fatal(err)
+				}
+				if floorPolicy(t, c, cluster).Profile != authn.TLSProfileStrict {
+					t.Fatal("an unarmed edit lowered the retained strict floor")
+				}
+				if trusted, err := r.downgradeTrusted(ctx, cluster); err != nil || trusted {
+					t.Fatal("guard off bypassed armed consent", trusted, err)
+				}
+			}
+			cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = false
+			if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+				t.Fatal(err)
+			}
+			if armed, err := r.downgradeArmed(ctx, cluster); err != nil || !armed {
+				t.Fatal("retained consent was not armed", armed, err)
+			}
+			cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+			if err := r.reconcileLfsProxyDeployment(ctx, cluster, nil); err != nil {
+				t.Fatal(err)
+			}
+			if floorPolicy(t, c, cluster).Profile != authn.TLSProfileHybridCNSA {
+				t.Fatal("armed approval did not lower the floor")
+			}
+			if err := r.finishProxyTLSDowngrade(ctx, cluster); err != nil {
+				t.Fatal(err)
+			}
+			armed, pending, _, err := r.downgradeState(ctx, cluster)
+			if err != nil || armed || pending {
+				t.Fatal("retained consent was not consumed", armed, pending, err)
+			}
+		})
+	}
+}
+
+func TestRetainedStrictFloorInPreviousNamespaceRequiresConsent(t *testing.T) {
+	t.Setenv(proxyOperatorReleaseEnv, "test-release")
+	t.Setenv(proxyTLSGuardEnv, "false")
+	ctx := context.Background()
+	cluster := dedicated("moved", "tenant", "px")
+	current := newProxyTLSFloor(cluster)
+	fillProxyTLSFloor(current, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}, lfsProxyImage)
+	old := newProxyTLSFloorIn("old-px", cluster)
+	fillProxyTLSFloor(old, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage)
+	_, _, r := plainReconciler(t, cluster, nil, current, old)
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	if trusted, err := r.downgradeTrusted(ctx, cluster); err != nil || trusted {
+		t.Fatal("an old namespace floor lost its consent requirement", trusted, err)
+	}
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = false
+	if err := r.prepareProxyTLSConsent(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	if armed, err := r.downgradeArmed(ctx, cluster); err != nil || !armed {
+		t.Fatal("retained policy could not arm the current floor", armed, err)
+	}
+}
+
+func TestRetainedConsentReadErrorsPreventApproval(t *testing.T) {
+	t.Setenv(proxyTLSGuardEnv, "false")
+	ctx := context.Background()
+	boom := errors.New("retained floor lookup unavailable")
+	fail := false
+	cluster := dedicated("lookup", "tenant", "px")
+	_, _, r := plainReconciler(t, cluster, &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if fail && list.GetObjectKind().GroupVersionKind() == proxyTLSFloorListGVK {
+			return boom
+		}
+		return c.List(ctx, list, opts...)
+	}})
+	if err := r.applyProxyTLSFloor(ctx, cluster, authn.PQPolicy{Profile: authn.TLSProfileHybridCNSA}, lfsProxyImage, false); err != nil {
+		t.Fatal(err)
+	}
+	fail = true
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	if trusted, err := r.downgradeTrusted(ctx, cluster); !errors.Is(err, boom) || trusted {
+		t.Fatal("an unreadable retained policy allowed approval", trusted, err)
+	}
+	if err := r.prepareProxyTLSConsent(ctx, cluster); !errors.Is(err, boom) {
+		t.Fatal("an unreadable retained policy prepared approval", err)
+	}
+}
+
+func TestRetainedPodPolicyRequiresConsentForObservationFloor(t *testing.T) {
+	t.Setenv(proxyTLSGuardEnv, "false")
+	t.Setenv(proxyOperatorReleaseEnv, "test-release")
+	t.Setenv(proxyTLSPodPolicyEnv, "retained-pod")
+	cluster := dedicated("observe", "tenant", "px")
+	floor := newProxyTLSFloor(cluster)
+	fillProxyTLSFloor(floor, cluster, authn.PQPolicy{Profile: authn.TLSProfileStrict}, lfsProxyImage)
+	annotations := floor.GetAnnotations()
+	annotations[proxyTLSGuardAnnotation] = "false"
+	floor.SetAnnotations(annotations)
+	policy := &unstructured.Unstructured{}
+	policy.SetAPIVersion("admissionregistration.k8s.io/v1")
+	policy.SetKind("ValidatingAdmissionPolicy")
+	policy.SetName("retained-pod")
+	c, _, r := plainReconciler(t, cluster, nil, floor, policy)
+	cluster.Spec.Proxy.TLS.PQ.Profile = authn.TLSProfileHybridCNSA
+	cluster.Spec.Proxy.TLS.PQ.AllowDowngrade = true
+	if err := r.reconcileLfsProxyDeployment(context.Background(), cluster, nil); err != nil {
+		t.Fatal(err)
+	}
+	if floorPolicy(t, c, cluster).Profile != authn.TLSProfileStrict {
+		t.Fatal("an observation marker bypassed retained admission consent")
 	}
 }

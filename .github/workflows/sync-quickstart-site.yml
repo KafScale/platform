@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: Publish quick start documentation
+name: Publish user documentation
 
 on:
   push:
@@ -25,6 +25,8 @@ on:
       - 'docs/quickstart.md'
       - 'docs/operations.md'
       - 'docs/schema-registry.md'
+      - 'docs/kafka-authentication.md'
+      - 'docs/upgrade/v2.2.0-to-v2.3.0.md'
       - 'scripts/sync_quickstart_site.py'
       - '.github/workflows/sync-quickstart-site.yml'
   workflow_dispatch:
@@ -41,7 +43,6 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
-      # Publish only the reviewed onboarding pages from trusted main to gh-pages.
       contents: write
       pages: write
     steps:
@@ -54,7 +55,7 @@ jobs:
           ref: gh-pages
           path: site
           persist-credentials: false
-      - name: Prepare onboarding pages and local Get started link
+      - name: Prepare user documentation and local Get started link
         run: python3 source/scripts/sync_quickstart_site.py --source source --site site
       - name: Publish reviewed site changes
         working-directory: site
@@ -62,7 +63,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git add index.md _docs/local-quickstart.md _docs/quickstart.md _docs/s3-connection.md _docs/cli-install.md _docs/operations.md _docs/schema-registry.md
+          git add index.md _docs/local-quickstart.md _docs/quickstart.md _docs/s3-connection.md _docs/cli-install.md _docs/operations.md _docs/schema-registry.md _docs/kafka-authentication.md _docs/upgrade-v2.2.0-to-v2.3.0.md
           if git diff --cached --quiet; then exit 0; fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'

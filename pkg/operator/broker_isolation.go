@@ -335,8 +335,8 @@ func keyHistoryKept(ctx context.Context, c client.Reader, cluster *kafscalev1.Ka
 	return err != nil || history.state != historyEmpty
 }
 
-func downgradeDistrust(cluster *kafscalev1.KafscaleCluster) (string, bool) {
-	if !proxyTLSGuardEnabled() {
+func downgradeDistrust(cluster *kafscalev1.KafscaleCluster, guarded bool) (string, bool) {
+	if !guarded {
 		return "", false
 	}
 	condition := meta.FindStatusCondition(cluster.Status.Conditions, brokerNamespaceCondition)

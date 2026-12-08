@@ -640,7 +640,7 @@ When the KafScale operator manages etcd, each cluster pod runs ```restore init c
 
 - The snapshot download container pulls the latest `.db` snapshot from the configured bucket/prefix.
 - The restore container runs `etcdutl snapshot restore --bump-revision 1000000000 --mark-compacted` if the data directory is empty and a snapshot file is present. The bump keeps etcd revisions moving forward after the restore, and marking them compacted ends every watch that started before it.
-- If no snapshot is available, etcd starts with a clean data directory.
+- If a successful snapshot listing is empty, the init container checks the configured legacy location once, then starts etcd with a clean data directory when no snapshot is available. It does not sleep or repeat an empty listing. Failed listing commands retry up to 15 times with two seconds between attempts; malformed successful responses fail the init container instead of being treated as an empty bucket.
 
 The schema registry keeps its state in the same etcd.
 

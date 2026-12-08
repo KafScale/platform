@@ -399,8 +399,8 @@ func TestOperatorTLSFloorGuardRenders(t *testing.T) {
 		t.Fatal("the operator floor is a ClusterProxyTLSFloor, not a ConfigMap")
 	}
 	off, err := helmTemplate(t, api...)
-	if err != nil || strings.Contains(off, "app: kafscale-proxy-tls-floor") || strings.Contains(off, "operator-proxy-pod") || strings.Contains(off, "KAFSCALE_PROXY_TLS_GUARD") {
-		t.Fatal("the guard is opt in and must render nothing by default", err)
+	if err != nil || strings.Contains(off, "app: kafscale-proxy-tls-floor") || strings.Contains(off, "kind: ValidatingAdmissionPolicy") || strings.Contains(off, "KAFSCALE_PROXY_TLS_GUARD") {
+		t.Fatal("the guard is opt in and must render no policies by default", err)
 	}
 	out, err = helmTemplate(t, "--kube-version", "1.29.0", "--set", "operator.proxyTLSFloorGuard.enabled=true")
 	if err != nil || strings.Contains(out, "app: kafscale-proxy-tls-floor\n") && strings.Contains(out, "operator-proxy-pod") {
@@ -496,5 +496,35 @@ func TestOperatorRoleReadsNamespacesWithTheGuardOff(t *testing.T) {
 	}
 	if !strings.Contains(on, get) || !strings.Contains(on, list) {
 		t.Fatal("the guard adds list on Namespaces")
+	}
+}
+
+func TestOperatorRetainedPolicyEnvironmentWithGuardOff(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("Helm is required")
+	}
+	for _, enabled := range []string{"false", "true"} {
+		for _, namespace := range []string{"default", "custom"} {
+			t.Run(enabled+"/"+namespace, func(t *testing.T) {
+				out, err := helmTemplate(t, "--namespace", namespace, "--set", "operator.proxyTLSFloorGuard.enabled="+enabled, "--show-only", "templates/operator-deployment.yaml")
+				if err != nil {
+					t.Fatal(err, out)
+				}
+				var deployment appsv1.Deployment
+				if err := yaml.Unmarshal([]byte(out), &deployment); err != nil {
+					t.Fatal(err)
+				}
+				env := map[string]string{}
+				for _, entry := range deployment.Spec.Template.Spec.Containers[0].Env {
+					env[entry.Name] = entry.Value
+				}
+				if env["KAFSCALE_OPERATOR_RELEASE"] != namespace+".pq" || env["KAFSCALE_OPERATOR_PROXY_POD_POLICY"] != namespace+"-pq-operator-proxy-pod" {
+					t.Fatal("operator cannot discover retained policy with Guard="+enabled, env)
+				}
+				if (env[authn.TLSGuardEnv] == "true") != (enabled == "true") {
+					t.Fatal("retained policy discovery changed the Guard setting", env)
+				}
+			})
+		}
 	}
 }

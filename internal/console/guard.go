@@ -28,6 +28,7 @@ import (
 
 const (
 	guardStateOff         = "off"
+	guardStateRetained    = "retained_policy"
 	guardStateProtected   = "protected"
 	guardStateNoPolicy    = "on_no_policy"
 	guardStateDegraded    = "degraded"
@@ -56,7 +57,8 @@ const (
 )
 
 var guardHeadlines = map[string]string{
-	guardStateOff:       "Not quantum protected",
+	guardStateOff:       "Guard setting off",
+	guardStateRetained:  "TLS policy retained",
 	guardStateProtected: "Protected",
 	guardStateNoPolicy:  "On, no policy",
 	guardStateDegraded:  "Degraded",
@@ -68,6 +70,7 @@ var guardStateRank = map[string]int{
 	guardStateProtected: 1,
 	guardStateNoPolicy:  2,
 	guardStateOff:       3,
+	guardStateRetained:  2,
 	guardStateDegraded:  4,
 	guardStateAtRisk:    5,
 }
@@ -289,7 +292,7 @@ func guardClusterFor(enabled bool, cluster *kafscalev1.KafscaleCluster) guardClu
 				result.Checks = append(result.Checks, check)
 			}
 		}
-		result.State, result.Summary, result.DocsURL = guardStateOff, "The quantum guard is not enabled, so the proxy is not protected against a forwarding key leak or a classical key exchange.", guardDocsStageB
+		result.State, result.Summary, result.DocsURL = guardStateOff, "The guard setting is off. Retained admission policies and TLS floors may still apply; forwarding-key protection is not verified in this state.", guardDocsStageB
 		result.Headline = guardHeadlines[result.State]
 		return result
 	}
@@ -421,7 +424,18 @@ func applyGuardRuntime(cluster *guardCluster, snapshot GuardClients) {
 		value := rejecting
 		cluster.Policy.Rejecting = &value
 	}
-	if cluster.State == guardStateAtRisk || cluster.State == guardStateDegraded || cluster.State == guardStateOff {
+	if cluster.State == guardStateOff {
+		if found && rejecting {
+			cluster.State, cluster.Headline, cluster.Reason = guardStateRetained, guardHeadlines[guardStateRetained], "ProxyTLSRetained"
+			cluster.Summary = "The guard setting is off, but verified proxy replicas still reject clients without ML-KEM-1024. Retained admission policies and TLS floors remain in force. Forwarding-key protection is not verified in this state."
+			if !available || logging {
+				cluster.State, cluster.Headline, cluster.Reason = guardStateDegraded, "Retained TLS policy needs attention", "ProxyTLSRetainedUnverified"
+				cluster.Summary = "Some verified replicas still reject weak key exchanges, but other replicas are unavailable or only logging. Check the replica list and rollout. Forwarding-key protection is not verified in this state."
+			}
+		}
+		return
+	}
+	if cluster.State == guardStateAtRisk || cluster.State == guardStateDegraded {
 		return
 	}
 	if cluster.Policy.Profile == "" && !cluster.Policy.RequirePQ && !found {

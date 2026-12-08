@@ -80,3 +80,8 @@ app.kubernetes.io/component: {{ .component }}
 {{- define "kafscale.proxyFloorJobName" -}}
 {{- printf "%s-proxy-tls-floor" (include "kafscale.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
+
+{{- define "kafscale.operatorProxyPodPolicyName" -}}
+{{- $base := printf "%s-%s-operator-proxy" .Release.Namespace .Release.Name | trunc 200 | trimSuffix "-" -}}
+{{- printf "%s-pod" $base -}}
+{{- end -}}

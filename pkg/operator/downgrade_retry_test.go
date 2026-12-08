@@ -226,7 +226,7 @@ func TestResourceOnlyRemovalConsumesDowngradeConsent(t *testing.T) {
 						if err := reconcile(); !errors.Is(err, boom) {
 							t.Fatalf("expected failure: %v", err)
 						}
-						armed, pending, err := r.downgradeState(ctx, cluster)
+						armed, pending, _, err := r.downgradeState(ctx, cluster)
 						if err != nil || !armed {
 							t.Fatal("failure consumed consent", armed, err)
 						}
@@ -238,7 +238,7 @@ func TestResourceOnlyRemovalConsumesDowngradeConsent(t *testing.T) {
 					if err := reconcile(); err != nil {
 						t.Fatal(err)
 					}
-					armed, pending, err := r.downgradeState(ctx, cluster)
+					armed, pending, _, err := r.downgradeState(ctx, cluster)
 					if err != nil || armed || pending {
 						t.Fatal("successful reconcile left consent armed", armed, pending, err)
 					}
@@ -356,7 +356,7 @@ func TestGuardOffConsentDoesNotSurviveEnablement(t *testing.T) {
 				if err := reconcile(); err != nil {
 					t.Fatal(err)
 				}
-				armed, pending, err := r.downgradeState(ctx, cluster)
+				armed, pending, _, err := r.downgradeState(ctx, cluster)
 				if err != nil || armed || pending {
 					t.Fatal("guard-off reconcile retained consent", armed, pending, err)
 				}
