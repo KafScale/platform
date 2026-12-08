@@ -145,7 +145,7 @@ func TestCLIInstallDownloadBlockIsPastable(t *testing.T) {
 	if strings.Contains(block, "X.Y.Z") {
 		t.Fatal("download block still contains a version placeholder")
 	}
-	for _, want := range []string{`VERSION="${VERSION:-v2.2.0}"`, "uname -s", "uname -m", "sha256sum -c -", "shasum -a 256 -c -", `&& tar -xzf "$ARCHIVE"`} {
+	for _, want := range []string{`VERSION="${VERSION:-v2.3.0}"`, "uname -s", "uname -m", "sha256sum -c -", "shasum -a 256 -c -", `&& tar -xzf "$ARCHIVE"`} {
 		if !strings.Contains(block, want) {
 			t.Errorf("download block is missing %q", want)
 		}

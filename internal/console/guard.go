@@ -48,7 +48,7 @@ const (
 	guardAppliedReason   = "ProxyTLSPolicyApplied"
 	guardAllowLeftOn     = "ProxyTLSAllowDowngradeLeftOn"
 
-	guardDocsBase    = "https://github.com/KafScale/platform/blob/main/docs/"
+	guardDocsBase    = "https://github.com/KafScale/platform/blob/v2.3.0/docs/"
 	guardDocsIsolate = guardDocsBase + "kafka-authentication.md#isolation-checks"
 	guardDocsOptIn   = guardDocsBase + "kafka-authentication.md#opting-a-namespace-in"
 	guardDocsStageA  = guardDocsBase + "upgrade/v2.2.0-to-v2.3.0.md#stage-a-software-hop-guard-off"
