@@ -43,8 +43,8 @@ This guide explains how to install the Kafscale control plane with Helm, configu
 helm upgrade --install kafscale deploy/helm/kafscale \
   --namespace kafscale --create-namespace \
   --set 'operator.etcdEndpoints[0]=http://etcd.kafscale.svc:2379' \
-  --set operator.image.tag=v2.2.0 \
-  --set console.image.tag=v2.2.0
+  --set operator.image.tag=v2.3.0 \
+  --set console.image.tag=v2.3.0
 ```
 
 The chart ships the `KafscaleCluster` and `KafscaleTopic` CRDs so the operator can immediately reconcile resources.  Create a Kubernetes secret that contains your S3 access/secret keys, reference it inside a `KafscaleCluster` resource (see `config/samples/`), and the operator will launch broker pods with the right IAM credentials.
@@ -60,7 +60,7 @@ By default, image tags follow the chart `appVersion`. Every image key below uses
 - `schemaRegistry.image`
 - `mcp.image`
 
-Override `tag` on any of those keys to pin a specific release (for example, `operator.image.tag=v2.2.0`). If you install from a checkout of `main`, that tag may be older than the branch; set `useLatest=true` on each image the install runs.
+Override `tag` on any of those keys to pin a specific release (for example, `operator.image.tag=v2.3.0`). If you install from a checkout of `main`, that tag may be older than the branch; set `useLatest=true` on each image the install runs.
 
 The operator-managed LFS proxy image comes from `spec.lfsProxy.image` if that field is set, otherwise from the operator's `LFS_PROXY_IMAGE` env (the chart sets it from `operator.lfsProxyImage`, which follows `appVersion` like the other image keys). If neither is set, it falls back to `ghcr.io/kafscale/kafscale-proxy:dev`. The same order applies to the pull policy: `spec.lfsProxy.imagePullPolicy` if that field is set, otherwise `LFS_PROXY_IMAGE_PULL_POLICY` (the chart sets it to `Always` when `operator.lfsProxyImage.useLatest` is true, and to `IfNotPresent` otherwise). If that env is also unset, the pull policy is `IfNotPresent`.
 
@@ -75,7 +75,7 @@ spec:
   brokers:
     image:
       repository: ghcr.io/kafscale/kafscale-broker
-      tag: v2.2.0
+      tag: v2.3.0
 ```
 
 Omitting the image keeps the operator default. A repository without a tag is used
@@ -463,7 +463,7 @@ the default chain because its provider may resolve credentials later.
 ## Ops API examples
 
 Kafscale exposes Kafka admin APIs for operator workflows (consumer group visibility,
-config inspection, cleanup). Command examples, API coverage, and config whitelists live in [Ops API](https://github.com/KafScale/platform/blob/main/docs/ops-api.md#ops-examples).
+config inspection, cleanup). Command examples, API coverage, and config whitelists live in [Ops API](/ops-api/#ops-examples).
 
 ## etcd availability & storage
 
@@ -533,7 +533,7 @@ When `spec.s3.kmsKeyArn` is set, the snapshot Job uploads with `--sse aws:kms` a
 
 Only set `spec.s3.kmsKeyArn` when the S3 provider supports SSE-KMS. Cloudflare R2, and other providers without it, reject writes that ask for SSE-KMS, so broker writes, LFS uploads and snapshots fail.
 
-When `protectBucket` is on, the Job needs `s3:PutBucketPublicAccessBlock`, and `s3:PutBucketVersioning` for a separate snapshot bucket. If the provider answers `NotImplemented` to bucket versioning, the Job logs `bucket versioning unsupported by endpoint; continuing` and still uploads the snapshot. Any other versioning error, for example `AccessDenied`, fails the Job. The public access block is best effort: any error logs `public access block unsupported by endpoint; continuing`. See [S3 provider support](https://github.com/KafScale/platform/blob/main/docs/supported.md#etcd-snapshot-bucket-protection) for which providers support each call.
+When `protectBucket` is on, the Job needs `s3:PutBucketPublicAccessBlock`, and `s3:PutBucketVersioning` for a separate snapshot bucket. If the provider answers `NotImplemented` to bucket versioning, the Job logs `bucket versioning unsupported by endpoint; continuing` and still uploads the snapshot. Any other versioning error, for example `AccessDenied`, fails the Job. The public access block is best effort: any error logs `public access block unsupported by endpoint; continuing`. See [S3 provider support](/supported/#etcd-snapshot-bucket-protection) for which providers support each call.
 
 The operator checks that it can write the snapshot location on reconcile. It writes `<prefix>/<namespace>/<cluster>/health/access-probe-<random>.txt` without a write condition, deletes it, and sets the `EtcdSnapshotAccess` condition. A successful check is reused for 10 minutes unless the bucket, prefix, endpoint, region, credentials Secret, bucket creation setting, cluster spec or cluster annotations change. A failed check runs again on the next reconcile. To check again right away, change any annotation on the `KafscaleCluster`. If the delete is denied, or `KAFSCALE_S3_PROBE_SKIP_DELETE=true`, the operator logs it and the probe object stays; see the lifecycle rule above.
 
@@ -1106,7 +1106,7 @@ Cost-optimized (accepts a larger loss window after crash):
 - `KAFSCALE_PROXY_ETCD_ENDPOINTS`: Etcd endpoints for metadata snapshots.
 - `KAFSCALE_PROXY_ETCD_USERNAME`, `KAFSCALE_PROXY_ETCD_PASSWORD`: Etcd auth for proxy.
 - `KAFSCALE_PROXY_BACKENDS`: Optional comma-separated broker list (`host:port`) for backend routing.
-- `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC`: How long the proxy keeps serving from its last etcd read when etcd cannot be read (default `60` seconds). Past this time the proxy goes NotReady and stops routing. See [Proxy behavior when etcd is down](#proxy-behavior-when-etcd-is-down). The operator sets it from `spec.lfsProxy.backendCacheTTLSeconds`. The Helm chart proxy sets it from `proxy.backendCacheTTLSeconds` (default `60`). It also sets how often the proxy rechecks which CreateTopics versions the brokers support. See [CreateTopics](https://github.com/KafScale/platform/blob/main/docs/protocol.md#creating-topics-with-the-apache-kafka-cli).
+- `KAFSCALE_PROXY_BACKEND_CACHE_TTL_SEC`: How long the proxy keeps serving from its last etcd read when etcd cannot be read (default `60` seconds). Past this time the proxy goes NotReady and stops routing. See [Proxy behavior when etcd is down](#proxy-behavior-when-etcd-is-down). The operator sets it from `spec.lfsProxy.backendCacheTTLSeconds`. The Helm chart proxy sets it from `proxy.backendCacheTTLSeconds` (default `60`). It also sets how often the proxy rechecks which CreateTopics versions the brokers support. See [CreateTopics](/protocol/#creating-topics-with-the-apache-kafka-cli).
 - `KAFSCALE_PROXY_BACKEND_BACKOFF_MS`: Backoff between backend connection retries (default `500`).
 - `KAFSCALE_PROXY_BACKEND_RETRIES`: Backend connection retry count (default `6`).
 - `KAFSCALE_PROXY_READYZ_FETCH_PROBE`: Gate `/readyz` on a real Fetch round-trip (default `true`). See [Proxy readiness](#proxy-readiness).
@@ -1142,7 +1142,7 @@ See [Schema Registry](/schema-registry/) for what the registry does.
 - `KAFSCALE_S3_NAMESPACE`: Same meaning as for the broker. Set it to the `KafscaleCluster` namespace, which the operator gives the brokers. The console writes it into the deleted topic record that `kafscale-cli prune` uses. When it is unset or blank, the console refuses topic deletes with `503`. The Helm chart sets it from `console.s3Namespace` and prints a warning in the install notes when `console.etcdEndpoints` is set and `console.s3Namespace` is empty.
 - `KAFSCALE_CONSOLE_BROKER_METRICS_URL`: Broker Prometheus endpoint.
 - `KAFSCALE_CONSOLE_OPERATOR_METRICS_URL`: Direct operator Prometheus endpoint. This takes precedence over discovery. A load-balanced Service URL can pin the console to a standby pod and leave snapshot metrics unavailable.
-- `KAFSCALE_CONSOLE_OPERATOR_METRICS_DISCOVERY_URL`: Headless operator metrics Service URL. The console resolves and scrapes every ready pod concurrently within one three-second budget. Helm sets this by default when operator metrics are enabled; use `console.metrics.operatorMetricsDiscoveryURL` to override it. See [operator metrics discovery](https://github.com/KafScale/platform/blob/main/docs/metrics.md#operator-metrics-discovery).
+- `KAFSCALE_CONSOLE_OPERATOR_METRICS_DISCOVERY_URL`: Headless operator metrics Service URL. The console resolves and scrapes every ready pod concurrently within one three-second budget. Helm sets this by default when operator metrics are enabled; use `console.metrics.operatorMetricsDiscoveryURL` to override it. See [operator metrics discovery](/metrics/#operator-metrics-discovery).
 - `KAFSCALE_UI_USERNAME`, `KAFSCALE_UI_PASSWORD`: Console login credentials. The Helm chart sets them from the Secret named by `console.auth.existingSecret` (keys `username` and `password`), or from `console.auth.username` and `console.auth.password`.
 - `KAFSCALE_CONSOLE_LFS_ENABLED`: Enable the LFS views and API (`true` to enable; any other value disables them).
 - `KAFSCALE_CONSOLE_KAFKA_BROKERS`: Comma-separated brokers used to consume the LFS tracker topic.
@@ -1514,7 +1514,7 @@ spec:
 
 ## Upgrades & rollbacks
 
-- v2.3.0 does not enable security automatically. A plain `helm upgrade` from 2.2.0 makes the cluster 2.3.0 with its data, offsets and storage layout, and the guard stays off. Enabling the quantum guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs and the proxy TLS policy is enforced. Until then, or until you apply the CRDs by hand, the operator sets `KafscaleClusterCRDCurrent=False` with the reason `KafscaleClusterCRDOutdated` on every cluster, emits a Warning Event and logs a WARNING. That is expected. See [Upgrading from v2.2.0 to v2.3.0](/upgrade-v2.2.0-to-v2.3.0/).
+- v2.3.0 does not enable security automatically. A plain `helm upgrade` from 2.2.0 makes the cluster 2.3.0 with its data, offsets and storage layout, and the guard stays off. Enabling the quantum guard is a separate, one-way step. Its hook Job upgrades the KafScale CRDs and the proxy TLS policy is enforced. Until then, or until you apply the CRDs by hand, the operator sets `KafscaleClusterCRDCurrent=False` with the reason `KafscaleClusterCRDOutdated` on every cluster, emits a Warning Event and logs a WARNING. That is expected. See [Upgrading from v2.2.0 to v2.3.0](/upgrade/v2.2.0-to-v2.3.0/).
 
 - Use `helm upgrade --install` with the desired image tags. Each restarted broker releases its partition and group leases on shutdown and the other brokers take them over. The BrokerControl `DrainPartitions` RPC is not implemented.
 - Helm installs CRDs on the first installation but does not upgrade CRDs from
@@ -1665,7 +1665,7 @@ the other manually maintained CRD fields.
 
 A failed conditional segment PUT or a failed index upload after a successful segment PUT fences the old log handle. The broker evicts only that handle; the next request restores the immutable winning segment and continues after its last offset under the current lease. Restore validates segment checksums, batch framing and offset bounds, then rebuilds both indexes in memory. New segments protect their verified timestamp flag with a header checksum, allowing the time index to be rebuilt from batch headers without decompression. Legacy segments compute timestamp maxima from records. Broker restore never downloads sidecar indexes. This requires full-segment reads during restore, with the existing bounded worker pool and S3 semaphore. Failed append cleanup never deletes an immutable segment or its sidecar, including after a delayed old-writer failure. Recovery does not overwrite either object. Malformed segments and overlapping ranges fail restore rather than silently selecting or skipping data.
 
-This recovery prevents reuse of the winning segment’s occupied offsets. For idempotent producers, recovery also rebuilds recent producer sequence state from the validated S3 batches: retrying the same batch returns its original offsets. Non-idempotent retries and application resends under a new producer ID can append duplicates. See [idempotent producer guarantees](https://github.com/KafScale/platform/blob/main/docs/protocol.md#idempotent-producers).
+This recovery prevents reuse of the winning segment’s occupied offsets. For idempotent producers, recovery also rebuilds recent producer sequence state from the validated S3 batches: retrying the same batch returns its original offsets. Non-idempotent retries and application resends under a new producer ID can append duplicates. See [idempotent producer guarantees](/protocol/#idempotent-producers).
 
 ## Produce deadlines and topic generations
 

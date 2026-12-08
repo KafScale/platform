@@ -27,7 +27,7 @@ limitations under the License.
 
 # Upgrading from v2.2.0 to v2.3.0
 
-This guide moves a v2.2.0 cluster to v2.3.0. v2.3.0 is to be tagged, so the commands below name the tag you will check out once it exists. Back to the [upgrade guide](/upgrade/).
+This guide moves a v2.2.0 cluster to v2.3.0. Back to the [upgrade guide](/upgrade/).
 
 **v2.3.0 does not enable security automatically.**
 

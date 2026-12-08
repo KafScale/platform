@@ -261,7 +261,7 @@ Backends:
 - AWS S3 and MinIO support the condition. MinIO was checked with the image built from `test/e2e/minio.Dockerfile`.
 - Cloudflare R2 documents atomic `If-None-Match: *` on `PutObject`. Ceph RGW is reported to support it. Neither was tested here.
 - Backblaze B2 does not support conditional writes, and the Google Cloud Storage XML API supports `If-None-Match` only on reads. The registry does not start against them with `KAFSCALE_S3_BUCKET` set.
-- For any other provider in [supported.md](https://github.com/KafScale/platform/blob/main/docs/supported.md), the startup check decides.
+- For any other provider in [supported.md](/supported/), the startup check decides.
 
 A write can claim an id in S3 and then fail in etcd, for example when another instance registered first.
 
