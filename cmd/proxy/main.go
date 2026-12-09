@@ -1353,6 +1353,7 @@ func produceErrorPartition(partition int32, errorCode int16) kmsg.ProduceRespons
 
 func fetchErrorPartition(partition int32, errorCode int16) kmsg.FetchResponseTopicPartition {
 	part := kmsg.NewFetchResponseTopicPartition()
+	part.RecordBatches = []byte{}
 	part.Partition = partition
 	part.ErrorCode = errorCode
 	part.HighWatermark = -1

@@ -120,6 +120,9 @@ func TestProxyBuiltFetchErrorPartitionsNeverCarryRequestTimedOut(t *testing.T) {
 					t.Fatalf("response shape: %+v", resp)
 				}
 				part := resp.Topics[0].Partitions[0]
+				if part.RecordBatches == nil || len(part.RecordBatches) != 0 {
+					t.Fatalf("Fetch error records must be non-null and empty: %+v", part)
+				}
 				if part.ErrorCode == protocol.REQUEST_TIMED_OUT {
 					t.Fatalf("the Java consumer throws IllegalStateException on code 7 in a fetch partition: %+v", part)
 				}
