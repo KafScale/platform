@@ -1224,7 +1224,7 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 				}
 				continue
 			}
-			if h.s3Health.State() != broker.S3StateHealthy {
+			if h.s3Health.State() == broker.S3StateUnavailable {
 				p := kmsg.NewProduceResponseTopicPartition()
 				p.Partition = part.Partition
 				code, message := h.backpressureError()
@@ -2135,7 +2135,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 				h.logger.Debug("fetch partition request", "topic", topicName, "partition", part.Partition, "fetch_offset", part.FetchOffset, "max_bytes", part.PartitionMaxBytes)
 			}
 			switch h.s3Health.State() {
-			case broker.S3StateDegraded, broker.S3StateUnavailable:
+			case broker.S3StateUnavailable:
 				p := kmsg.NewFetchResponseTopicPartition()
 				p.RecordBatches = []byte{}
 				p.Partition = part.Partition
@@ -2467,7 +2467,9 @@ func newHandler(store metadata.Store, s3Client storage.S3Client, brokerInfo prot
 	if autoPartitions < 1 {
 		autoPartitions = 1
 	}
-	health := broker.NewS3HealthMonitor(s3HealthConfigFromEnv())
+	healthConfig := s3HealthConfigFromEnv()
+	healthConfig.Logger = logger
+	health := broker.NewS3HealthMonitor(healthConfig)
 	authorizer := buildAuthorizerFromEnv(logger)
 	var h *handler
 	var leaseManager *metadata.PartitionLeaseManager

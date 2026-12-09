@@ -16,8 +16,11 @@
 package broker
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,5 +175,34 @@ func TestS3HealthWindowExpiry(t *testing.T) {
 	monitor.mu.Unlock()
 	if snap := monitor.Snapshot(); snap.ErrorRate != 0 || snap.AvgLatency != 0 || snap.State != S3StateHealthy {
 		t.Fatalf("expired window retained: %+v", snap)
+	}
+}
+
+func TestS3HealthTransitionWarnings(t *testing.T) {
+	var output bytes.Buffer
+	m := NewS3HealthMonitor(S3HealthConfig{Logger: slog.New(slog.NewTextHandler(&output, nil))})
+	m.RecordOperation("upload", time.Second, nil)
+	for _, want := range []string{"level=WARN", "s3_state=degraded", "avg_latency_ms=1000", "latency_warn_ms=500", "latency_crit_ms=3000", "error_rate=0"} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("missing %q: %s", want, output.String())
+		}
+	}
+	m.RecordOperation("upload", time.Second, nil)
+	if strings.Count(output.String(), "level=WARN") != 1 {
+		t.Fatal("unchanged state logged")
+	}
+	m.RecordOperation("upload", 20*time.Second, nil)
+	if strings.Count(output.String(), "level=WARN") != 1 {
+		t.Fatal("transition was not rate limited")
+	}
+	m.mu.Lock()
+	m.lastLog = time.Now().Add(-6 * time.Second)
+	m.samples = nil
+	m.mu.Unlock()
+	if m.State() != S3StateHealthy {
+		t.Fatal("expired samples did not recover")
+	}
+	if !strings.Contains(output.String(), "s3_state=healthy") || !strings.Contains(output.String(), "suppressed_transitions=1") {
+		t.Fatal(output.String())
 	}
 }

@@ -911,7 +911,7 @@ func TestProduceBackpressureUnavailable(t *testing.T) {
 	}
 }
 
-func TestFetchBackpressureDegraded(t *testing.T) {
+func TestFetchAllowsDegradedStorage(t *testing.T) {
 	t.Setenv("KAFSCALE_S3_LATENCY_WARN_MS", "1")
 	t.Setenv("KAFSCALE_S3_LATENCY_CRIT_MS", "60000")
 	store := metadata.NewInMemoryStore(defaultMetadata())
@@ -932,8 +932,8 @@ func TestFetchBackpressureDegraded(t *testing.T) {
 	}
 	fetchResp := decodeKmsgResponse(t, 11, resp, kmsg.NewPtrFetchResponse)
 	code := fetchResp.Topics[0].Partitions[0].ErrorCode
-	if code != protocol.NOT_LEADER_OR_FOLLOWER {
-		t.Fatalf("expected not leader or follower, got %d", code)
+	if code != protocol.NONE {
+		t.Fatalf("expected successful degraded fetch, got %d", code)
 	}
 }
 

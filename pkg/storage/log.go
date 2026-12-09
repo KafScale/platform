@@ -316,11 +316,11 @@ func (l *PartitionLog) restoreSegment(ctx context.Context, obj S3Object) (*resto
 	if err := l.acquireS3(ctx); err != nil {
 		return nil, err
 	}
-	started := time.Now()
-	footerBytes, err := l.s3.DownloadSegment(ctx, obj.Key, rng)
+	requestCtx, latency := s3RequestTimer(ctx)
+	footerBytes, err := l.s3.DownloadSegment(requestCtx, obj.Key, rng)
 	l.releaseS3()
 	if l.onS3Op != nil {
-		l.onS3Op("download_segment_footer", time.Since(started), err)
+		l.onS3Op("download_segment_footer", latency(), err)
 	}
 	if err != nil {
 		return nil, err
@@ -662,11 +662,11 @@ func (l *PartitionLog) uploadStaged(ctx context.Context, artifact *SegmentArtifa
 			}
 			return err
 		}
-		start := time.Now()
-		err := upload.put(ctx, upload.key, upload.body)
+		requestCtx, latency := s3RequestTimer(ctx)
+		err := upload.put(requestCtx, upload.key, upload.body)
 		l.releaseS3()
 		if l.onS3Op != nil {
-			l.onS3Op(upload.op, time.Since(start), err)
+			l.onS3Op(upload.op, latency(), err)
 		}
 		if err != nil {
 			if upload.op == "upload_segment" {
@@ -768,11 +768,11 @@ func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxB
 			return nil, err
 		}
 		if rangeRead, rng := l.segmentRangeForOffset(seg, entries, offset, rangeMaxBytes); rangeRead {
-			start := time.Now()
-			bytes, err := l.s3.DownloadSegment(ctx, l.segmentKey(seg.baseOffset), rng)
+			requestCtx, latency := s3RequestTimer(ctx)
+			bytes, err := l.s3.DownloadSegment(requestCtx, l.segmentKey(seg.baseOffset), rng)
 			l.releaseS3()
 			if l.onS3Op != nil {
-				l.onS3Op("download_segment_range", time.Since(start), err)
+				l.onS3Op("download_segment_range", latency(), err)
 			}
 			if err != nil {
 				return nil, err
@@ -780,11 +780,11 @@ func (l *PartitionLog) readWithTimeIndex(ctx context.Context, offset int64, maxB
 			data = bytes
 			rangeReadUsed = true
 		} else {
-			start := time.Now()
-			bytes, err := l.s3.DownloadSegment(ctx, l.segmentKey(seg.baseOffset), nil)
+			requestCtx, latency := s3RequestTimer(ctx)
+			bytes, err := l.s3.DownloadSegment(requestCtx, l.segmentKey(seg.baseOffset), nil)
 			l.releaseS3()
 			if l.onS3Op != nil {
-				l.onS3Op("download_segment", time.Since(start), err)
+				l.onS3Op("download_segment", latency(), err)
 			}
 			if err != nil {
 				return nil, err

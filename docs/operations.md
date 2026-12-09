@@ -133,6 +133,44 @@ Console and MCP use `/healthz` for liveness. Their Helm readiness probes use `/r
 
 Operator-managed brokers use `/readyz` on the metrics port for Kubernetes readiness. Each check performs a live metadata read with a one-second deadline and checks the broker’s S3 health state. Unreachable etcd or an unavailable S3 state returns HTTP 503; degraded S3 remains ready. Kubernetes uses a two-second HTTP timeout and checks every five seconds, marking the broker NotReady after three failures. A successful check restores readiness. `/healthz` continues to report process liveness independently of etcd.
 
+## S3 health and backpressure
+
+Degraded S3 remains a warning signal: Produce and Fetch continue, and the health
+metric stays degraded. Only unavailable S3 blocks requests. Actual storage failures
+still return a retryable error even when the monitor is healthy or degraded.
+
+For segment uploads and downloads, health latency measures the wait from the end
+of the HTTP request upload to the first response byte. Request and response body
+transfer time is excluded, so larger segments do not by themselves trip the
+threshold. Each operation contributes one outcome; HTTP retries use the final
+attempt's response wait. Requests without a response, clients without HTTP tracing,
+and the small startup probe use elapsed operation time. The error rate still
+includes failed operations, including body read failures.
+
+State transitions produce a WARN with the previous and current state, average
+latency, latency thresholds and error rate thresholds. Logs are limited to one
+transition per five seconds; the next logged transition reports the suppressed
+count. Metrics always reflect the current state.
+
+Configure all operator-managed brokers through Helm:
+
+```yaml
+operator:
+  s3Health:
+    windowSeconds: 60
+    latencyWarnMs: 500
+    latencyCritMs: 3000
+    errorRateWarn: 0.2
+    errorRateCrit: 0.6
+```
+
+The operator passes these settings to broker pods and rolls them when they change.
+For standalone brokers, use `KAFSCALE_S3_HEALTH_WINDOW_SEC`,
+`KAFSCALE_S3_LATENCY_WARN_MS`, `KAFSCALE_S3_LATENCY_CRIT_MS`,
+`KAFSCALE_S3_ERROR_RATE_WARN` and `KAFSCALE_S3_ERROR_RATE_CRIT`, respectively.
+Error rates are fractions from 0 to 1. Tune thresholds using client-side latency;
+provider dashboards can exclude network and client overhead.
+
 ## Broker partition restore
 
 On first access after a broker restart, a partition rebuilds its in-memory segment

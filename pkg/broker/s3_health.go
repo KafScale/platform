@@ -17,6 +17,7 @@ package broker
 
 import (
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ const (
 
 // S3HealthConfig defines thresholds for transitioning between states.
 type S3HealthConfig struct {
+	Logger      *slog.Logger
 	Window      time.Duration
 	LatencyWarn time.Duration
 	LatencyCrit time.Duration
@@ -52,6 +54,8 @@ type S3HealthMonitor struct {
 	stateSince time.Time
 	avgLatency time.Duration
 	errorRate  float64
+	lastLog    time.Time
+	suppressed int
 }
 
 type s3Sample struct {
@@ -195,6 +199,21 @@ func (m *S3HealthMonitor) setStateLocked(now time.Time, next S3HealthState) {
 	if next == m.state {
 		return
 	}
+	previous := m.state
 	m.state = next
 	m.stateSince = now
+	if m.cfg.Logger != nil {
+		if !m.lastLog.IsZero() && now.Sub(m.lastLog) < 5*time.Second {
+			m.suppressed++
+			return
+		}
+		m.cfg.Logger.Warn("S3 health state changed", "previous_state", previous, "s3_state", next,
+			"avg_latency_ms", float64(m.avgLatency)/float64(time.Millisecond),
+			"latency_warn_ms", float64(m.cfg.LatencyWarn)/float64(time.Millisecond),
+			"latency_crit_ms", float64(m.cfg.LatencyCrit)/float64(time.Millisecond),
+			"error_rate", m.errorRate, "error_rate_warn", m.cfg.ErrorWarn, "error_rate_crit", m.cfg.ErrorCrit,
+			"suppressed_transitions", m.suppressed)
+		m.lastLog = now
+		m.suppressed = 0
+	}
 }
