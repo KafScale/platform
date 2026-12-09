@@ -625,6 +625,13 @@ kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
 kubectl -n PROXY_NAMESPACE rollout status deployment/CLUSTER-lfs-proxy --timeout=180s
 ```
 
+Without `allowDowngrade`, the API server rejects the lowering patch. With it,
+the operator applies the change and emits a `ProxyTLSDowngrade` Warning Event:
+
+```sh
+kubectl -n NAMESPACE get events --field-selector reason=ProxyTLSDowngrade
+```
+
 `ProxyTLSAllowDowngradeLeftOn` is the reason of the
 `ProxyTLSPolicyDowngradeBlocked=False` condition. Check that its
 `observedGeneration` matches the cluster's `metadata.generation`, and that the
