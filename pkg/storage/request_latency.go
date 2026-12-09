@@ -22,8 +22,6 @@ import (
 	"time"
 )
 
-// s3RequestTimer excludes request and response body transfer from health latency.
-// Clients without HTTP tracing and requests without a response use elapsed time.
 func s3RequestTimer(ctx context.Context) (context.Context, func() time.Duration) {
 	started := time.Now()
 	var mu sync.Mutex

@@ -82,6 +82,7 @@ func NewS3Client(ctx context.Context, cfg S3Config) (S3Client, error) {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
 		}
 		o.UsePathStyle = cfg.ForcePathStyle
+		o.ContinueHeaderThresholdBytes = -1
 		if cfg.MaxConnections > 0 {
 			o.HTTPClient = awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
 				t.MaxIdleConnsPerHost = cfg.MaxConnections

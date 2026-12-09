@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -80,6 +81,8 @@ type handler struct {
 	groupLeaseManager     *metadata.GroupLeaseManager
 	retentionSweepLease   *metadata.LeaseManager
 	s3Health              *broker.S3HealthMonitor
+	s3RejectLogMu         sync.Mutex
+	s3RejectLogLast       map[string]time.Time
 	s3Namespace           string
 	brokerInfo            protocol.MetadataBroker
 	logger                *slog.Logger
@@ -771,6 +774,25 @@ func (h *handler) logResponseWriteError(path string, err error) {
 	}
 }
 
+func (h *handler) logS3Rejection(api string, snap broker.S3HealthSnapshot) {
+	if h.logger == nil {
+		return
+	}
+	now := time.Now()
+	h.s3RejectLogMu.Lock()
+	if last := h.s3RejectLogLast[api]; !last.IsZero() && now.Sub(last) < 5*time.Second {
+		h.s3RejectLogMu.Unlock()
+		return
+	}
+	if h.s3RejectLogLast == nil {
+		h.s3RejectLogLast = make(map[string]time.Time)
+	}
+	h.s3RejectLogLast[api] = now
+	h.s3RejectLogMu.Unlock()
+	h.logger.Warn("request rejected due to S3 health", "api", api, "s3_state", snap.State,
+		"avg_latency_ms", float64(snap.AvgLatency)/float64(time.Millisecond), "error_rate", snap.ErrorRate)
+}
+
 func (h *handler) recordS3Op(op string, latency time.Duration, err error) {
 	if h.s3Health == nil {
 		return
@@ -1224,7 +1246,8 @@ func (h *handler) handleProduce(ctx context.Context, header *protocol.RequestHea
 				}
 				continue
 			}
-			if h.s3Health.State() == broker.S3StateUnavailable {
+			if snap := h.s3Health.Snapshot(); snap.State == broker.S3StateUnavailable {
+				h.logS3Rejection("Produce", snap)
 				p := kmsg.NewProduceResponseTopicPartition()
 				p.Partition = part.Partition
 				code, message := h.backpressureError()
@@ -2134,8 +2157,9 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			if h.traceKafka {
 				h.logger.Debug("fetch partition request", "topic", topicName, "partition", part.Partition, "fetch_offset", part.FetchOffset, "max_bytes", part.PartitionMaxBytes)
 			}
-			switch h.s3Health.State() {
+			switch snap := h.s3Health.Snapshot(); snap.State {
 			case broker.S3StateUnavailable:
+				h.logS3Rejection("Fetch", snap)
 				p := kmsg.NewFetchResponseTopicPartition()
 				p.RecordBatches = []byte{}
 				p.Partition = part.Partition
@@ -2467,7 +2491,7 @@ func newHandler(store metadata.Store, s3Client storage.S3Client, brokerInfo prot
 	if autoPartitions < 1 {
 		autoPartitions = 1
 	}
-	healthConfig := s3HealthConfigFromEnv()
+	healthConfig := s3HealthConfigFromEnv(logger)
 	healthConfig.Logger = logger
 	health := broker.NewS3HealthMonitor(healthConfig)
 	authorizer := buildAuthorizerFromEnv(logger)
@@ -2933,14 +2957,51 @@ func buildAuthorizerFromEnv(logger *slog.Logger) *acl.Authorizer {
 	return acl.NewAuthorizer(cfg)
 }
 
-func s3HealthConfigFromEnv() broker.S3HealthConfig {
-	return broker.S3HealthConfig{
-		Window:      time.Duration(parseEnvInt("KAFSCALE_S3_HEALTH_WINDOW_SEC", 60)) * time.Second,
-		LatencyWarn: time.Duration(parseEnvInt("KAFSCALE_S3_LATENCY_WARN_MS", 500)) * time.Millisecond,
-		LatencyCrit: time.Duration(parseEnvInt("KAFSCALE_S3_LATENCY_CRIT_MS", 3000)) * time.Millisecond,
-		ErrorWarn:   parseEnvFloat("KAFSCALE_S3_ERROR_RATE_WARN", 0.2),
-		ErrorCrit:   parseEnvFloat("KAFSCALE_S3_ERROR_RATE_CRIT", 0.6),
+func s3HealthConfigFromEnv(loggers ...*slog.Logger) broker.S3HealthConfig {
+	var invalid []string
+	duration := func(name string, fallback int64, unit time.Duration) time.Duration {
+		raw, set := os.LookupEnv(name)
+		if !set {
+			return time.Duration(fallback) * unit
+		}
+		value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || value <= 0 || value > math.MaxInt64/int64(unit) {
+			invalid = append(invalid, name)
+			value = fallback
+		}
+		return time.Duration(value) * unit
 	}
+	rate := func(name string, fallback float64) float64 {
+		raw, set := os.LookupEnv(name)
+		if !set {
+			return fallback
+		}
+		value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil || !(value > 0 && value <= 1) {
+			invalid = append(invalid, name)
+			return fallback
+		}
+		return value
+	}
+	cfg := broker.S3HealthConfig{
+		Window:      duration("KAFSCALE_S3_HEALTH_WINDOW_SEC", 60, time.Second),
+		LatencyWarn: duration("KAFSCALE_S3_LATENCY_WARN_MS", 500, time.Millisecond),
+		LatencyCrit: duration("KAFSCALE_S3_LATENCY_CRIT_MS", 3000, time.Millisecond),
+		ErrorWarn:   rate("KAFSCALE_S3_ERROR_RATE_WARN", 0.2),
+		ErrorCrit:   rate("KAFSCALE_S3_ERROR_RATE_CRIT", 0.6),
+	}
+	if cfg.LatencyWarn >= cfg.LatencyCrit {
+		invalid = append(invalid, "KAFSCALE_S3_LATENCY_WARN_MS >= KAFSCALE_S3_LATENCY_CRIT_MS")
+		cfg.LatencyWarn, cfg.LatencyCrit = 500*time.Millisecond, 3*time.Second
+	}
+	if cfg.ErrorWarn >= cfg.ErrorCrit {
+		invalid = append(invalid, "KAFSCALE_S3_ERROR_RATE_WARN >= KAFSCALE_S3_ERROR_RATE_CRIT")
+		cfg.ErrorWarn, cfg.ErrorCrit = 0.2, 0.6
+	}
+	if len(loggers) != 0 && loggers[0] != nil && len(invalid) != 0 {
+		loggers[0].Warn("invalid S3 health configuration; using defaults", "settings", invalid)
+	}
+	return cfg
 }
 
 func startupTimeoutFromEnv() time.Duration {

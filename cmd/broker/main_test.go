@@ -852,7 +852,7 @@ func TestConsumerGroupLifecycle(t *testing.T) {
 func TestProduceBackpressureDegraded(t *testing.T) {
 	t.Setenv("KAFSCALE_S3_LATENCY_WARN_MS", "1")
 	t.Setenv("KAFSCALE_S3_LATENCY_CRIT_MS", "60000")
-	t.Setenv("KAFSCALE_S3_ERROR_RATE_CRIT", "2.0")
+	t.Setenv("KAFSCALE_S3_ERROR_RATE_CRIT", "1.0")
 	store := metadata.NewInMemoryStore(defaultMetadata())
 	brokerInfo := protocol.MetadataBroker{NodeID: 1, Host: "localhost", Port: 19092}
 	handler := newHandler(store, &failingS3Client{}, brokerInfo, testLogger())
@@ -1656,7 +1656,7 @@ func TestProduceBackpressureErrorMessages(t *testing.T) {
 			if tc.name == "degraded" {
 				t.Setenv("KAFSCALE_S3_LATENCY_WARN_MS", "1")
 				t.Setenv("KAFSCALE_S3_LATENCY_CRIT_MS", "60000")
-				t.Setenv("KAFSCALE_S3_ERROR_RATE_CRIT", "2.0")
+				t.Setenv("KAFSCALE_S3_ERROR_RATE_CRIT", "1.0")
 			} else {
 				t.Setenv("KAFSCALE_S3_ERROR_RATE_CRIT", "0.1")
 			}

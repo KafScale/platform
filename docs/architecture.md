@@ -54,7 +54,19 @@ If caches miss, the broker fetches from S3.
 
 ## S3 Health Backpressure
 
-When the broker detects degraded or unavailable S3 health, it rejects Produce and Fetch requests with retriable error codes. Produce keeps `REQUEST_TIMED_OUT` (7) while S3 is degraded and `KAFKA_STORAGE_ERROR` (56) while it is unavailable or a request to it fails. Fetch uses `NOT_LEADER_OR_FOLLOWER` (6) while S3 is degraded and `KAFKA_STORAGE_ERROR` (56) while it is unavailable or a request to it fails, because the Java consumer throws an `IllegalStateException` from `poll()` when a fetch partition carries code 7, and it retries on 6 and 56. Produce v8 and later also return a message such as "object storage unavailable, retry later". Produce below v4 and Fetch v5 or below receive `NOT_LEADER_OR_FOLLOWER` (6) instead of `KAFKA_STORAGE_ERROR`, because those versions predate it, matching Kafka. Errors that do not come from S3 still return `UNKNOWN_SERVER_ERROR`. Clients retry until S3 recovers or their delivery timeout runs out.
+Only unavailable S3 health blocks Produce and Fetch before storage access, with
+`KAFKA_STORAGE_ERROR` (56). Degraded health remains a warning and metric; requests
+continue. An actual storage failure while health is degraded returns
+`REQUEST_TIMED_OUT` (7) for Produce and `NOT_LEADER_OR_FOLLOWER` (6) for Fetch.
+Other storage failures return `KAFKA_STORAGE_ERROR`. Fetch never uses code 7,
+because the Java consumer throws an `IllegalStateException` instead of retrying it.
+
+Produce v8 and later also return a message such as "object storage unavailable,
+retry later". Produce below v4 and Fetch v5 or below receive
+`NOT_LEADER_OR_FOLLOWER` instead of `KAFKA_STORAGE_ERROR`, because those versions
+predate it, matching Kafka. Fetch errors carry an empty, non-null record set so
+librdkafka can decode and retry them. Clients retry until S3 recovers or their
+delivery timeout runs out.
 
 ## Multi-Region S3 Reads (CRR)
 
