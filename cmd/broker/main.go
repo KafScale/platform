@@ -2099,6 +2099,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 				partitionResponses := make([]kmsg.FetchResponseTopicPartition, 0, len(topic.Partitions))
 				for _, part := range topic.Partitions {
 					p := kmsg.NewFetchResponseTopicPartition()
+					p.RecordBatches = []byte{}
 					p.Partition = part.Partition
 					p.ErrorCode = protocol.UNKNOWN_TOPIC_ID
 					partitionResponses = append(partitionResponses, p)
@@ -2116,6 +2117,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			partitionResponses := make([]kmsg.FetchResponseTopicPartition, 0, len(topic.Partitions))
 			for _, part := range topic.Partitions {
 				p := kmsg.NewFetchResponseTopicPartition()
+				p.RecordBatches = []byte{}
 				p.Partition = part.Partition
 				p.ErrorCode = protocol.TOPIC_AUTHORIZATION_FAILED
 				partitionResponses = append(partitionResponses, p)
@@ -2135,6 +2137,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			switch h.s3Health.State() {
 			case broker.S3StateDegraded, broker.S3StateUnavailable:
 				p := kmsg.NewFetchResponseTopicPartition()
+				p.RecordBatches = []byte{}
 				p.Partition = part.Partition
 				p.ErrorCode = h.fetchBackpressureErrorCode()
 				partitionResponses = append(partitionResponses, p)
@@ -2154,6 +2157,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 					errorCode = h.fetchBackpressureErrorCode()
 				}
 				p := kmsg.NewFetchResponseTopicPartition()
+				p.RecordBatches = []byte{}
 				p.Partition = part.Partition
 				p.ErrorCode = errorCode
 				partitionResponses = append(partitionResponses, p)
@@ -2171,6 +2175,7 @@ func (h *handler) fetchResponseOnce(ctx context.Context, header *protocol.Reques
 			if offsetErr != nil {
 				if errors.Is(offsetErr, metadata.ErrUnknownTopic) {
 					p := kmsg.NewFetchResponseTopicPartition()
+					p.RecordBatches = []byte{}
 					p.Partition = part.Partition
 					p.ErrorCode = protocol.UNKNOWN_TOPIC_OR_PARTITION
 					partitionResponses = append(partitionResponses, p)
