@@ -133,6 +133,54 @@ Console and MCP use `/healthz` for liveness. Their Helm readiness probes use `/r
 
 Operator-managed brokers use `/readyz` on the metrics port for Kubernetes readiness. Each check performs a live metadata read with a one-second deadline and checks the broker’s S3 health state. Unreachable etcd or an unavailable S3 state returns HTTP 503; degraded S3 remains ready. Kubernetes uses a two-second HTTP timeout and checks every five seconds, marking the broker NotReady after three failures. A successful check restores readiness. `/healthz` continues to report process liveness independently of etcd.
 
+## S3 health and backpressure
+
+Degraded S3 remains a warning signal: Produce and Fetch continue, and the health
+metric stays degraded. Only unavailable S3 blocks requests. Actual storage failures
+still return a retryable error even when the monitor is healthy or degraded.
+
+For segment uploads and downloads, health latency measures the wait from the end
+of the HTTP request upload to the first response byte. Request and response body
+transfer time is excluded, so larger segments do not by themselves trip the
+threshold. The AWS client disables `Expect: 100-continue` so an interim response
+cannot replace the final response timing. Each operation contributes one outcome;
+HTTP retries and multi-request index verification use the final request's response
+wait. Requests without a response, clients without HTTP tracing,
+and the small startup probe use elapsed operation time. The error rate still
+includes failed operations, including body read failures. A response body that
+stalls after headers does not increase this latency; its eventual error or context
+timeout contributes to the error rate.
+
+State transitions produce a WARN with the previous and current state, average
+latency, latency thresholds and error rate thresholds. Transitions into unavailable
+always log, including immediately after a degraded warning. Other transitions are
+limited to one per five seconds; the next logged transition reports the suppressed
+count. Produce and Fetch each log their first S3 health rejection per five seconds
+at WARN, even with tracing off. Metrics always reflect the current state.
+
+Configure all operator-managed brokers through Helm:
+
+```yaml
+operator:
+  s3Health:
+    windowSeconds: 60
+    latencyWarnMs: 500
+    latencyCritMs: 3000
+    errorRateWarn: 0.2
+    errorRateCrit: 0.6
+```
+
+The operator passes these settings to broker pods and rolls them when they change.
+For standalone brokers, use `KAFSCALE_S3_HEALTH_WINDOW_SEC`,
+`KAFSCALE_S3_LATENCY_WARN_MS`, `KAFSCALE_S3_LATENCY_CRIT_MS`,
+`KAFSCALE_S3_ERROR_RATE_WARN` and `KAFSCALE_S3_ERROR_RATE_CRIT`, respectively.
+Durations must be positive and error rates must be finite fractions greater than
+zero and at most one. Warn thresholds must be lower than their critical thresholds.
+Invalid settings produce one startup WARN and fall back to their defaults; an
+invalid warn/critical ordering resets that pair to defaults. Tune thresholds using
+client-side latency;
+provider dashboards can exclude network and client overhead.
+
 ## Broker partition restore
 
 On first access after a broker restart, a partition rebuilds its in-memory segment
@@ -1061,9 +1109,9 @@ export KAFSCALE_S3_READ_REGION=eu-west-1
 - `KAFSCALE_LOG_LEVEL`: Log level (`debug`, `info`, `warn`, `error`).
 - `KAFSCALE_TRACE_KAFKA`: Enable protocol tracing (`true/false`).
 - `KAFSCALE_THROUGHPUT_WINDOW_SEC`: Throughput window size seconds.
-- `KAFSCALE_S3_HEALTH_WINDOW_SEC`: S3 health sampling window seconds.
-- `KAFSCALE_S3_LATENCY_WARN_MS`, `KAFSCALE_S3_LATENCY_CRIT_MS`: Latency thresholds.
-- `KAFSCALE_S3_ERROR_RATE_WARN`, `KAFSCALE_S3_ERROR_RATE_CRIT`: Error-rate thresholds.
+- `KAFSCALE_S3_HEALTH_WINDOW_SEC`: S3 health sampling window seconds. Helm `operator.s3Health.windowSeconds` (default `60`).
+- `KAFSCALE_S3_LATENCY_WARN_MS`, `KAFSCALE_S3_LATENCY_CRIT_MS`: Request latency thresholds. Helm `operator.s3Health.latencyWarnMs` and `operator.s3Health.latencyCritMs` (defaults `500` and `3000`).
+- `KAFSCALE_S3_ERROR_RATE_WARN`, `KAFSCALE_S3_ERROR_RATE_CRIT`: Error-rate thresholds. Helm `operator.s3Health.errorRateWarn` and `operator.s3Health.errorRateCrit` (defaults `0.2` and `0.6`). See [S3 health and backpressure](#s3-health-and-backpressure) for validation and fallback behavior.
 - `KAFSCALE_STARTUP_TIMEOUT_SEC`: Broker startup timeout.
 - `KAFSCALE_S3_PROBE_PREFIX`: Prefix for the broker startup S3 probe (default `__health/`). The operator passes its own value to brokers. Helm `operator.s3Probe.prefix`.
 - `KAFSCALE_S3_PROBE_SKIP_DELETE`: Keep the broker startup probe and the operator snapshot access probe instead of deleting them (`true` to enable). The operator passes its own value to brokers. Helm `operator.s3Probe.skipDelete`.

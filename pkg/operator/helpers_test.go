@@ -1818,3 +1818,31 @@ func TestLegacySnapshotLocation(t *testing.T) {
 		})
 	}
 }
+
+func TestBrokerS3HealthConfiguration(t *testing.T) {
+	values := map[string]string{
+		"KAFSCALE_S3_HEALTH_WINDOW_SEC": "120",
+		"KAFSCALE_S3_LATENCY_WARN_MS":   "800",
+		"KAFSCALE_S3_LATENCY_CRIT_MS":   "5000",
+		"KAFSCALE_S3_ERROR_RATE_WARN":   "0.3",
+		"KAFSCALE_S3_ERROR_RATE_CRIT":   "0.7",
+	}
+	for name, value := range values {
+		t.Setenv(name, value)
+	}
+	container := (&ClusterReconciler{}).brokerContainer(&kafscalev1.KafscaleCluster{}, nil)
+	for name, want := range values {
+		found := false
+		for _, env := range container.Env {
+			if env.Name == name {
+				found = true
+				if env.Value != want {
+					t.Fatalf("%s=%s, want %s", name, env.Value, want)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("missing broker setting %s", name)
+		}
+	}
+}

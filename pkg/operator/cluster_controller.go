@@ -491,7 +491,7 @@ func (r *ClusterReconciler) brokerContainer(cluster *kafscalev1.KafscaleCluster,
 	if val := strings.TrimSpace(os.Getenv("KAFSCALE_PROXY_PROTOCOL")); val != "" {
 		env = append(env, corev1.EnvVar{Name: "KAFSCALE_PROXY_PROTOCOL", Value: val})
 	}
-	for _, name := range []string{s3ProbePrefixEnv, s3ProbeSkipDeleteEnv} {
+	for _, name := range []string{s3ProbePrefixEnv, s3ProbeSkipDeleteEnv, "KAFSCALE_S3_HEALTH_WINDOW_SEC", "KAFSCALE_S3_LATENCY_WARN_MS", "KAFSCALE_S3_LATENCY_CRIT_MS", "KAFSCALE_S3_ERROR_RATE_WARN", "KAFSCALE_S3_ERROR_RATE_CRIT"} {
 		if val := strings.TrimSpace(os.Getenv(name)); val != "" {
 			env = append(env, corev1.EnvVar{Name: name, Value: val})
 		}

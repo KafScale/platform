@@ -16,8 +16,12 @@
 package broker
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,5 +176,77 @@ func TestS3HealthWindowExpiry(t *testing.T) {
 	monitor.mu.Unlock()
 	if snap := monitor.Snapshot(); snap.ErrorRate != 0 || snap.AvgLatency != 0 || snap.State != S3StateHealthy {
 		t.Fatalf("expired window retained: %+v", snap)
+	}
+}
+
+func TestS3HealthTransitionWarnings(t *testing.T) {
+	var output bytes.Buffer
+	m := NewS3HealthMonitor(S3HealthConfig{Logger: slog.New(slog.NewTextHandler(&output, nil))})
+	m.RecordOperation("upload", time.Second, nil)
+	for _, want := range []string{"level=WARN", "s3_state=degraded", "avg_latency_ms=1000", "latency_warn_ms=500", "latency_crit_ms=3000", "error_rate=0"} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("missing %q: %s", want, output.String())
+		}
+	}
+	m.RecordOperation("upload", time.Second, nil)
+	if strings.Count(output.String(), "level=WARN") != 1 {
+		t.Fatal("unchanged state logged")
+	}
+	m.RecordOperation("upload", 20*time.Second, nil)
+	if strings.Count(output.String(), "level=WARN") != 2 || !strings.Contains(output.String(), "s3_state=unavailable") {
+		t.Fatal("blocking transition was suppressed")
+	}
+	m.mu.Lock()
+	m.lastLog = time.Now().Add(-6 * time.Second)
+	m.samples = nil
+	m.mu.Unlock()
+	if m.State() != S3StateHealthy {
+		t.Fatal("expired samples did not recover")
+	}
+	if !strings.Contains(output.String(), "s3_state=healthy") || !strings.Contains(output.String(), "suppressed_transitions=0") {
+		t.Fatal(output.String())
+	}
+}
+
+func TestS3HealthFlappingWarningsAreLimited(t *testing.T) {
+	var output bytes.Buffer
+	m := NewS3HealthMonitor(S3HealthConfig{MaxSamples: 1, Logger: slog.New(slog.NewTextHandler(&output, nil))})
+	for range 10 {
+		m.RecordOperation("upload", time.Second, nil)
+		m.RecordOperation("upload", time.Millisecond, nil)
+	}
+	if strings.Count(output.String(), "level=WARN") != 1 {
+		t.Fatalf("flapping logs were not limited: %s", output.String())
+	}
+	m.mu.Lock()
+	m.lastLog = time.Now().Add(-6 * time.Second)
+	m.mu.Unlock()
+	m.RecordOperation("upload", time.Second, nil)
+	if !strings.Contains(output.String(), "suppressed_transitions=19") {
+		t.Fatal(output.String())
+	}
+}
+
+func TestS3HealthRejectsInvalidConfiguration(t *testing.T) {
+	for _, cfg := range []S3HealthConfig{
+		{ErrorWarn: math.NaN(), ErrorCrit: math.Inf(1)},
+		{ErrorWarn: -1, ErrorCrit: 2},
+		{ErrorWarn: 0.8, ErrorCrit: 0.3},
+		{LatencyWarn: time.Hour, LatencyCrit: time.Second},
+		{Window: -time.Second, LatencyWarn: -time.Second, LatencyCrit: -time.Second, MaxSamples: -1},
+	} {
+		var output bytes.Buffer
+		cfg.Logger = slog.New(slog.NewTextHandler(&output, nil))
+		m := NewS3HealthMonitor(cfg)
+		if m.cfg.ErrorWarn <= 0 || m.cfg.ErrorWarn >= m.cfg.ErrorCrit || m.cfg.ErrorCrit > 1 || math.IsNaN(m.cfg.ErrorWarn) || math.IsNaN(m.cfg.ErrorCrit) || m.cfg.LatencyWarn <= 0 || m.cfg.LatencyWarn >= m.cfg.LatencyCrit || m.cfg.Window <= 0 || m.cfg.MaxSamples <= 0 {
+			t.Fatalf("invalid normalized configuration: %+v", m.cfg)
+		}
+		if strings.Count(output.String(), "level=WARN") != 1 {
+			t.Fatalf("want one configuration warning: %s", output.String())
+		}
+		m.RecordOperation("upload", time.Millisecond, errors.New("offline"))
+		if m.State() != S3StateUnavailable {
+			t.Fatalf("invalid config disabled health checks: %+v", m.cfg)
+		}
 	}
 }
