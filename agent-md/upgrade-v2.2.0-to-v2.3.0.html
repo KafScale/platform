@@ -3,11 +3,7 @@ layout: null
 sitemap: false
 permalink: /upgrade/v2.2.0-to-v2.3.0/index.md
 ---
-# Upgrading from KafScale 2.2.0 to 2.3.0
 
-> Upgrade from v2.2.0 to v2.3.0, including the optional one-way proxy TLS floor guard.
-
-Canonical page: https://kafscale.io/upgrade/v2.2.0-to-v2.3.0/
 <!--
 Copyright 2026 Alexander Alten (novatechflow), NovaTechflow (novatechflow.com).
 This project is supported and financed by Scalytics, Inc. (www.scalytics.io).
@@ -25,6 +21,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+# Upgrading from KafScale 2.2.0 to 2.3.0
+
+> Upgrade from v2.2.0 to v2.3.0, including the optional one-way proxy TLS floor guard.
+
+Canonical page: https://kafscale.io/upgrade/v2.2.0-to-v2.3.0/
 # Upgrading from v2.2.0 to v2.3.0
 
 This guide moves a v2.2.0 cluster to v2.3.0. Back to the [upgrade guide](/upgrade/).
@@ -53,13 +54,13 @@ Stage A:
 - **Operator CRD condition:** the operator compares the served `KafscaleCluster` CRD with the schema it was built with and sets the condition `KafscaleClusterCRDCurrent` on every cluster. With the 2.2.0 CRD it is False with the reason `KafscaleClusterCRDOutdated` and names the missing fields, and the operator emits a Warning Event and logs an INFO line prefixed with `WARNING:`, also at start. This is expected after Stage A. `Ready` does not change. The operator ClusterRole gains `get` on the `kafscaleclusters.kafscale.io` CRD.
 - **Chart defaults:** the chart installs no admission policy, no floor and no hook Job. The operator ClusterRole gains access to `clusterproxytlsfloors`, which is harmless while the guard is off.
 - **Go 1.27 for source builds:** building from source needs Go 1.27 or later. The proxy uses the ML-KEM-1024 key exchange and ML-DSA certificate support that Go 1.27 added to `crypto/tls` and `crypto/x509`. Release images are already built.
-- **SQL processor:** `WHERE` filters and topic name quoting change. See the [SQL processor user guide](https://github.com/KafScale/platform/blob/main/addons/processors/sql-processor/user-guide.md).
+- **SQL processor:** `WHERE` filters and topic name quoting change. See the [SQL processor user guide](https://github.com/KafScale/platform/blob/v2.3.0/addons/processors/sql-processor/user-guide.md).
   - `WHERE` is joined with `AND` on `_partition`, `_offset`, `_ts` and `_key`. Joins do not accept `WHERE` filters.
   - `_ts` accepts epoch milliseconds or a quoted timestamp such as `'2026-01-01 10:00:00'`, `'2026-01-01T10:00:00Z'` or `'2026-01-01'`. Use `LAST <duration>` for a window relative to now. A bare number is milliseconds, so epoch seconds match nothing. A timestamp without a zone is UTC. A date without a time is 00:00:00.000 UTC, so `_ts <= '2026-01-01'` leaves out the rest of that day. `BETWEEN` includes both ends. `<` and `>` are exact to the millisecond.
   - `_key = '<text>'` compares the record key. Double a single quote to write one inside the text.
   - Topic names that contain a hyphen or keep their case must be double quoted, for example `FROM "Orders"` or `FROM "c-zstd"`. Unquoted names are lowercased, so `FROM Orders` looks for `orders` and fails with `unknown topic` when only `Orders` exists. Qualified columns and aliases follow the same rule.
   - A query on a topic that has no current data and is not known to the metadata fails with `unknown topic`. Old segments of a deleted topic do not count. A known topic without data returns zero rows. The metadata is a cached snapshot, so a topic created in the last few seconds can report `unknown topic` until the snapshot refreshes.
-- **Iceberg processor:** a record with no usable value for a `required: true` column is skipped and counted as `missing_required`. Only topics named in `mappings` are listed. A verified segment footer is remembered while the segment stays in the listing. See the [Iceberg processor user guide](https://github.com/KafScale/platform/blob/main/addons/processors/iceberg-processor/user-guide.md).
+- **Iceberg processor:** a record with no usable value for a `required: true` column is skipped and counted as `missing_required`. Only topics named in `mappings` are listed. A verified segment footer is remembered while the segment stays in the listing. See the [Iceberg processor user guide](https://github.com/KafScale/platform/blob/v2.3.0/addons/processors/iceberg-processor/user-guide.md).
 - **etcd snapshot fallback:** the fallback to the old snapshot bucket from the 2.2 upgrade is still in v2.3.0. v2.4 removes it. If you skipped the snapshot copy in the [2.1 to 2.2 guide](/upgrade/v2.1.0-to-v2.2.0/#before-you-start), do it now.
 
 Stage B (optional):
@@ -317,6 +318,73 @@ kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{range .status.con
 
 - **Stage A:** KafScale does not offer a supported rollback to v2.2.0 once the cluster runs v2.3.0. The upgrade rewrites no S3 objects.
 - **Stage B:** no. The move is one way. For operator-managed proxies, turning the guard flag off keeps the policies, the floors and the TLS requirement in place, and the cluster stays on v2.3.0. Managed proxies retain the enforcement required by a strict floor and can still roll out. This is the intended result, not a failed rollback.
+
+## Lower a retained strict policy after guard off
+
+For operator-managed proxies, turning the guard off after `pq-strict` retains
+the strict TLS floor and its rejection behavior. As a cluster administrator,
+explicitly lower that floor to `hybrid-cnsa` to accept classical TLS 1.3 clients again. This keeps the admission
+policies and floors installed.
+
+The Kafka listener requires TLS 1.3 in every mode. Only the LFS HTTPS endpoint
+accepts TLS 1.2 before strict enforcement; lowering the retained strict floor
+restores that behavior. It never enables TLS 1.2 on Kafka.
+
+Replace `NAMESPACE`, `CLUSTER` and `PROXY_NAMESPACE` with your cluster's namespace,
+name and proxy namespace. Use `spec.lfsProxy.namespace` when set, or the cluster's
+own namespace when it is unset. First inspect the spec and the
+`ProxyTLSPolicyDowngradeBlocked` condition: approval applies every pending change,
+including a held image or namespace change. Resolve any isolation or forwarding
+key rotation warning before proceeding.
+
+```sh
+kubectl -n NAMESPACE get kafscalecluster CLUSTER -o yaml
+```
+
+Arm fresh consent by setting `allowDowngrade` to false and waiting for the
+operator to observe it. This is safe when it is already false:
+
+```sh
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+generation=$(kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{.metadata.generation}')
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].observedGeneration}'="$generation" \
+  --timeout=180s
+```
+
+Patch the profile and consent together, preserving the existing `requirePQ`
+setting. A separate consent-only patch can be consumed before the policy change
+arrives:
+
+```sh
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"profile":"hybrid-cnsa","allowDowngrade":true}}}}}'
+generation=$(kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{.metadata.generation}')
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].observedGeneration}'="$generation" \
+  --timeout=180s
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].reason}'=ProxyTLSAllowDowngradeLeftOn \
+  --timeout=180s
+kubectl -n PROXY_NAMESPACE rollout status deployment/CLUSTER-lfs-proxy --timeout=180s
+```
+
+`ProxyTLSAllowDowngradeLeftOn` is the reason of the
+`ProxyTLSPolicyDowngradeBlocked=False` condition. Check that its
+`observedGeneration` matches the cluster's `metadata.generation`, and that the
+rolled Deployment uses `hybrid-cnsa`, before clearing consent. If a wait fails,
+inspect the condition and operator logs before continuing.
+
+```sh
+kubectl -n NAMESPACE get kafscalecluster CLUSTER -o yaml
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+```
+
+After the rollout, a classical `X25519` client can connect to Kafka using TLS 1.3,
+and TLS 1.2 can connect to LFS HTTPS. Kafka continues to refuse TLS 1.2. Verify with
+your configured client certificates and trusted CA.
 
 ## Appendix: removing the guard objects (support only)
 

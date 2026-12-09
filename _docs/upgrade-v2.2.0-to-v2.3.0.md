@@ -318,6 +318,73 @@ kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{range .status.con
 - **Stage A:** KafScale does not offer a supported rollback to v2.2.0 once the cluster runs v2.3.0. The upgrade rewrites no S3 objects.
 - **Stage B:** no. The move is one way. For operator-managed proxies, turning the guard flag off keeps the policies, the floors and the TLS requirement in place, and the cluster stays on v2.3.0. Managed proxies retain the enforcement required by a strict floor and can still roll out. This is the intended result, not a failed rollback.
 
+## Lower a retained strict policy after guard off
+
+For operator-managed proxies, turning the guard off after `pq-strict` retains
+the strict TLS floor and its rejection behavior. As a cluster administrator,
+explicitly lower that floor to `hybrid-cnsa` to accept classical TLS 1.3 clients again. This keeps the admission
+policies and floors installed.
+
+The Kafka listener requires TLS 1.3 in every mode. Only the LFS HTTPS endpoint
+accepts TLS 1.2 before strict enforcement; lowering the retained strict floor
+restores that behavior. It never enables TLS 1.2 on Kafka.
+
+Replace `NAMESPACE`, `CLUSTER` and `PROXY_NAMESPACE` with your cluster's namespace,
+name and proxy namespace. Use `spec.lfsProxy.namespace` when set, or the cluster's
+own namespace when it is unset. First inspect the spec and the
+`ProxyTLSPolicyDowngradeBlocked` condition: approval applies every pending change,
+including a held image or namespace change. Resolve any isolation or forwarding
+key rotation warning before proceeding.
+
+```sh
+kubectl -n NAMESPACE get kafscalecluster CLUSTER -o yaml
+```
+
+Arm fresh consent by setting `allowDowngrade` to false and waiting for the
+operator to observe it. This is safe when it is already false:
+
+```sh
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+generation=$(kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{.metadata.generation}')
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].observedGeneration}'="$generation" \
+  --timeout=180s
+```
+
+Patch the profile and consent together, preserving the existing `requirePQ`
+setting. A separate consent-only patch can be consumed before the policy change
+arrives:
+
+```sh
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"profile":"hybrid-cnsa","allowDowngrade":true}}}}}'
+generation=$(kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{.metadata.generation}')
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].observedGeneration}'="$generation" \
+  --timeout=180s
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].reason}'=ProxyTLSAllowDowngradeLeftOn \
+  --timeout=180s
+kubectl -n PROXY_NAMESPACE rollout status deployment/CLUSTER-lfs-proxy --timeout=180s
+```
+
+`ProxyTLSAllowDowngradeLeftOn` is the reason of the
+`ProxyTLSPolicyDowngradeBlocked=False` condition. Check that its
+`observedGeneration` matches the cluster's `metadata.generation`, and that the
+rolled Deployment uses `hybrid-cnsa`, before clearing consent. If a wait fails,
+inspect the condition and operator logs before continuing.
+
+```sh
+kubectl -n NAMESPACE get kafscalecluster CLUSTER -o yaml
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+```
+
+After the rollout, a classical `X25519` client can connect to Kafka using TLS 1.3,
+and TLS 1.2 can connect to LFS HTTPS. Kafka continues to refuse TLS 1.2. Verify with
+your configured client certificates and trusted CA.
+
 ## Appendix: removing the guard objects (support only)
 
 This is not a way to turn the guard off and it is not a rollback to 2.2. Use it only when KafScale support asks for it, for example before you remove a release for good. The cluster stays on v2.3.0.
