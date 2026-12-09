@@ -14,7 +14,7 @@ This guide turns on what KafScale v2.3.0 offers today: hybrid post-quantum key e
 
 What you get, and what you do not:
 
-- **Quantum-ready key exchange.** With the guard on, `hybrid-cnsa` observes: the proxy accepts every client and warns with its address. `pq-strict` then accepts only pure ML-KEM-1024 on TLS 1.3. Only guard on together with `pq-strict` rejects clients. With the guard off, every profile only logs.
+- **Quantum-ready key exchange.** With the guard on, `hybrid-cnsa` observes: the proxy accepts every client and warns with its address. `pq-strict` then accepts only pure ML-KEM-1024 on TLS 1.3. Only guard on together with `pq-strict` rejects clients. With the guard never enabled, every profile only logs. Turning it off after strict enforcement retains the strict floor until an administrator explicitly lowers it (step 7).
 - **Classical certificates.** This guide uses ECDSA P-384, the curve CNSA 2.0 style setups use for classical certificates. They are not post-quantum, so the proxy logs a `classical_cert` warning. That is expected. KafScale does not issue ML-DSA certificates, Java clients cannot verify them until JDK 28, and cert-manager can only issue them in a pre-release behind a feature gate.
 - **No encryption inside the cluster yet.** Proxy to broker, etcd and the console stay plaintext. See [the roadmap](/quantum-resistant/#the-path-to-quantum-resistance).
 
@@ -574,20 +574,70 @@ spec:
 
 A policy is a floor, and lowering it takes a deliberate step. With the guard on, only a cluster administrator may lower the policy of a KafscaleCluster or set `allowDowngrade`. The same rule holds after you turn the guard setting off, as long as a strict policy is retained. Use this to move from `pq-strict` to `hybrid-cnsa`, or to drop `requirePQ`, as a consented downgrade of the TLS requirement. This is not a removal of the guard and not a rollback to 2.2. Enabling the guard is a one-way move. Turning `operator.proxyTLSFloorGuard.enabled` off leaves the cluster on 2.3.0, and the admission policies and TLS floors of an operator-managed proxy stay. KafScale does not offer a way to turn the policy off completely as a normal step. If support asks you to remove the objects, use the [support appendix](/upgrade/v2.2.0-to-v2.3.0/#appendix-removing-the-guard-objects-support-only).
 
-**Operator-managed proxy.** The operator must first have seen `allowDowngrade: false`. Then, as a cluster administrator, change the policy and set `allowDowngrade` in the same update, then set it back:
+### Operator-managed proxy: lower a retained strict policy
 
-```bash
-kubectl -n kafscale patch kafscalecluster kafscale --type merge \
-  -p '{"spec":{"proxy":{"tls":{"pq":{"profile":"hybrid-cnsa","allowDowngrade":true}}}}}'
-kubectl -n kafscale patch kafscalecluster kafscale --type merge \
+Turning the guard off after `pq-strict` retains the strict TLS floor and its
+rejection behavior. As a cluster administrator, explicitly lower that floor to
+`hybrid-cnsa` to accept classical TLS 1.3 clients again. This keeps the admission
+policies and floors installed.
+
+The Kafka listener requires TLS 1.3 in every mode. Only the LFS HTTPS endpoint
+accepts TLS 1.2 before strict enforcement; lowering the retained strict floor
+restores that behavior. It never enables TLS 1.2 on Kafka.
+
+Replace `NAMESPACE`, `CLUSTER` and `PROXY_NAMESPACE` with your cluster's namespace,
+name and proxy namespace (by default `CLUSTER-proxy`). First inspect the spec and
+`ProxyTLSPolicyDowngradeBlocked` condition: approval applies every pending change,
+including a held image or namespace change. Resolve any isolation or forwarding
+key rotation warning before proceeding.
+
+```sh
+kubectl -n NAMESPACE get kafscalecluster CLUSTER -o yaml
+```
+
+Arm fresh consent by setting `allowDowngrade` to false and waiting for the
+operator to observe it. This is safe when it is already false:
+
+```sh
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+generation=$(kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{.metadata.generation}')
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].observedGeneration}'="$generation" \
+  --timeout=180s
+```
+
+Patch the intended policy and consent together; a separate consent-only patch can
+be consumed before the policy change arrives:
+
+```sh
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"profile":"hybrid-cnsa","requirePQ":false,"allowDowngrade":true}}}}}'
+generation=$(kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{.metadata.generation}')
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].observedGeneration}'="$generation" \
+  --timeout=180s
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].reason}'=ProxyTLSAllowDowngradeLeftOn \
+  --timeout=180s
+kubectl -n PROXY_NAMESPACE rollout status deployment/CLUSTER-lfs-proxy --timeout=180s
+```
+
+`ProxyTLSAllowDowngradeLeftOn` is the reason of the
+`ProxyTLSPolicyDowngradeBlocked=False` condition. Check that its
+`observedGeneration` matches the cluster's `metadata.generation`, and that the
+rolled Deployment uses `hybrid-cnsa`, before clearing consent. If a wait fails,
+inspect the condition and operator logs before continuing.
+
+```sh
+kubectl -n NAMESPACE get kafscalecluster CLUSTER -o yaml
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
   -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
 ```
 
-Without `allowDowngrade`, the API server rejects the first patch. With it, the operator applies the change and emits a `ProxyTLSDowngrade` Warning Event:
-
-```bash
-kubectl -n kafscale get events --field-selector reason=ProxyTLSDowngrade
-```
+After the rollout, a classical `X25519` client can connect to Kafka using TLS 1.3,
+and TLS 1.2 can connect to LFS HTTPS. Kafka continues to refuse TLS 1.2. Verify with
+your configured client certificates and trusted CA.
 
 **Standalone Helm proxy.** This takes two steps by two kinds of user. The floor is a cluster scoped `ClusterProxyTLSFloor`, created by the hook Job. First, someone who can write `ClusterProxyTLSFloor` objects, normally a cluster administrator, marks the floor as allowed to move down:
 

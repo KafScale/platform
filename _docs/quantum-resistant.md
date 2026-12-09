@@ -409,3 +409,68 @@ Not with a normal edit. A downgrade needs allowDowngrade in the same change. Wit
 - [MinIO: add support for X25519MLKEM768](https://github.com/minio/minio/pull/21435)
 - [JEP 527: post-quantum hybrid key exchange for TLS 1.3](https://openjdk.org/jeps/527) and [JDK 28 early-access notes](https://jdk.java.net/28/release-notes)
 - [Draft CNSA 2.0 TLS profile](https://datatracker.ietf.org/doc/html/draft-becker-cnsa2-tls-profile-06)
+
+## Lower a retained strict policy after guard off
+
+Turning the guard off after `pq-strict` retains the strict TLS floor and its
+rejection behavior. As a cluster administrator, explicitly lower that floor to
+`hybrid-cnsa` to accept classical TLS 1.3 clients again. This keeps the admission
+policies and floors installed.
+
+The Kafka listener requires TLS 1.3 in every mode. Only the LFS HTTPS endpoint
+accepts TLS 1.2 before strict enforcement; lowering the retained strict floor
+restores that behavior. It never enables TLS 1.2 on Kafka.
+
+Replace `NAMESPACE`, `CLUSTER` and `PROXY_NAMESPACE` with your cluster's namespace,
+name and proxy namespace (by default `CLUSTER-proxy`). First inspect the spec and
+`ProxyTLSPolicyDowngradeBlocked` condition: approval applies every pending change,
+including a held image or namespace change. Resolve any isolation or forwarding
+key rotation warning before proceeding.
+
+```sh
+kubectl -n NAMESPACE get kafscalecluster CLUSTER -o yaml
+```
+
+Arm fresh consent by setting `allowDowngrade` to false and waiting for the
+operator to observe it. This is safe when it is already false:
+
+```sh
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+generation=$(kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{.metadata.generation}')
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].observedGeneration}'="$generation" \
+  --timeout=180s
+```
+
+Patch the intended policy and consent together; a separate consent-only patch can
+be consumed before the policy change arrives:
+
+```sh
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"profile":"hybrid-cnsa","requirePQ":false,"allowDowngrade":true}}}}}'
+generation=$(kubectl -n NAMESPACE get kafscalecluster CLUSTER -o jsonpath='{.metadata.generation}')
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].observedGeneration}'="$generation" \
+  --timeout=180s
+kubectl -n NAMESPACE wait kafscalecluster CLUSTER \
+  --for=jsonpath='{.status.conditions[?(@.type=="ProxyTLSPolicyDowngradeBlocked")].reason}'=ProxyTLSAllowDowngradeLeftOn \
+  --timeout=180s
+kubectl -n PROXY_NAMESPACE rollout status deployment/CLUSTER-lfs-proxy --timeout=180s
+```
+
+`ProxyTLSAllowDowngradeLeftOn` is the reason of the
+`ProxyTLSPolicyDowngradeBlocked=False` condition. Check that its
+`observedGeneration` matches the cluster's `metadata.generation`, and that the
+rolled Deployment uses `hybrid-cnsa`, before clearing consent. If a wait fails,
+inspect the condition and operator logs before continuing.
+
+```sh
+kubectl -n NAMESPACE get kafscalecluster CLUSTER -o yaml
+kubectl -n NAMESPACE patch kafscalecluster CLUSTER --type merge \
+  -p '{"spec":{"proxy":{"tls":{"pq":{"allowDowngrade":false}}}}}'
+```
+
+After the rollout, a classical `X25519` client can connect to Kafka using TLS 1.3,
+and TLS 1.2 can connect to LFS HTTPS. Kafka continues to refuse TLS 1.2. Verify with
+your configured client certificates and trusted CA.
