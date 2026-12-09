@@ -47,20 +47,20 @@ description: Kafka-compatible streaming with stateless brokers, S3-native storag
 </section>
 
 <section class="section">
-  <h2>What's new in v2.2.0</h2>
-  <p>The current release is <a href="/releases/v2.2.0/">v2.2.0</a>.</p>
+  <h2>What's new in v2.3.0</h2>
+  <p>The current release is <a href="/releases/v2.3.0/">v2.3.0</a>.</p>
   <div class="grid grid-3x2">
     <div class="card">
-      <h3>Kafka tools work as usual</h3>
-      <p>Create topics without counts, change topic configs with <code>kafka-configs.sh --alter</code>, look up offsets by time, and reset groups with <code>--to-datetime</code>. The Kafka CLI, kcat and Kpow were checked against v2.2.0. <a href="/kafka-tools/">Kafka tools</a></p>
+      <h3>Post-quantum proxy TLS</h3>
+      <p>The proxy logs and counts the key exchange of every TLS handshake on its Kafka and LFS HTTPS listeners and warns about weak cryptography with the client address. Hybrid X25519MLKEM768 is the default, and the pq-strict profile accepts only ML-KEM-1024 on TLS 1.3. <a href="/quantum-resistant/">Quantum resistant?</a></p>
     </div>
     <div class="card">
-      <h3>Faster SQL scans</h3>
-      <p>A cold query now reads each segment once. Parallel reads, a segment cache and a decompression limit are configurable. Gzip, snappy, lz4 and zstd batches decode in both the SQL and Iceberg processors. <a href="/processors/sql/">SQL processor</a></p>
+      <h3>The quantum guard</h3>
+      <p>The optional operator guard protects the proxy TLS policy with admission policies. With the guard on, only a cluster administrator can lower the policy, so tenants cannot downgrade it. <a href="/howto/quantum-ready-encryption/">Quantum-ready encryption</a></p>
     </div>
     <div class="card">
-      <h3>Iceberg tables on Cloudflare R2</h3>
-      <p>The Iceberg processor writes topics into R2 Data Catalog. A how-to covers the bucket, Helm values, etcd snapshots and a DuckDB query. <a href="/howto/cloudflare-r2/">R2 how-to</a> · <a href="/releases/v2.2.0/">Release notes</a></p>
+      <h3>See every weak client</h3>
+      <p>The console shows the guard in Cluster Health and lists weak and rejected clients with IP, certificate subject, listener and reason. The upgrade from v2.2.0 is a plain helm upgrade, and the guard is a separate opt-in step. <a href="/upgrade/v2.2.0-to-v2.3.0/">Upgrade guide</a> · <a href="/releases/v2.3.0/">Release notes</a></p>
     </div>
   </div>
 </section>

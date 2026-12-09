@@ -19,21 +19,21 @@ Kafka-compatible streaming platform. Scale streaming and analytics cloud-native 
 - [View on GitHub](https://github.com/KafScale/platform)
 - [Demos](https://kafscale.io/demos/) for the CLI, schema registry, MCP, ops and processor walkthroughs
 
-The current release is [v2.2.0](https://kafscale.io/releases/v2.2.0/).
+The current release is [v2.3.0](https://kafscale.io/releases/v2.3.0/).
 
-## What's new in v2.2.0
+## What's new in v2.3.0
 
-### Kafka tools work as usual
+### Post-quantum proxy TLS
 
-Create topics without counts, change topic configs with kafka-configs.sh --alter, look up offsets by time, and reset groups with --to-datetime. The Kafka CLI, kcat and Kpow were checked against v2.2.0. See [Kafka tools](https://kafscale.io/kafka-tools/).
+The proxy logs and counts the key exchange of every TLS handshake on its Kafka and LFS HTTPS listeners and warns about weak cryptography with the client address. Hybrid X25519MLKEM768 is the default, and the pq-strict profile accepts only ML-KEM-1024 on TLS 1.3. See [Quantum resistant?](https://kafscale.io/quantum-resistant/).
 
-### Faster SQL scans
+### The quantum guard
 
-A cold query now reads each segment once. Parallel reads, a segment cache and a decompression limit are configurable. Gzip, snappy, lz4 and zstd batches decode in both the SQL and Iceberg processors. See the [SQL processor](https://kafscale.io/processors/sql/).
+The optional operator guard protects the proxy TLS policy with admission policies. With the guard on, only a cluster administrator can lower the policy, so tenants cannot downgrade it. See [Quantum-ready encryption](https://kafscale.io/howto/quantum-ready-encryption/).
 
-### Iceberg tables on Cloudflare R2
+### See every weak client
 
-The Iceberg processor writes topics into R2 Data Catalog. A how-to covers the bucket, Helm values, etcd snapshots and a DuckDB query. See the [R2 how-to](https://kafscale.io/howto/cloudflare-r2/) and the [release notes](https://kafscale.io/releases/v2.2.0/).
+The console shows the guard in Cluster Health and lists weak and rejected clients with IP, certificate subject, listener and reason. The upgrade from v2.2.0 is a plain helm upgrade, and the guard is a separate opt-in step. See the [upgrade guide](https://kafscale.io/upgrade/v2.2.0-to-v2.3.0/) and the [release notes](https://kafscale.io/releases/v2.3.0/).
 
 ## Why teams adopt KafScale
 
@@ -121,7 +121,7 @@ The .kfs segment format is documented. Build processors for your use case withou
 - [Storage format](https://kafscale.io/storage-format/): Segment layout, index structure, S3 key paths, and cache architecture
 - [Operations](https://kafscale.io/operations/): Deployment, scaling, backups, monitoring, and production hardening
 - [Docs home](https://kafscale.io/docs/)
-- [Release notes](https://kafscale.io/releases/), latest: [v2.2.0](https://kafscale.io/releases/v2.2.0/)
+- [Release notes](https://kafscale.io/releases/), latest: [v2.3.0](https://kafscale.io/releases/v2.3.0/)
 
 ## Get started
 
