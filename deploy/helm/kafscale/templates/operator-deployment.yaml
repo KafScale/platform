@@ -58,6 +58,16 @@ spec:
             - name: metrics
               containerPort: {{ .Values.operator.metrics.port }}
           env:
+            - name: KAFSCALE_S3_HEALTH_WINDOW_SEC
+              value: {{ .Values.operator.s3Health.windowSeconds | quote }}
+            - name: KAFSCALE_S3_LATENCY_WARN_MS
+              value: {{ .Values.operator.s3Health.latencyWarnMs | quote }}
+            - name: KAFSCALE_S3_LATENCY_CRIT_MS
+              value: {{ .Values.operator.s3Health.latencyCritMs | quote }}
+            - name: KAFSCALE_S3_ERROR_RATE_WARN
+              value: {{ .Values.operator.s3Health.errorRateWarn | quote }}
+            - name: KAFSCALE_S3_ERROR_RATE_CRIT
+              value: {{ .Values.operator.s3Health.errorRateCrit | quote }}
 {{- if .Values.console.enabled }}
             - name: KAFSCALE_GUARD_CONSOLE_USER
               value: {{ printf "system:serviceaccount:%s:%s" .Release.Namespace (include "kafscale.componentName" (dict "root" . "component" "console")) | quote }}

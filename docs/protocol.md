@@ -92,11 +92,13 @@ a broker, always use `NOT_LEADER_OR_FOLLOWER` and never `REQUEST_TIMED_OUT`: the
 Java consumer throws an `IllegalStateException` from `poll()` when a fetch
 partition carries code 7, while it, librdkafka and franz-go all refresh metadata
 and retry on code 6. The same holds for the broker when its metadata store is
-unavailable, the wait for new offsets is cancelled, or S3 is degraded. While
-S3 is unavailable the broker still uses `KAFKA_STORAGE_ERROR` (56) on Fetch,
-which those clients also retry. These partitions carry
-high watermark and offsets `-1` and no leader, diverging epoch, snapshot or
-preferred replica hint.
+unavailable, the wait for new offsets is cancelled, or a storage request fails
+while S3 health is degraded. Degraded health alone does not reject Produce or
+Fetch. While S3 is unavailable the broker uses `KAFKA_STORAGE_ERROR` (56) on Fetch,
+which those clients also retry. Broker and proxy Fetch errors encode empty,
+non-null record sets, avoiding librdkafka's `invalid MessageSetSize -1` failure.
+Proxy-built partitions carry high watermark and offsets `-1` and no leader,
+diverging epoch, snapshot or preferred replica hint.
 
 ### Creating topics with the Apache Kafka CLI
 

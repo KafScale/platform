@@ -17,6 +17,8 @@ package broker
 
 import (
 	"errors"
+	"log/slog"
+	"math"
 	"sync"
 	"time"
 
@@ -34,6 +36,7 @@ const (
 
 // S3HealthConfig defines thresholds for transitioning between states.
 type S3HealthConfig struct {
+	Logger      *slog.Logger
 	Window      time.Duration
 	LatencyWarn time.Duration
 	LatencyCrit time.Duration
@@ -52,6 +55,8 @@ type S3HealthMonitor struct {
 	stateSince time.Time
 	avgLatency time.Duration
 	errorRate  float64
+	lastLog    time.Time
+	suppressed int
 }
 
 type s3Sample struct {
@@ -71,24 +76,55 @@ type S3HealthSnapshot struct {
 
 // NewS3HealthMonitor builds a health monitor with sane defaults.
 func NewS3HealthMonitor(cfg S3HealthConfig) *S3HealthMonitor {
+	var invalid []string
 	if cfg.Window <= 0 {
+		if cfg.Window < 0 {
+			invalid = append(invalid, "Window")
+		}
 		cfg.Window = time.Minute
 	}
 	if cfg.LatencyWarn <= 0 {
+		if cfg.LatencyWarn < 0 {
+			invalid = append(invalid, "LatencyWarn")
+		}
 		cfg.LatencyWarn = 500 * time.Millisecond
 	}
 	if cfg.LatencyCrit <= 0 {
+		if cfg.LatencyCrit < 0 {
+			invalid = append(invalid, "LatencyCrit")
+		}
 		cfg.LatencyCrit = 3 * time.Second
 	}
-	if cfg.ErrorWarn <= 0 {
+	if cfg.LatencyWarn >= cfg.LatencyCrit {
+		invalid = append(invalid, "LatencyWarn >= LatencyCrit")
+		cfg.LatencyWarn, cfg.LatencyCrit = 500*time.Millisecond, 3*time.Second
+	}
+	if cfg.ErrorWarn <= 0 || cfg.ErrorWarn > 1 || math.IsNaN(cfg.ErrorWarn) {
+		if cfg.ErrorWarn != 0 {
+			invalid = append(invalid, "ErrorWarn")
+		}
 		cfg.ErrorWarn = 0.2
 	}
-	if cfg.ErrorCrit <= 0 {
+	if cfg.ErrorCrit <= 0 || cfg.ErrorCrit > 1 || math.IsNaN(cfg.ErrorCrit) {
+		if cfg.ErrorCrit != 0 {
+			invalid = append(invalid, "ErrorCrit")
+		}
 		cfg.ErrorCrit = 0.6
 	}
+	if cfg.ErrorWarn >= cfg.ErrorCrit {
+		invalid = append(invalid, "ErrorWarn >= ErrorCrit")
+		cfg.ErrorWarn, cfg.ErrorCrit = 0.2, 0.6
+	}
 	if cfg.MaxSamples <= 0 {
+		if cfg.MaxSamples < 0 {
+			invalid = append(invalid, "MaxSamples")
+		}
 		cfg.MaxSamples = 512
 	}
+	if len(invalid) != 0 && cfg.Logger != nil {
+		cfg.Logger.Warn("invalid S3 health configuration; using defaults", "settings", invalid)
+	}
+
 	now := time.Now()
 	return &S3HealthMonitor{
 		cfg:        cfg,
@@ -195,6 +231,21 @@ func (m *S3HealthMonitor) setStateLocked(now time.Time, next S3HealthState) {
 	if next == m.state {
 		return
 	}
+	previous := m.state
 	m.state = next
 	m.stateSince = now
+	if m.cfg.Logger != nil {
+		if next != S3StateUnavailable && !m.lastLog.IsZero() && now.Sub(m.lastLog) < 5*time.Second {
+			m.suppressed++
+			return
+		}
+		m.cfg.Logger.Warn("S3 health state changed", "previous_state", previous, "s3_state", next,
+			"avg_latency_ms", float64(m.avgLatency)/float64(time.Millisecond),
+			"latency_warn_ms", float64(m.cfg.LatencyWarn)/float64(time.Millisecond),
+			"latency_crit_ms", float64(m.cfg.LatencyCrit)/float64(time.Millisecond),
+			"error_rate", m.errorRate, "error_rate_warn", m.cfg.ErrorWarn, "error_rate_crit", m.cfg.ErrorCrit,
+			"suppressed_transitions", m.suppressed)
+		m.lastLog = now
+		m.suppressed = 0
+	}
 }

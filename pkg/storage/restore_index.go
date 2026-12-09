@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
-	"time"
 )
 
 func (l *PartitionLog) restoreSegmentIndex(ctx context.Context, obj S3Object, base, last int64) ([]*IndexEntry, error) {
@@ -33,11 +32,11 @@ func (l *PartitionLog) restoreSegmentState(ctx context.Context, obj S3Object, ba
 	if err := l.acquireS3(ctx); err != nil {
 		return nil, nil, nil, err
 	}
-	started := time.Now()
-	data, err := l.s3.DownloadSegment(ctx, obj.Key, nil)
+	requestCtx, latency := s3RequestTimer(ctx)
+	data, err := l.s3.DownloadSegment(requestCtx, obj.Key, nil)
 	l.releaseS3()
 	if l.onS3Op != nil {
-		l.onS3Op("download_segment_rebuild_index", time.Since(started), err)
+		l.onS3Op("download_segment_rebuild_index", latency(), err)
 	}
 	if err != nil {
 		return nil, nil, nil, err

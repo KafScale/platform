@@ -64,6 +64,12 @@ operator:
     protectBucket: false
     # Cron schedule for the snapshot CronJob. Empty uses "0 * * * *".
     schedule: ""
+  s3Health:
+    windowSeconds: 60
+    latencyWarnMs: 500
+    latencyCritMs: 3000
+    errorRateWarn: 0.2
+    errorRateCrit: 0.6
   s3Probe:
     # Prefix for the broker startup probe and nothing else. Empty uses __health/. Point it at a prefix your bucket policy allows to delete.
     prefix: ""
