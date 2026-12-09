@@ -64,11 +64,11 @@ Each such release provides:
 - `SHA256SUMS`, covering the four archives and Compose file
 
 The block below picks the archive for your operating system and CPU, verifies
-its checksum, and extracts it only when the check passes. It downloads `v2.2.0`
+its checksum, and extracts it only when the check passes. It downloads `v2.3.0`
 unless you set `VERSION` to another tag with CLI assets first.
 
 ```bash
-VERSION="${VERSION:-v2.2.0}"
+VERSION="${VERSION:-v2.3.0}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=amd64 ;;
