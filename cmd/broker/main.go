@@ -3209,18 +3209,6 @@ func envOrDefault(name, fallback string) string {
 	return fallback
 }
 
-func parseEnvFloat(name string, fallback float64) float64 {
-	if val := strings.TrimSpace(os.Getenv(name)); val != "" {
-		if parsed, err := strconv.ParseFloat(val, 64); err == nil {
-			return parsed
-		}
-		warnDefaultEnv(name, val, fmt.Sprintf("%g", fallback))
-		return fallback
-	}
-	warnDefaultEnv(name, "", fmt.Sprintf("%g", fallback))
-	return fallback
-}
-
 func parseEnvBool(name string, fallback bool) bool {
 	if val := strings.TrimSpace(os.Getenv(name)); val != "" {
 		switch strings.ToLower(val) {
