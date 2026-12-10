@@ -810,7 +810,7 @@ func (p *proxy) handleConnection(ctx context.Context, conn net.Conn) {
 			}
 			if err != nil {
 				p.logger.Warn("metadata handling failed", "remote_addr", conn.RemoteAddr().String(), "reason", metadataFailureReason(err))
-				if !p.respondBackendError(writeResponse, header, body) {
+				if !metadataBackendUnreachable(err) || !p.respondBackendError(writeResponse, header, body) {
 					return
 				}
 				continue
@@ -1590,8 +1590,12 @@ func (p *proxy) buildNotReadyResponse(header *protocol.RequestHeader, body []byt
 		return encode(resp)
 	case protocol.APIKeyMetadata:
 		metaReq := req.(*kmsg.MetadataRequest)
+		if len(metaReq.Topics) == 0 {
+			return nil, false, nil
+		}
 		resp := kmsg.NewPtrMetadataResponse()
-		resp.ControllerID = -1
+		resp.ControllerID = 0
+		resp.Brokers = []kmsg.MetadataResponseBroker{{NodeID: 0, Host: p.advertisedHost, Port: p.advertisedPort}}
 		for _, t := range metaReq.Topics {
 			mt := kmsg.NewMetadataResponseTopic()
 			mt.ErrorCode = protocol.REQUEST_TIMED_OUT

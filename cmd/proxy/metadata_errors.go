@@ -18,6 +18,9 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"os"
 )
 
 var (
@@ -55,4 +58,19 @@ func groupFailureReason(err error) string {
 	default:
 		return "group_routing"
 	}
+}
+
+var errBackendIdentity = errors.New("backend identity handshake failed")
+
+func metadataBackendUnreachable(err error) bool {
+	return errors.Is(err, errMetadataBackend) && !errors.Is(err, errMetadataResponse) && !errors.Is(err, errBackendIdentity)
+}
+
+func isNetworkError(err error) bool {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
