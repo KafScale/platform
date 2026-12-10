@@ -19,21 +19,21 @@ Kafka-compatible streaming platform. Scale streaming and analytics cloud-native 
 - [View on GitHub](https://github.com/KafScale/platform)
 - [Demos](https://kafscale.io/demos/) for the CLI, schema registry, MCP, ops and processor walkthroughs
 
-The current release is [v2.3.0](https://kafscale.io/releases/v2.3.0/).
+The current release is [v2.3.1](https://kafscale.io/releases/v2.3.1/).
 
-## What's new in v2.3.0
+## What's new in v2.3.1
 
-### Post-quantum proxy TLS
+### Brokers stay ready when S3 is down
 
-The proxy logs and counts the key exchange of every TLS handshake on its Kafka and LFS HTTPS listeners and warns about weak cryptography with the client address. Hybrid X25519MLKEM768 is the default, and the pq-strict profile accepts only ML-KEM-1024 on TLS 1.3. See [Quantum resistant?](https://kafscale.io/quantum-resistant/).
+Broker readiness now checks etcd and metadata only, not S3. While object storage is unavailable, Produce and Fetch return a retriable storage error, and clients keep retrying instead of seeing all broker connections down. See [#611](https://github.com/KafScale/platform/pull/611) and [#620](https://github.com/KafScale/platform/pull/620).
 
-### The quantum guard
+### kcat fetch works again
 
-The optional operator guard protects the proxy TLS policy with admission policies. With the guard on, only a cluster administrator can lower the policy, so tenants cannot downgrade it. See [Quantum-ready encryption](https://kafscale.io/howto/quantum-ready-encryption/).
+Fetch error partitions now return empty record batches instead of null, in the broker and the proxy. kcat and other librdkafka clients no longer fail with `invalid MessageSetSize -1`. See [#608](https://github.com/KafScale/platform/issues/608).
 
-### See every weak client
+### Plain upgrade from v2.3.0
 
-The console shows the guard in Cluster Health and lists weak and rejected clients with IP, certificate subject, listener and reason. The upgrade from v2.2.0 is a plain helm upgrade, and the guard is a separate opt-in step. See the [upgrade guide](https://kafscale.io/upgrade/v2.2.0-to-v2.3.0/) and the [release notes](https://kafscale.io/releases/v2.3.0/).
+A plain `helm upgrade` from v2.3.0 is enough. The S3 storage layout does not change. See the [release notes](https://kafscale.io/releases/v2.3.1/).
 
 ## Why teams adopt KafScale
 

@@ -47,20 +47,20 @@ description: Kafka-compatible streaming with stateless brokers, S3-native storag
 </section>
 
 <section class="section">
-  <h2>What's new in v2.3.0</h2>
-  <p>The current release is <a href="/releases/v2.3.0/">v2.3.0</a>.</p>
+  <h2>What's new in v2.3.1</h2>
+  <p>The current release is <a href="/releases/v2.3.1/">v2.3.1</a>.</p>
   <div class="grid grid-3x2">
     <div class="card">
-      <h3>Post-quantum proxy TLS</h3>
-      <p>The proxy logs and counts the key exchange of every TLS handshake on its Kafka and LFS HTTPS listeners and warns about weak cryptography with the client address. Hybrid X25519MLKEM768 is the default, and the pq-strict profile accepts only ML-KEM-1024 on TLS 1.3. <a href="/quantum-resistant/">Quantum resistant?</a></p>
+      <h3>Brokers stay ready when S3 is down</h3>
+      <p>Broker readiness now checks etcd and metadata only, not S3. While object storage is unavailable, Produce and Fetch return a retriable storage error, and clients keep retrying instead of seeing all broker connections down. <a href="https://github.com/KafScale/platform/pull/611" target="_blank" rel="noopener noreferrer">#611</a> · <a href="https://github.com/KafScale/platform/pull/620" target="_blank" rel="noopener noreferrer">#620</a></p>
     </div>
     <div class="card">
-      <h3>The quantum guard</h3>
-      <p>The optional operator guard protects the proxy TLS policy with admission policies. With the guard on, only a cluster administrator can lower the policy, so tenants cannot downgrade it. <a href="/howto/quantum-ready-encryption/">Quantum-ready encryption</a></p>
+      <h3>kcat fetch works again</h3>
+      <p>Fetch error partitions now return empty record batches instead of null, in the broker and the proxy. kcat and other librdkafka clients no longer fail with <code>invalid MessageSetSize -1</code>. <a href="https://github.com/KafScale/platform/issues/608" target="_blank" rel="noopener noreferrer">#608</a></p>
     </div>
     <div class="card">
-      <h3>See every weak client</h3>
-      <p>The console shows the guard in Cluster Health and lists weak and rejected clients with IP, certificate subject, listener and reason. The upgrade from v2.2.0 is a plain helm upgrade, and the guard is a separate opt-in step. <a href="/upgrade/v2.2.0-to-v2.3.0/">Upgrade guide</a> · <a href="/releases/v2.3.0/">Release notes</a></p>
+      <h3>Plain upgrade from v2.3.0</h3>
+      <p>A plain <code>helm upgrade</code> from v2.3.0 is enough. The S3 storage layout does not change. <a href="/releases/v2.3.1/">Release notes</a></p>
     </div>
   </div>
 </section>
