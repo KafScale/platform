@@ -52,7 +52,7 @@ func TestBrokerReadinessDependencies(t *testing.T) {
 	}{
 		{name: "healthy", want: 200, state: "healthy"},
 		{name: "S3 degraded remains ready", s3Failures: 1, s3Successes: 1, want: 200, state: "degraded"},
-		{name: "S3 unavailable", s3Failures: 1, want: 503, state: "unavailable"},
+		{name: "S3 unavailable remains ready", s3Failures: 1, want: 200, state: "unavailable"},
 		{name: "metadata unavailable", metadataError: true, want: 503, state: "metadata_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,8 +82,8 @@ func TestBrokerReadinessDependencies(t *testing.T) {
 			if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
 				t.Fatal(got)
 			}
-			if tc.state == "unavailable" && checks != 0 {
-				t.Fatal("metadata checked despite S3 outage")
+			if checks != 1 {
+				t.Fatalf("metadata checks = %d, want 1", checks)
 			}
 		})
 	}

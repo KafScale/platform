@@ -22,18 +22,13 @@ import (
 	"net/http"
 
 	"github.com/KafScale/platform/v2/internal/health"
-	"github.com/KafScale/platform/v2/pkg/broker"
 )
 
 func (h *handler) readiness(ctx context.Context) (bool, string) {
-	snap := h.s3Health.Snapshot()
-	if snap.State == broker.S3StateUnavailable {
-		return false, string(snap.State)
-	}
 	if err := health.CheckMetadata(ctx, h.store); err != nil {
 		return false, "metadata_unavailable"
 	}
-	return true, string(snap.State)
+	return true, string(h.s3Health.Snapshot().State)
 }
 
 func (h *handler) readinessHandler(w http.ResponseWriter, r *http.Request) {

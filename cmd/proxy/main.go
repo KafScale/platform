@@ -810,7 +810,10 @@ func (p *proxy) handleConnection(ctx context.Context, conn net.Conn) {
 			}
 			if err != nil {
 				p.logger.Warn("metadata handling failed", "remote_addr", conn.RemoteAddr().String(), "reason", metadataFailureReason(err))
-				return
+				if !p.respondBackendError(writeResponse, header, body) {
+					return
+				}
+				continue
 			}
 			writeResponse(resp)
 			continue
@@ -1459,12 +1462,13 @@ func (p *proxy) handleApiVersions(ctx context.Context, header *protocol.RequestH
 	return protocol.EncodeResponse(header.CorrelationID, responseVersion, resp), nil
 }
 
-func (p *proxy) respondBackendError(write func([]byte), header *protocol.RequestHeader, body []byte) {
+func (p *proxy) respondBackendError(write func([]byte), header *protocol.RequestHeader, body []byte) bool {
 	resp, ok, err := p.buildNotReadyResponse(header, body)
 	if err != nil || !ok {
-		return
+		return false
 	}
 	write(resp)
+	return true
 }
 
 func (p *proxy) handleMetadata(ctx context.Context, header *protocol.RequestHeader, payload []byte, pool *connPool) ([]byte, error) {
