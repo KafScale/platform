@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
-	github.com/KafScale/platform/v2 v2.3.0
+	github.com/KafScale/platform/v2 v2.3.1
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/apache/iceberg-go v0.8.0
 	github.com/aws/aws-sdk-go-v2 v1.49.0
