@@ -44,7 +44,7 @@ curl -fsS http://127.0.0.1:9094/readyz
 This starts etcd, a local MinIO test store, the broker, proxy and console.
 MinIO is built inside Docker on first use, which can take several minutes; no
 MinIO binary or image is published as a KafScale release. Its credentials and
-volumes are for local testing. Product images default to the published `v2.3.0`
+volumes are for local testing. Product images default to the published `v2.3.1`
 tag; `TAG` selects another published release.
 
 Open the console at [http://127.0.0.1:3080/ui/](http://127.0.0.1:3080/ui/). Sign in as
