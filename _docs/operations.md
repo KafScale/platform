@@ -1404,8 +1404,8 @@ but never read by any component, so it was removed from the config.
 The kind demo scripts are development tools, not runtime component settings.
 Their complete variable tables and cleanup behavior are in the user guides:
 
-- [Iceberg demo variables](https://github.com/KafScale/platform/blob/v2.3.0/addons/processors/iceberg-processor/user-guide.md#one-command-demo): `ICEBERG_DEMO_CLEANUP` (default `1`) removes the topic and cluster objects; `ICEBERG_DEMO_CLEANUP_KIND` (default `1`) deletes the kind cluster on success. Set both to `0` to keep the demo running.
-- [KAFSQL demo variables](https://github.com/KafScale/platform/blob/v2.3.0/addons/processors/sql-processor/user-guide.md#one-command-demo): `KAFSQL_DEMO_CLEANUP` (default `1`) removes the release, job, topic and cluster objects. Set it to `0` to keep them. The kind cluster stays up.
+- [Iceberg demo variables](https://github.com/KafScale/platform/blob/v2.3.1/addons/processors/iceberg-processor/user-guide.md#one-command-demo): `ICEBERG_DEMO_CLEANUP` (default `1`) removes the topic and cluster objects; `ICEBERG_DEMO_CLEANUP_KIND` (default `1`) deletes the kind cluster on success. Set both to `0` to keep the demo running.
+- [KAFSQL demo variables](https://github.com/KafScale/platform/blob/v2.3.1/addons/processors/sql-processor/user-guide.md#one-command-demo): `KAFSQL_DEMO_CLEANUP` (default `1`) removes the release, job, topic and cluster objects. Set it to `0` to keep them. The kind cluster stays up.
 
 ### idoc-explode
 
