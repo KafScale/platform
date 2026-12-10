@@ -25,6 +25,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/KafScale/platform/v2/internal/s3env"
 	"github.com/KafScale/platform/v2/pkg/lfs"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/signer/v4"
@@ -136,6 +137,7 @@ func newS3Uploader(ctx context.Context, cfg s3Config) (*s3Uploader, error) {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
 		}
 		o.UsePathStyle = cfg.ForcePathStyle
+		s3env.DisableExpectContinue(o)
 	})
 	presignEndpoint := cfg.Endpoint
 	if cfg.PublicEndpoint != "" {
