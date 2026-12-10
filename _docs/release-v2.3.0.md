@@ -22,6 +22,9 @@ You may obtain a copy of the License at
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
 
 Released 2026-12-08 (Europe/Malta). Tag `v2.3.0` on `main` at `6356d93`. The main Helm chart is version `2.3.0`. The processor charts are `0.3.2`. All charts default to application images tagged `v2.3.0`.
 
