@@ -27,3 +27,4 @@ These notes match the release documents in the KafScale repository.
 - [v2.1.0](/releases/v2.1.0/)
 - [v2.2.0](/releases/v2.2.0/)
 - [v2.3.0](/releases/v2.3.0/)
+- [v2.3.1](/releases/v2.3.1/)

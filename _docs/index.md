@@ -61,6 +61,7 @@ KafScale keeps brokers stateless and moves processing into add-on services, so y
 
 - [Release notes](/releases/)
 - [Upgrade guide](/upgrade/)
+- [v2.3.1](/releases/v2.3.1/)
 - [v2.3.0](/releases/v2.3.0/)
 - [v2.2.0](/releases/v2.2.0/)
 - [v2.1.0](/releases/v2.1.0/)
