@@ -3124,7 +3124,7 @@ func (s *controlServer) GetStatus(ctx context.Context, req *controlpb.BrokerStat
 		LogEndOffset:   int64(snap.AvgLatency / time.Millisecond),
 		HighWatermark:  int64(snap.ErrorRate * 1000),
 	}
-	ready := snap.State == broker.S3StateHealthy
+	ready, _ := s.handler.readiness(ctx)
 	return &controlpb.BrokerStatusResponse{
 		BrokerId: fmt.Sprintf("%d", s.handler.brokerInfo.NodeID),
 		Version:  brokerVersion,

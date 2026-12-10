@@ -1246,8 +1246,8 @@ func TestControlServerReportsHealth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetStatus: %v", err)
 	}
-	if resp.Ready {
-		t.Fatalf("expected broker not ready while S3 unavailable")
+	if !resp.Ready {
+		t.Fatalf("expected broker ready while only S3 is unavailable")
 	}
 	if len(resp.Partitions) == 0 || resp.Partitions[0].GetState() != string(broker.S3StateUnavailable) {
 		t.Fatalf("unexpected partition state: %+v", resp.Partitions)

@@ -134,7 +134,7 @@ func (p *proxy) dialBackend(ctx context.Context, addr string) (net.Conn, error) 
 		principal := authn.Principal(ctx)
 		if principal == "" {
 			p.closeConn(conn, addr)
-			return nil, errors.New("authenticated backend principal required")
+			return nil, errors.Join(errBackendIdentity, errors.New("authenticated backend principal required"))
 		}
 		key, keyErr := authn.ReadKey(p.security.keyFile)
 		if keyErr == nil {
@@ -142,6 +142,9 @@ func (p *proxy) dialBackend(ctx context.Context, addr string) (net.Conn, error) 
 		}
 		if keyErr != nil {
 			p.closeConn(conn, addr)
+			if !isNetworkError(keyErr) {
+				keyErr = errors.Join(errBackendIdentity, keyErr)
+			}
 			return nil, keyErr
 		}
 	}

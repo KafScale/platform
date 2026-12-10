@@ -197,6 +197,7 @@ func newS3Client(cfg config.Config) (*s3.Client, error) {
 		if cfg.S3.PathStyle {
 			opts.UsePathStyle = true
 		}
+		opts.ContinueHeaderThresholdBytes = -1
 	})
 	return client, nil
 }
