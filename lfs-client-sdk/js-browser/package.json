@@ -22,7 +22,7 @@
     "test:demo": "playwright test --config demo/playwright.config.mjs"
   },
   "devDependencies": {
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "esbuild": "^0.28.2",
     "vitest": "^5.1.2",
     "@playwright/test": "1.66.0"
