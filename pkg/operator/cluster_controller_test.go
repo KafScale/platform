@@ -124,8 +124,8 @@ func TestReconcileBrokerServiceExternalAccess(t *testing.T) {
 	if got := svc.Annotations["cloud.example.com/lb"]; got != "external" {
 		t.Fatalf("expected annotation, got %q", got)
 	}
-	if svc.Spec.LoadBalancerIP != "203.0.113.10" {
-		t.Fatalf("expected load balancer IP, got %q", svc.Spec.LoadBalancerIP)
+	if got := svc.Spec.LoadBalancerIP; got != "203.0.113.10" { //nolint:staticcheck // Verify legacy Service IP compatibility.
+		t.Fatalf("expected load balancer IP, got %q", got)
 	}
 	if len(svc.Spec.LoadBalancerSourceRanges) != 1 || svc.Spec.LoadBalancerSourceRanges[0] != "203.0.113.0/24" {
 		t.Fatalf("unexpected load balancer source ranges: %v", svc.Spec.LoadBalancerSourceRanges)
