@@ -44,6 +44,87 @@ KafScale is open source under the Apache 2.0 license and implemented in Go.
 
 [See all demos](https://kafscale.io/demos/)
 
+## An open streamhouse on S3 and R2
+
+KafScale is an Apache 2.0 open streamhouse: Kafka on S3 or Cloudflare R2, running in your own Kubernetes cluster. Brokers are stateless Go processes that keep no local disks. Every acknowledged record lives in object storage, and the built-in [Iceberg](https://kafscale.io/processors/iceberg/) and [SQL](https://kafscale.io/processors/sql/) processors read those segments straight from the bucket, without going through the brokers. The segment format (`.kfs`) is [documented](https://kafscale.io/storage-format/), so anything that can read S3 can read your data.
+
+- Website: [kafscale.io](https://kafscale.io/)
+- Try it locally with Docker Compose: [local quickstart](https://kafscale.io/local-quickstart/)
+- Run it on Kubernetes: [quickstart on Kubernetes](https://kafscale.io/quickstart/)
+- Run it on Cloudflare R2, with Iceberg tables and SQL over HTTP: [Cloudflare R2 how-to](https://kafscale.io/howto/cloudflare-r2/)
+- How it compares with Kafka, WarpStream, AutoMQ and others: [comparison](https://kafscale.io/comparison/)
+- Coming from WarpStream: [migrate from WarpStream](https://kafscale.io/migrate-from-warpstream/)
+- All docs: [kafscale.io/docs](https://kafscale.io/docs/)
+
+```mermaid
+flowchart LR
+    C["Kafka clients<br/>(any Kafka library)"] --> P["KafScale proxy<br/>one endpoint"]
+    P --> B1["Broker"]
+    P --> B2["Broker"]
+    P --> B3["Broker N"]
+    subgraph K8s["Your Kubernetes cluster: stateless Go brokers, no local disks"]
+        P
+        B1
+        B2
+        B3
+        E[("etcd<br/>metadata, offsets, groups")]
+    end
+    B1 -- "immutable .kfs segments" --> S[("S3 or Cloudflare R2")]
+    B2 --> S
+    B3 --> S
+    B1 -.-> E
+    S -- "direct read" --> I["Iceberg processor"]
+    S -- "direct read" --> Q["SQL processor (KAFSQL)"]
+    I --> T[("Iceberg tables<br/>in the same bucket")]
+    T --> D["DuckDB, Spark, Trino"]
+    Q --> PG["Postgres client"]
+    Q --> W["Cloudflare Worker<br/>SQL over HTTP"]
+```
+
+### How KafScale compares
+
+| | KafScale | WarpStream | AutoMQ | Apache Kafka KIP-1150 |
+|---|---|---|---|---|
+| License | Apache 2.0 | Proprietary, owned by Confluent (IBM) | Apache 2.0 | Apache 2.0 |
+| Where it runs | Fully self-hosted, metadata in etcd in your cluster | BYOC agents in your cloud, control plane run by the vendor | Self-hosted | Not shipped yet |
+| Data storage | S3 or R2 only | S3 only | Object storage plus a write-ahead log (S3 WAL by default in open source, or EBS WAL) | Planned: object storage |
+| Implementation | Go | Go | Java, Kafka fork | Java/Scala |
+| Storage format | Open, documented `.kfs` | Not public | Kafka log segments | Not shipped yet |
+| Read storage without brokers | Yes, processors read segments from the bucket | No | No | Not shipped yet |
+| Iceberg and SQL | Built-in Iceberg and SQL processors | Iceberg via Confluent Tableflow | Iceberg via Tableflow | Not shipped yet |
+| Available today | Yes, v2.3.1 | Yes | Yes | No, accepted March 2026, not in any release up to Kafka 4.4.0 |
+
+Sources: [KafScale comparison](https://kafscale.io/comparison/), [AutoMQ glossary on WAL backends](https://docs.automq.com/automq/reference/glossary), [KIP-1150 status](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/345377898/KIP-1150+Diskless+Topics).
+
+- **vs WarpStream:** same idea, stateless brokers with data in S3, but KafScale is Apache 2.0 and runs entirely in your cluster. There is no vendor control plane and no usage license on top of your infrastructure.
+- **vs AutoMQ:** also Apache 2.0. KafScale is written in Go, keeps data only in object storage, and lets processors read the documented segment format without going through brokers. Pick AutoMQ if you need low produce latency, transactions or compacted topics.
+- **vs KIP-1150:** diskless topics are accepted for Apache Kafka but not released. KafScale runs today, and it comes with Iceberg and SQL processors.
+
+### Numbers we have measured
+
+| What | Result | Where it comes from |
+|---|---|---|
+| Produce durability on Cloudflare R2 | 3000 records acked with one broker force-deleted mid-run: 3000 stored, 0 lost, 0 duplicated. Same result with kcat and a Java consumer | KafScale 2.2.0 R2 demo, QA run on 2 Dec 2026, [R2 how-to](https://kafscale.io/howto/cloudflare-r2/) |
+| SQL count through a Cloudflare Worker | About 5.6 s for a 3000-record topic on the first query. Smaller topics after the first query: about 0.5 to 1.2 s | Same 2.2.0 R2 demo |
+| Iceberg catch-up on R2 | Iceberg table reached 3000 rows and 3000 distinct ids 1 min 43 s after the last ack | Same 2.2.0 R2 demo |
+| Cost of the R2 demo | Workers Paid plan, $5 per month, needed for the SQL Container. Demo data fit in the R2 free tier (estimate, no bill was logged) | Same 2.2.0 R2 demo, Cloudflare pricing |
+| Broker object store latency on Cloudflare R2 | `kafscale_s3_latency_ms_avg` averaged about 100 to 142 ms | KafScale v2.3.1 QA run on live Cloudflare R2 |
+| SQL processor reads on Cloudflare R2 | R2 GET latency averaged 69 to 75 ms. A cold `count(*)` over 2000 segments took 15.3 s at `read_concurrency=16` and 22 to 26 s at the default `read_concurrency=8`. Warm repeats took 0.9 to 1.6 s | KafScale v2.2.0 QA run on live Cloudflare R2 |
+| Produce latency | Roughly one S3 PUT plus one etcd write. AWS documents small-object S3 latency of roughly 100 to 200 ms | [Latency and batching](https://kafscale.io/latency/). These are AWS figures, not a KafScale benchmark |
+
+KafScale is not built for sub-10 ms produce latency, transactions or compacted topics. It fits logs, telemetry, ETL, analytics and AI agent workloads.
+
+### Demo videos
+
+Videos from the [Scalytics YouTube channel](https://www.youtube.com/@scalytics):
+
+- [Build a planet scale data lake with KafScale on Cloudflare](https://www.youtube.com/watch?v=L26q8q1wZL8): full walkthrough
+- [KafScale, SQL Processor and Iceberg Processor in parallel in Cloudflare](https://www.youtube.com/watch?v=2dVxc2X9YAE): 1 minute clip
+- [Kpow on KafScale: a Kafka management UI, unchanged](https://www.youtube.com/watch?v=RFkGc_4IKPY)
+- [KafScale v2.3.0: Post-quantum TLS](https://www.youtube.com/watch?v=GGNzwf3ffk0)
+
+More demos are on [kafscale.io/demos](https://kafscale.io/demos/).
+
 ---
 
 For upgrades, see the [upgrade guide](docs/upgrade/README.md).
