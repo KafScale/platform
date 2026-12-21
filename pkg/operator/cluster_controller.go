@@ -641,8 +641,8 @@ func (r *ClusterReconciler) reconcileBrokerService(ctx context.Context, cluster 
 		if annotations := cluster.Spec.Brokers.Service.Annotations; len(annotations) > 0 {
 			svc.Annotations = copyStringMap(annotations)
 		}
-		if strings.TrimSpace(cluster.Spec.Brokers.Service.LoadBalancerIP) != "" {
-			svc.Spec.LoadBalancerIP = strings.TrimSpace(cluster.Spec.Brokers.Service.LoadBalancerIP)
+		if ip := strings.TrimSpace(cluster.Spec.Brokers.Service.LoadBalancerIP); ip != "" {
+			svc.Spec.LoadBalancerIP = ip //nolint:staticcheck // Existing CRs request this field explicitly. Provider annotations are not portable.
 		}
 		if ranges := cluster.Spec.Brokers.Service.LoadBalancerSourceRanges; len(ranges) > 0 {
 			svc.Spec.LoadBalancerSourceRanges = append([]string(nil), ranges...)
@@ -894,11 +894,7 @@ func cloneResourceList(in corev1.ResourceList) corev1.ResourceList {
 	if len(in) == 0 {
 		return nil
 	}
-	out := corev1.ResourceList{}
-	for k, v := range in {
-		out[k] = v.DeepCopy()
-	}
-	return out
+	return in.DeepCopy()
 }
 
 func getEnv(key, fallback string) string {

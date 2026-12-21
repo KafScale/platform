@@ -1496,8 +1496,9 @@ Helm chart docs: `deploy/helm/kafscale/README.md`.
 Broker exposure settings (KafscaleCluster `spec.brokers`):
 - `advertisedHost` / `advertisedPort`: Address Kafka clients should connect to.
 - `service.type`: `ClusterIP`, `LoadBalancer`, or `NodePort`.
-- `service.annotations`: Cloud provider LB annotations.
-- `service.loadBalancerIP` / `service.loadBalancerSourceRanges`: Static IP + CIDR allowlist.
+- `service.annotations` accepts load balancer annotations. For new deployments, use your provider's annotation to request a static IP when available.
+- `service.loadBalancerIP` still sets the deprecated Kubernetes Service field for providers that support it.
+- `service.loadBalancerSourceRanges` sets the CIDR allowlist.
 - `service.externalTrafficPolicy`: `Cluster` or `Local`.
 - `service.kafkaNodePort` / `service.metricsNodePort`: Optional NodePort overrides.
 

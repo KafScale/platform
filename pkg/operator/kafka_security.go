@@ -25,7 +25,6 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -133,16 +132,14 @@ func (r *ClusterReconciler) reconcileKafkaNetworkPolicy(ctx context.Context, clu
 			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "kafscale-broker", "cluster": cluster.Name}},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 			Ingress: []networkingv1.NetworkPolicyIngressRule{
-				{From: peers, Ports: []networkingv1.NetworkPolicyPort{{Port: ptrPort(9092)}}},
-				{Ports: []networkingv1.NetworkPolicyPort{{Port: ptrPort(9093)}}},
+				{From: peers, Ports: []networkingv1.NetworkPolicyPort{{Port: intstrPtr(9092)}}},
+				{Ports: []networkingv1.NetworkPolicyPort{{Port: intstrPtr(9093)}}},
 			},
 		}
 		return controllerutil.SetControllerReference(cluster, policy, r.Scheme)
 	})
 	return err
 }
-
-func ptrPort(port int) *intstr.IntOrString { value := intstr.FromInt(port); return &value }
 
 func replaceSecurityEnv(container *corev1.Container, updates ...corev1.EnvVar) {
 	names := make(map[string]bool, len(updates))

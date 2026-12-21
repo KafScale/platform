@@ -26,9 +26,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -288,7 +288,7 @@ func TestProxyTLSPolicyHelpers(t *testing.T) {
 	if len(first) > 253 || strings.HasSuffix(first, "-") || first == second {
 		t.Fatal("long cluster names share or overflow the floor name", first, second)
 	}
-	if label := proxyTLSFloorLabel(long("a")); len(label) > 63 || label == proxyTLSFloorLabel(long("b")) || len(validation.IsValidLabelValue(label)) != 0 {
+	if label := proxyTLSFloorLabel(long("a")); len(label) > 63 || label == proxyTLSFloorLabel(long("b")) || len(content.IsLabelValue(label)) != 0 {
 		t.Fatal("invalid floor label", label)
 	}
 	if proxyTLSFloorName(pqCluster("", false)) != pqCluster("", false).Namespace+"."+pqCluster("", false).Namespace+".pq" {

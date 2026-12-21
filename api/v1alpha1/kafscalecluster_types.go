@@ -362,18 +362,8 @@ func (in *LfsProxySpec) DeepCopy() *LfsProxySpec {
 
 func (in *BrokerResources) DeepCopyInto(out *BrokerResources) {
 	*out = *in
-	if in.Requests != nil {
-		out.Requests = make(corev1.ResourceList, len(in.Requests))
-		for key, val := range in.Requests {
-			out.Requests[key] = val.DeepCopy()
-		}
-	}
-	if in.Limits != nil {
-		out.Limits = make(corev1.ResourceList, len(in.Limits))
-		for key, val := range in.Limits {
-			out.Limits[key] = val.DeepCopy()
-		}
-	}
+	out.Requests = in.Requests.DeepCopy()
+	out.Limits = in.Limits.DeepCopy()
 }
 
 func (in *BrokerResources) DeepCopy() *BrokerResources {
