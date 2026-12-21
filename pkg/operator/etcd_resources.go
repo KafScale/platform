@@ -183,8 +183,8 @@ func reconcileEtcdHeadlessService(ctx context.Context, c client.Client, scheme *
 		svc.Spec.PublishNotReadyAddresses = true
 		svc.Spec.Selector = labels
 		svc.Spec.Ports = []corev1.ServicePort{
-			{Name: "client", Port: 2379, TargetPort: intstr.FromInt(2379)},
-			{Name: "peer", Port: 2380, TargetPort: intstr.FromInt(2380)},
+			{Name: "client", Port: 2379, TargetPort: intstr.FromInt32(2379)},
+			{Name: "peer", Port: 2380, TargetPort: intstr.FromInt32(2380)},
 		}
 		return controllerutil.SetControllerReference(cluster, svc, scheme)
 	})
@@ -201,7 +201,7 @@ func reconcileEtcdClientService(ctx context.Context, c client.Client, scheme *ru
 		svc.Labels = labels
 		svc.Spec.Selector = labels
 		svc.Spec.Ports = []corev1.ServicePort{
-			{Name: "client", Port: 2379, TargetPort: intstr.FromInt(2379)},
+			{Name: "client", Port: 2379, TargetPort: intstr.FromInt32(2379)},
 		}
 		return controllerutil.SetControllerReference(cluster, svc, scheme)
 	})
@@ -941,8 +941,8 @@ func etcdJobLabels(cluster *kafscalev1.KafscaleCluster) map[string]string {
 	}
 }
 
-func intstrPtr(val int) *intstr.IntOrString {
-	v := intstr.FromInt(val)
+func intstrPtr(val int32) *intstr.IntOrString {
+	v := intstr.FromInt32(val)
 	return &v
 }
 

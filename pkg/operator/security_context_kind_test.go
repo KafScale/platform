@@ -147,7 +147,7 @@ func TestRestrictedWorkloadsKind(t *testing.T) {
 			Name: "minio", Image: "kafscale-minio:security",
 			Env: []corev1.EnvVar{{Name: "MINIO_ROOT_USER", Value: "minioadmin"}, {Name: "MINIO_ROOT_PASSWORD", Value: "minioadmin"}},
 			ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
-				HTTPGet: &corev1.HTTPGetAction{Path: "/minio/health/ready", Port: intstr.FromInt(9000)},
+				HTTPGet: &corev1.HTTPGetAction{Path: "/minio/health/ready", Port: intstr.FromInt32(9000)},
 			}},
 		}}},
 	})
