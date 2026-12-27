@@ -11,7 +11,7 @@
     "test:s3": "npm run build && node dist/probes/s3-corruption.js"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1193.0",
+    "@aws-sdk/client-s3": "^3.1197.0",
     "undici": "^8.14.1"
   },
   "devDependencies": {
