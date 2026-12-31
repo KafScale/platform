@@ -2044,6 +2044,7 @@ func (h *handler) handleListOffsets(ctx context.Context, header *protocol.Reques
 
 func (h *handler) handleFetch(ctx context.Context, header *protocol.RequestHeader, req *kmsg.FetchRequest) ([]byte, error) {
 	deadline := time.Now().Add(time.Duration(req.MaxWaitMillis) * time.Millisecond)
+	shutdown := h.shutdownContext().Done()
 	for {
 		select {
 		case <-protocol.ClientGone(ctx):
@@ -2080,6 +2081,9 @@ func (h *handler) handleFetch(ctx context.Context, header *protocol.RequestHeade
 		}
 		timer := time.NewTimer(remaining)
 		select {
+		case <-shutdown:
+			timer.Stop()
+			return finish()
 		case <-ctx.Done():
 			timer.Stop()
 			return finish()

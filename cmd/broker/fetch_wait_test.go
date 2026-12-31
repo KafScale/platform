@@ -214,4 +214,14 @@ func TestFetchWaitWithLongPollInterval(t *testing.T) {
 	if elapsed > time.Second {
 		t.Fatalf("client EOF during the wait took %s", elapsed)
 	}
+
+	shutdown, stop := context.WithCancel(context.Background())
+	defer stop()
+	h.shutdown = shutdown
+	req.MaxWaitMillis = 5000
+	time.AfterFunc(50*time.Millisecond, stop)
+	resp, elapsed = timedFetch(t, h, context.Background(), req)
+	if shutdown.Err() == nil || elapsed > time.Second || len(resp.Topics[0].Partitions) != 8 {
+		t.Fatalf("broker shutdown did not finish the pending Fetch promptly: %s, %+v", elapsed, resp)
+	}
 }
